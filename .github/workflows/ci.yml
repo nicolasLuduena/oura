@@ -99,7 +99,19 @@ jobs:
         with:
           shared-key: ci-check-windows
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo check --all-features --locked
+      # Every feature but `midnight`, which is built and tested on Linux only.
+      # The list comes from Cargo.toml, so a new feature is checked here too.
+      # The Windows and macOS jobs run this same step: keep the two alike.
+      - name: Check every feature but midnight
+        shell: bash
+        run: |
+          features=$(cargo metadata --format-version 1 --no-deps --locked \
+            | jq -r '.packages[] | select(.name == "oura") | .features | keys - ["default", "midnight"] | join(",")')
+          if [ -z "$features" ]; then
+            echo "::error::found no features of the oura package to check"
+            exit 1
+          fi
+          cargo check --locked --features "$features"
 
   check-macos:
     name: Check (macos)
@@ -116,4 +128,16 @@ jobs:
         with:
           shared-key: ci-check-macos
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo check --all-features --locked
+      # Every feature but `midnight`, which is built and tested on Linux only.
+      # The list comes from Cargo.toml, so a new feature is checked here too.
+      # The Windows and macOS jobs run this same step: keep the two alike.
+      - name: Check every feature but midnight
+        shell: bash
+        run: |
+          features=$(cargo metadata --format-version 1 --no-deps --locked \
+            | jq -r '.packages[] | select(.name == "oura") | .features | keys - ["default", "midnight"] | join(",")')
+          if [ -z "$features" ]; then
+            echo "::error::found no features of the oura package to check"
+            exit 1
+          fi
+          cargo check --locked --features "$features"
