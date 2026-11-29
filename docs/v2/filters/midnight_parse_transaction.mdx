@@ -88,6 +88,12 @@ It sends one record for each one it receives, so it changes nothing for
 
 A record with no `error` was read.
 
+**A transaction the machine could not read just now is tried again.** The filter reads each
+transaction on a thread of its own. If the system cannot start that thread, such as when a
+container reaches its process limit or memory runs short, the bytes are not at fault, so no
+record goes on without the transaction: the filter fails the event through the
+[retry policy](/oura/v2/advanced/retry_policy), and the pipeline stops if it keeps failing.
+
 **What a transaction says is not what the chain did with it.** A transaction can fail, or apply
 only in part, and the record does not say so. The block's
 [runtime events](/oura/v2/filters/parse_block#runtime-events) do, and `SplitBlock` does not

@@ -241,6 +241,10 @@ pub struct DustActions {
 }
 
 /// Why a transaction cannot be read.
+///
+/// Every kind but [`ReadError::Unavailable`] is about the bytes, and reading
+/// them again gives the same error. [`ReadError::Unavailable`] is about the
+/// machine reading them, so reading them again later may succeed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ReadError {
     #[error("the bytes do not start with a Midnight serialization tag")]
@@ -257,6 +261,12 @@ pub enum ReadError {
 
     #[error("the ledger failed reading the transaction: {0}")]
     Failed(String),
+
+    /// The transaction was not read, whatever its bytes: this machine could
+    /// not read it just now, such as when the system cannot start one more
+    /// thread.
+    #[error("the transaction could not be read just now: {0}")]
+    Unavailable(String),
 }
 
 /// The serialization tag at the front of `bytes`, without the `midnight:`
@@ -292,20 +302,24 @@ pub fn read(bytes: &[u8]) -> Result<Transaction, ReadError> {
         });
     }
 
-    contained(|| read(bytes))
+    contained(READER_STACK, || read(bytes))
 }
 
-/// Runs `read` on a thread of its own, with a stack of [`READER_STACK`], and
-/// turns a panic into an error.
+/// Runs `read` on a thread of its own, with a stack of `stack` bytes, and
+/// turns a panic into an error. A thread the system cannot start, for want
+/// of threads or memory, leaves the transaction unread for now.
 fn contained(
+    stack: usize,
     read: impl FnOnce() -> Result<Transaction, String> + Send,
 ) -> Result<Transaction, ReadError> {
     thread::scope(|scope| {
         let reader = thread::Builder::new()
             .name("midnight-ledger".into())
-            .stack_size(READER_STACK)
+            .stack_size(stack)
             .spawn_scoped(scope, read)
-            .map_err(|error| ReadError::Failed(format!("cannot start a thread: {error}")))?;
+            .map_err(|error| {
+                ReadError::Unavailable(format!("cannot start a thread to read it: {error}"))
+            })?;
 
         match reader.join() {
             Ok(read) => read.map_err(ReadError::Malformed),
@@ -353,8 +367,20 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn a_reader_thread_that_cannot_start_leaves_the_transaction_unread_for_now() {
+        // No machine can map a stack of 1 PiB, so the thread cannot start.
+        let read = contained(1 << 50, || unreachable!("the thread does not start"));
+
+        assert!(
+            matches!(&read, Err(ReadError::Unavailable(why)) if why.contains("thread")),
+            "{read:?}"
+        );
+    }
+
+    #[test]
     fn a_panic_while_reading_is_an_error() {
-        let read = contained(|| panic!("no such node"));
+        let read = contained(READER_STACK, || panic!("no such node"));
 
         assert_eq!(
             read,
