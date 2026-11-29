@@ -14,9 +14,20 @@
 //! `scale-decode` does, and only skips: it allocates nothing and goes at most
 //! [`MAX_DEPTH`] levels deep. It refuses a list or array that says it holds
 //! more items than there are bytes left, a value nested deeper than
-//! [`MAX_DEPTH`], and more values than [`values_allowed`] gives for the
-//! bytes. Once it passes, `scale-value` reads the same structure within the
-//! same bounds.
+//! [`MAX_DEPTH`], and more values than the bytes allow. Once it passes,
+//! `scale-value` reads the same structure within the same bounds.
+//!
+//! Values are counted in two budgets. A value that takes bytes, such as an
+//! integer or a struct holding one, draws from [`values_allowed`], which grows
+//! with the bytes. A value that takes none, such as an empty tuple or struct,
+//! or an array of them, draws from [`MAX_EMPTY_VALUES`], which does not: an
+//! array repeats such a value as often as the metadata says, so arrays of
+//! arrays of it could make billions of values from a few bytes.
+//!
+//! `scale-value` takes 80 bytes of memory for each value, and 24 more for a
+//! field with a name, plus the name itself, copied from the metadata. So the
+//! values read from `n` bytes take at most `(3 * n + 2 * 1024) * 104` bytes:
+//! about 312 bytes per input byte, plus the field names.
 
 use parity_scale_codec::{Compact, Decode};
 use scale_info::{PortableRegistry, TypeDef, TypeDefPrimitive};
@@ -29,24 +40,35 @@ use super::DecodeError;
 /// and lists.
 pub const MAX_DEPTH: usize = 256;
 
-/// The most values the pass lets `scale-value` make from `bytes` bytes.
+/// The most values that take bytes the pass lets `scale-value` make from
+/// `bytes` bytes.
 ///
-/// Most values take at least one byte, so a real extrinsic makes about one
-/// value per byte, plus the structs and enums around them. A value that takes
-/// no byte, such as an empty struct, can still be repeated by an array, and
-/// arrays of arrays of it make billions of values from a few bytes of
-/// metadata.
+/// The extrinsics and runtime events of real Midnight preprod blocks make at
+/// most 1.1 values per byte: most values take a byte or more, and the structs
+/// and enums around them few. Three per byte leaves room for structs of small
+/// compact integers, which make up to about 2.5, and the constant for short
+/// inputs.
 pub fn values_allowed(bytes: usize) -> usize {
-    bytes.saturating_mul(8).saturating_add(1024)
+    bytes.saturating_mul(3).saturating_add(1024)
 }
+
+/// The most values that take no bytes the pass lets `scale-value` make from
+/// one input, however long. Real extrinsics and events make none, or a
+/// handful, such as the transaction extensions of a signed extrinsic that
+/// add no data.
+pub const MAX_EMPTY_VALUES: usize = 1024;
 
 /// Checks that a value of type `ty`, read from the start of `bytes`, stays
 /// within the bounds above. Bytes after the value are not looked at.
 pub fn check(types: &PortableRegistry, ty: u32, bytes: &[u8]) -> Result<(), DecodeError> {
+    let allowed = values_allowed(bytes.len());
+
     let mut walk = Walk {
         types,
         input: bytes,
-        values_left: values_allowed(bytes.len()),
+        allowed,
+        values_left: allowed,
+        empty_values_left: MAX_EMPTY_VALUES,
     };
 
     walk.value(ty, false, 1)
@@ -55,7 +77,10 @@ pub fn check(types: &PortableRegistry, ty: u32, bytes: &[u8]) -> Result<(), Deco
 struct Walk<'a> {
     types: &'a PortableRegistry,
     input: &'a [u8],
+    /// The values that take bytes the input allows.
+    allowed: usize,
     values_left: usize,
+    empty_values_left: usize,
 }
 
 fn error(message: impl Into<String>) -> DecodeError {
@@ -100,8 +125,32 @@ impl Walk<'_> {
         Ok(())
     }
 
+    /// Counts a value walked, which took bytes when `took_bytes`, against
+    /// its budget.
+    fn count(&mut self, took_bytes: bool) -> Result<(), DecodeError> {
+        let (left, message) = match took_bytes {
+            true => (
+                &mut self.values_left,
+                format!("the bytes would make more than {} values", self.allowed),
+            ),
+            false => (
+                &mut self.empty_values_left,
+                format!(
+                    "the bytes would make more than {MAX_EMPTY_VALUES} values that take no bytes"
+                ),
+            ),
+        };
+
+        *left = left.checked_sub(1).ok_or_else(|| error(message))?;
+
+        Ok(())
+    }
+
     /// Skips a value of type `id`, `depth` levels deep, in compact form when
-    /// `compact`, as `scale-decode` reads it.
+    /// `compact`, as `scale-decode` reads it. The value is counted once
+    /// walked, when it is known whether it took bytes. Its parts are counted
+    /// before it, so a walk that would make too many values stops at the
+    /// first one too many.
     fn value(&mut self, id: u32, compact: bool, depth: usize) -> Result<(), DecodeError> {
         if depth > MAX_DEPTH {
             return Err(error(format!(
@@ -109,13 +158,13 @@ impl Walk<'_> {
             )));
         }
 
-        self.values_left = self.values_left.checked_sub(1).ok_or_else(|| {
-            error(format!(
-                "the bytes would make more than {} values",
-                values_allowed(self.input.len())
-            ))
-        })?;
+        let before = self.input.len();
+        self.walk(id, compact, depth)?;
 
+        self.count(self.input.len() < before)
+    }
+
+    fn walk(&mut self, id: u32, compact: bool, depth: usize) -> Result<(), DecodeError> {
         let ty = self
             .types
             .resolve(id)

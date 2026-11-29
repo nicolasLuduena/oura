@@ -1017,6 +1017,52 @@ mod tests {
         assert_eq!(json!(extrinsic.call.args), json!({}));
     }
 
+    /// Hand-made metadata where `Utility.call` takes `[[(); inner]; outer]`.
+    fn arrays_of_empty_tuples(outer: u32, inner: u32) -> Metadata {
+        hand_made(|types, _| {
+            let call = types.next_type_id();
+            let argument = call + 1;
+
+            types.register_type(named("Call").variant(Variants::new().variant(
+                "call".into(),
+                |variant| {
+                    variant.index(0).fields(
+                        Fields::named().field_portable(|field| field.name("x".into()).ty(argument)),
+                    )
+                },
+            )));
+
+            for (len, item) in [(outer, argument + 1), (inner, argument + 2)] {
+                types.register_type(Type::new(
+                    Path::default(),
+                    vec![],
+                    scale_info::TypeDefArray::new(len, item.into()),
+                    vec![],
+                ));
+            }
+            types.register_type(Type::new(
+                Path::default(),
+                vec![],
+                scale_info::TypeDefTuple::new_portable(vec![]),
+                vec![],
+            ));
+        })
+    }
+
+    #[test]
+    fn many_values_that_take_no_bytes_are_refused_whatever_the_bytes_after_them() {
+        // 80 001 values from no bytes. The padding after them makes the
+        // extrinsic long enough for that many values by its length alone.
+        let mut call = vec![0x00, 0x00];
+        call.extend([0; 10_000]);
+
+        let error = arrays_of_empty_tuples(10_000, 7)
+            .extrinsic(&unsigned(&call))
+            .unwrap_err();
+
+        assert!(error.to_string().contains("take no bytes"), "{error}");
+    }
+
     #[test]
     fn bytes_that_are_not_metadata_are_an_error() {
         let error = Metadata::decode(b"not metadata").err().unwrap();

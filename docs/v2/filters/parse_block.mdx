@@ -80,11 +80,15 @@ restart, until a new Oura could read it. The filter cannot read:
   are not supported yet;
 - a value nested more than 256 levels deep, such as a call wrapping a call wrapping a call, far
   past what any real extrinsic needs;
-- a list that says it holds more items than the extrinsic has bytes left, or bytes that would
-  make far more values than bytes.
+- a list that says it holds more items than the extrinsic has bytes left;
+- bytes that would make more than 3 values per byte, plus 1024, where real extrinsics and
+  events make about one;
+- more than 1024 values that take no bytes at all, such as empty tuples, which an array can
+  repeat as often as the metadata says.
 
 These limits keep a node that sends bad bytes or bad metadata from crashing Oura: the
-decoder trusts the length in front of a list to size it, and follows nested types on the stack.
+decoder trusts the length in front of a list to size it, follows nested types on the stack, and
+takes about 100 bytes of memory for each value it reads.
 
 **Runtime events the filter cannot read do not stop the pipeline either.** The same limits
 apply to them. The events are a list of records with nothing to mark where one ends, so a record
