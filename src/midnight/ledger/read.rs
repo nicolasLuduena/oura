@@ -10,14 +10,16 @@
 //! own instead.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::io;
 
-use midnight_serialize::{tagged_deserialize, Tagged};
+use midnight_base_crypto::hash::PersistentHashWriter;
+use midnight_serialize::{tagged_deserialize, tagged_serialize, Tagged};
 
 use super::coin_structure::coin::UserAddress;
 use super::ledger::structure::{
     ClaimKind as LedgerClaimKind, ClaimRewardsTransaction, ContractAction as LedgerAction,
-    ProofMarker, StandardTransaction, Transaction as LedgerTransaction, UnshieldedOffer,
+    ContractDeploy, ProofMarker, StandardTransaction, Transaction as LedgerTransaction,
+    UnshieldedOffer,
 };
 use super::storage::DefaultDB;
 use super::transient_crypto::commitment::PureGeneratorPedersen;
@@ -26,7 +28,8 @@ use super::zswap::Offer as LedgerShieldedOffer;
 use super::{Signature, LEDGER_VERSION};
 use crate::midnight::ledger::{
     entry_point_name, ActionKind, Claim, ClaimKind, ContractAction, DustActions, Kind, Part,
-    ShieldedOffer, Transaction, UnshieldedInput, UnshieldedOutput, MAX_ITEMS, MAX_TRANSACTION_SIZE,
+    ShieldedOffer, Transaction, UnshieldedInput, UnshieldedOutput, MAX_HASHED_BYTES, MAX_ITEMS,
+    MAX_TRANSACTION_SIZE,
 };
 
 /// A transaction as the chain carries it: signed, proven and bound.
@@ -292,10 +295,9 @@ struct Actions {
     /// [`MAX_ITEMS`] calls, one long name repeated could still make a large
     /// record, and the names of a transaction's distinct calls fit in it.
     name_bytes_left: usize,
-    /// The address of each deployment read so far, by the hash of its
-    /// storage node. The ledger hashes a deployment's whole initial state to
-    /// make its address, so a deployment repeated many times is hashed once.
-    deployed: BTreeMap<super::storage::arena::ArenaHash, [u8; 32]>,
+    /// How many more bytes may be hashed to make the addresses of the
+    /// deployments: see [`MAX_HASHED_BYTES`].
+    hash_bytes_left: usize,
 }
 
 impl Default for Actions {
@@ -303,7 +305,7 @@ impl Default for Actions {
         Self {
             read: vec![],
             name_bytes_left: MAX_TRANSACTION_SIZE,
-            deployed: BTreeMap::new(),
+            hash_bytes_left: MAX_HASHED_BYTES,
         }
     }
 }
@@ -347,10 +349,7 @@ impl Actions {
                 segment,
                 parts: vec![Part::Fallible],
                 kind: ActionKind::Deploy,
-                contract: *self
-                    .deployed
-                    .entry(deploy.hash())
-                    .or_insert_with(|| deploy.address().0 .0),
+                contract: self.address(deploy)?,
                 entry_point: None,
             },
             LedgerAction::Maintain(update) => ContractAction {
@@ -364,6 +363,45 @@ impl Actions {
 
         self.read.push(action);
 
+        Ok(())
+    }
+
+    /// The address of the contract `deploy` deploys, as the ledger makes
+    /// it: the SHA-256 of the deployment, tag included. The deployment is
+    /// written out in full to be hashed, its whole initial state with it, so
+    /// the bytes are taken from what is left to hash.
+    fn address(&mut self, deploy: &ContractDeploy<DefaultDB>) -> Result<[u8; 32], String> {
+        let mut hasher = BoundedHasher {
+            hasher: PersistentHashWriter::new(),
+            left: &mut self.hash_bytes_left,
+        };
+
+        tagged_serialize(deploy, &mut hasher).map_err(|_| {
+            format!("its deployments take more than {MAX_HASHED_BYTES} bytes to hash")
+        })?;
+
+        Ok(hasher.hasher.finalize().0)
+    }
+}
+
+/// Hashes what is written to it, up to the bytes `left`, and fails past
+/// them.
+struct BoundedHasher<'a> {
+    hasher: PersistentHashWriter,
+    left: &'a mut usize,
+}
+
+impl io::Write for BoundedHasher<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        *self.left = self
+            .left
+            .checked_sub(bytes.len())
+            .ok_or_else(|| io::Error::other("too many bytes to hash"))?;
+
+        io::Write::write(&mut self.hasher, bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }

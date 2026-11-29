@@ -28,7 +28,9 @@
 //! as it reads, and refuses a transaction that holds more than [`MAX_ITEMS`].
 //! The Ledger 8 crates check such a list as they read it by walking every
 //! copy, so for Ledger 8, [`read`] first counts the copies from the bytes
-//! alone; `v8` says how.
+//! alone; `v8` says how. Deployments can share their initial state in the
+//! same way, and each one's address is a hash of its whole state, so [`read`]
+//! also bounds the bytes it hashes for them.
 
 use std::thread;
 
@@ -53,6 +55,19 @@ pub const MAX_TRANSACTION_SIZE: usize = 4 << 20;
 /// call carries a proof of its own. That leaves room for a few thousand items
 /// at most.
 pub const MAX_ITEMS: usize = 10_000;
+
+/// The most bytes [`read`] hashes to make the addresses of one transaction's
+/// deployments, all together: as many as [`MAX_TRANSACTION_SIZE`]. A
+/// transaction with more is malformed.
+///
+/// A deployment's address is the hash of the deployment written out in
+/// full, its whole initial state with it. Deployments that share a state
+/// hold it once in the transaction, but each is hashed in full, so a
+/// transaction under the size cap could otherwise take minutes to read: a
+/// thousand deployments that share a state of a few megabytes, each with a
+/// nonce of its own. A transaction whose deployments share nothing hashes
+/// about as many bytes as it takes.
+const MAX_HASHED_BYTES: usize = MAX_TRANSACTION_SIZE;
 
 /// The stack of the thread that reads a transaction. The ledger's
 /// deserializer recurses once for each level of nesting, up to 250 levels in

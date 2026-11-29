@@ -11,6 +11,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use midnight_base_crypto::fab::AlignedValue;
 use midnight_base_crypto::hash::HashOutput;
 use midnight_base_crypto::time::Timestamp;
 use midnight_serialize::{tagged_deserialize, tagged_serialize};
@@ -27,9 +28,9 @@ use super::ledger::structure::{
     ContractCall, ContractDeploy, Intent, IntentHash, MaintenanceUpdate, ProofMarker,
     StandardTransaction, Transaction as LedgerTransaction, UnshieldedOffer, UtxoOutput, UtxoSpend,
 };
-use super::onchain_runtime::state::ContractState;
+use super::onchain_runtime::state::{ChargedState, ContractState, StateValue};
 use super::storage::arena::Sp;
-use super::storage::storage::Array;
+use super::storage::storage::{Array, HashMap};
 use super::storage::{DefaultDB, Storable};
 use super::transient_crypto::commitment::{Pedersen, PureGeneratorPedersen};
 use super::transient_crypto::curve::Fr;
@@ -652,4 +653,61 @@ fn entry_point_names_repeated_past_the_size_cap_are_refused() {
         "{:?}",
         read.map(|_| ())
     );
+}
+
+/// A contract state of about `cells` times 30 KB: a map of that many cells,
+/// each of 30,000 bytes of its own, as a cell holds at most 32 KiB.
+pub fn large_state(cells: u8) -> ContractState<DefaultDB> {
+    let map = (1..=cells).fold(HashMap::new(), |map, cell| {
+        let value = StateValue::Cell(Sp::new(AlignedValue::from(vec![cell; 30_000])));
+        map.insert(AlignedValue::from(vec![cell]), value)
+    });
+
+    ContractState {
+        data: ChargedState::new(StateValue::Map(map)),
+        ..ContractState::default()
+    }
+}
+
+/// A deployment of `state`, made unique by `nonce`.
+pub fn deployment(state: &ContractState<DefaultDB>, nonce: u8) -> ContractDeploy<DefaultDB> {
+    ContractDeploy {
+        initial_state: state.clone(),
+        nonce: hash(nonce),
+    }
+}
+
+#[test]
+fn a_deployment_with_a_large_state_is_given_its_address() {
+    let deploy = deployment(&large_state(8), 5);
+
+    let tx = read(with_intent(|intent| {
+        intent.actions = Array::from(vec![Action::Deploy(Sp::new(deploy.clone()))]);
+    }))
+    .unwrap();
+
+    // The ledger's own address for it: the hash of the deployment.
+    let contracts: Vec<_> = tx.contract_actions.iter().map(|a| a.contract).collect();
+    assert_eq!(contracts, [deploy.address().0 .0]);
+}
+
+#[test]
+fn many_deployments_that_share_one_large_state_are_refused_quickly() {
+    // 64 deployments, each with a nonce of its own, of one 240 KB state.
+    // The transaction holds the state once, but each deployment's address
+    // is the hash of its whole state: 15 MB to hash in all.
+    let state = large_state(8);
+    let deployments: Vec<_> = (0..64)
+        .map(|nonce| Action::Deploy(Sp::new(deployment(&state, nonce))))
+        .collect();
+
+    let bytes = standard_bytes(with_intent(|intent| {
+        intent.actions = Array::from(deployments.clone());
+    }));
+    assert!(bytes.len() < 1 << 20, "{} bytes", bytes.len());
+
+    let (read, took) = timed_read(&bytes);
+
+    assert!(refused(&read, "to hash"), "{:?}", read.map(|_| ()));
+    assert!(took < Duration::from_secs(10), "took {took:?}");
 }
