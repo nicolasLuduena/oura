@@ -51,6 +51,15 @@ a `daemon.toml`, `daemon::ConfigRoot` reads `[chain]` first and looks the source
 among that chain's sources. Deserializing a `sources::Config` on its own reads a Cardano
 source.
 
+Filters work the same way. `filters::Config` holds the filters that read records of any chain
+and the Cardano ones. A filter set in code for a chain other than the context's refuses to
+start, and `daemon::ConfigRoot` looks each `[[filters]]` entry up among the filters of the chain
+`[chain]` names.
+
+Both `sources::Config` and `filters::Config` implement `framework::ChainStage`, whose `name()`
+gives the stage's `type` and whose `reads()` gives the chain whose records it reads, or `None`
+for a filter that reads records of any chain.
+
 ## Positions in the chain
 
 Every event carries a `Point` from `oura::framework`. A point is either `Point::Origin`, the

@@ -311,6 +311,123 @@ mod midnight {
         assert!(error.contains("N2N"), "{error}");
     }
 
+    /// A pipeline on `chain`, as written in `name`, with these `[[filters]]`.
+    fn with_filters(chain: &str, filters: &str) -> String {
+        let (network, source) = match chain {
+            "midnight" => ("", "type = \"JsonRpc\"\nurl = \"ws://localhost:9944\""),
+            _ => (
+                "type = \"mainnet\"",
+                "type = \"N2N\"\npeers = [\"localhost:3001\"]",
+            ),
+        };
+
+        format!(
+            r#"
+            [chain]
+            name = "{chain}"
+            {network}
+
+            [source]
+            {source}
+
+            [intersect]
+            type = "Tip"
+
+            {filters}
+
+            [sink]
+            type = "Stdout"
+            "#
+        )
+    }
+
+    /// The filters that read records of any chain, as `[[filters]]`.
+    const NEUTRAL_FILTERS: &str = r#"
+        [[filters]]
+        type = "Noop"
+
+        [[filters]]
+        type = "IntoJson"
+
+        [[filters]]
+        type = "RollbackBuffer"
+        min_depth = 2
+
+        [[filters]]
+        type = "WorkStats"
+        "#;
+
+    #[test]
+    fn filters_that_read_any_chain_load_under_both_chains() {
+        for chain in ["cardano", "midnight"] {
+            let config = load(&with_filters(chain, NEUTRAL_FILTERS));
+            let filters = config.filters.unwrap();
+
+            assert!(
+                matches!(
+                    filters.as_slice(),
+                    [
+                        oura::filters::Config::Noop(_),
+                        oura::filters::Config::IntoJson(_),
+                        oura::filters::Config::RollbackBuffer(_),
+                        oura::filters::Config::WorkStats(_),
+                    ]
+                ),
+                "under {chain}"
+            );
+        }
+    }
+
+    #[test]
+    fn filters_that_read_any_chain_start_under_midnight() {
+        let config = load(&with_filters("midnight", NEUTRAL_FILTERS));
+
+        start(config).unwrap();
+    }
+
+    /// Each Cardano filter, as a `[[filters]]` entry that loads under Cardano.
+    const CARDANO_FILTERS: [(&str, &str); 4] = [
+        ("SplitBlock", "[[filters]]\ntype = \"SplitBlock\""),
+        ("ParseCbor", "[[filters]]\ntype = \"ParseCbor\""),
+        ("LegacyV1", "[[filters]]\ntype = \"LegacyV1\""),
+        (
+            "Select",
+            "[[filters]]\ntype = \"Select\"\nskip_uncertain = false\npredicate = \"addr1qx2fxv2umyhttkxyxp8x0dlpdt3k6cwng5pxj3jhsydzer3n0d3vllmyqwsx5wktcd8cc3sq835lu7drv2xwl2wywfgse35a3x\"",
+        ),
+    ];
+
+    #[test]
+    fn each_cardano_filter_entry_loads_under_cardano() {
+        for (filter, entry) in CARDANO_FILTERS {
+            let config = load(&with_filters("cardano", entry));
+
+            assert_eq!(config.filters.unwrap().len(), 1, "{filter}");
+        }
+    }
+
+    #[test]
+    fn a_cardano_filter_under_midnight_is_refused_when_the_file_loads() {
+        for (filter, filters) in CARDANO_FILTERS {
+            let error = load_error(&with_filters("midnight", filters));
+
+            assert!(error.contains("midnight"), "{error}");
+            assert!(error.contains("[[filters]]"), "{error}");
+            assert!(error.contains(filter), "{error}");
+            assert!(error.contains("RollbackBuffer"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_cardano_filter_set_in_code_under_midnight_fails_at_start() {
+        let mut config = load(JSON_RPC_UNDER_MIDNIGHT);
+        config.filters = Some(vec![oura::filters::Config::SplitBlock(Default::default())]);
+
+        let message = start_error(config);
+
+        assert!(message.contains("SplitBlock"), "{message}");
+        assert!(message.contains("midnight"), "{message}");
+    }
+
     #[test]
     fn a_source_set_in_code_for_another_chain_fails_at_start() {
         let mut config = load(JSON_RPC_UNDER_MIDNIGHT);

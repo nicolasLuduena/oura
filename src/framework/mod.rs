@@ -16,7 +16,7 @@ pub mod point;
 #[cfg(feature = "midnight")]
 pub mod midnight;
 
-pub use chain::{Chain, ChainConfig};
+pub use chain::{Chain, ChainConfig, ChainStage};
 pub use errors::*;
 pub use point::Point;
 

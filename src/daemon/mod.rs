@@ -11,9 +11,9 @@ pub struct MetricsConfig {
 
 /// A whole `daemon.toml`.
 ///
-/// `[chain]` is read first, and the `type` of `[source]` is looked up in the
-/// sources of that chain. A name the chain does not have stops the file from
-/// loading.
+/// `[chain]` is read first, and the `type` of `[source]` and of each
+/// `[[filters]]` is looked up among the stages of that chain. A name the chain
+/// does not have stops the file from loading.
 #[derive(Deserialize)]
 #[serde(try_from = "FileConfigRoot")]
 pub struct ConfigRoot {
@@ -27,11 +27,12 @@ pub struct ConfigRoot {
     pub metrics: Option<MetricsConfig>,
 }
 
-/// `daemon.toml` as written, before `[source]` is looked up in its chain.
+/// `daemon.toml` as written, before `[source]` and `[[filters]]` are looked
+/// up in its chain.
 #[derive(Deserialize)]
 struct FileConfigRoot {
     source: config::Value,
-    filters: Option<Vec<filters::Config>>,
+    filters: Option<Vec<config::Value>>,
     sink: sinks::Config,
     intersect: IntersectConfig,
     chain: Option<ChainConfig>,
@@ -50,8 +51,16 @@ impl TryFrom<FileConfigRoot> for ConfigRoot {
             .map_or(Chain::Cardano, ChainConfig::chain);
 
         Ok(ConfigRoot {
-            source: read_source(chain, file.source)?,
-            filters: file.filters,
+            source: read_in_chain(chain, file.source)?,
+            filters: file
+                .filters
+                .map(|filters| {
+                    filters
+                        .into_iter()
+                        .map(|filter| read_in_chain(chain, filter))
+                        .collect::<Result<_, _>>()
+                })
+                .transpose()?,
             sink: file.sink,
             intersect: file.intersect,
             chain: file.chain,
@@ -62,18 +71,17 @@ impl TryFrom<FileConfigRoot> for ConfigRoot {
     }
 }
 
-/// Reads `[source]` from the sources of `chain`.
-fn read_source(chain: Chain, source: config::Value) -> Result<sources::Config, String> {
+/// Reads a stage's settings from the list of `chain`: the stage's `type` is
+/// looked up among that chain's stages of its kind.
+fn read_in_chain<T: ChainStage>(chain: Chain, value: config::Value) -> Result<T, String> {
     let read = match chain {
-        Chain::Cardano => source.try_deserialize::<sources::Config>(),
+        Chain::Cardano => value.try_deserialize::<T>(),
 
         #[cfg(feature = "midnight")]
-        Chain::Midnight => source
-            .try_deserialize::<sources::midnight::Config>()
-            .map(sources::Config::Midnight),
+        Chain::Midnight => value.try_deserialize::<T::Midnight>().map(Into::into),
     };
 
-    read.map_err(|error| format!("[source] on the {chain} chain: {error}"))
+    read.map_err(|error| format!("{} on the {chain} chain: {error}", T::SECTION))
 }
 
 impl ConfigRoot {
