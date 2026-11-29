@@ -12,8 +12,12 @@ config. (For where filters fit in the bigger picture, see [How it works](/oura/v
 
 ## The typical pipeline shape
 
-A source emits raw CBOR blocks. From there, most pipelines compose a few filters to get the
-data into a useful shape. A very common chain is:
+A source emits raw blocks. From there, most pipelines compose a few filters to get the data into
+a useful shape. Which filters exist depends on the chain `[chain]` names: Oura looks up each
+filter name among that chain's filters, so a Cardano filter such as `ParseCbor` does not load in
+a Midnight pipeline, and the reverse.
+
+A very common Cardano chain is:
 
 ```
 SplitBlock → ParseCbor → Select → sink
@@ -22,22 +26,36 @@ SplitBlock → ParseCbor → Select → sink
 That is: break each block into its transactions, decode them into structured records, then
 keep only the ones you care about.
 
+The Midnight counterpart, under `[chain] name = "midnight"`, is:
+
+```
+ParseBlock → SplitBlock → ParseTransaction → Select → sink
+```
+
+That is: read each raw block, break it into its transactions, read each one with the Midnight
+ledger, which also sends the events its contracts emit, then keep only the ones you care about.
+`SplitBlock` and `Select` here are Midnight's own filters, which share their names with
+Cardano's.
+
 ## Which filter does what?
 
-| Filter | What it does | Notes |
-| :----- | :----------- | :---- |
-| [Split Block](/oura/v2/filters/split_block) | breaks a block into one event per transaction | run it first when you want tx-level processing |
-| [Parse CBOR](/oura/v2/filters/parse_cbor) | decodes raw CBOR into structured blocks/txs ([UTxORPC](https://utxorpc.org/cardano)) | required before `Select` and most downstream logic |
-| [Select](/oura/v2/filters/select) | keeps only events matching a predicate (address, asset, datum, metadata…) | needs `ParseCbor` earlier in the chain |
-| [Into JSON](/oura/v2/filters/into_json) | converts any record into generic JSON | handy for sinks that just want JSON |
-| [Legacy V1](/oura/v2/filters/legacy_v1) | reshapes records into the Oura v1 event schema | for compatibility with v1 consumers |
-| [Rollback Buffer](/oura/v2/filters/rollback_buffer) | holds blocks until they're _N_ deep, absorbing shallow rollbacks | trades a little latency for fewer rollback events |
-| [Work Stats](/oura/v2/filters/work_stats) | tracks progress and can stop the pipeline at a target | this is how [finalization](/oura/v2/advanced/finalize_options) works in v2 |
-| [Wasm](/oura/v2/filters/wasm) | runs your own plugin compiled to WebAssembly | for custom logic in any WASM language |
-| [Midnight Parse Block](/oura/v2/filters/parse_block) | reads raw Midnight blocks into header fields, extrinsics and runtime events | Midnight only; needs the `midnight` feature |
-| [Midnight Split Block](/oura/v2/filters/midnight_split_block) | breaks a parsed Midnight block into one event per Midnight transaction | Midnight's `SplitBlock`; needs `ParseBlock` before it and the `midnight` feature |
-| [Midnight Parse Transaction](/oura/v2/filters/midnight_parse_transaction) | reads each Midnight transaction with the Midnight ledger: hash, contract actions, unshielded coins, shielded counts, Dust actions, expiry; then sends each event its contracts emit | Midnight only; needs `SplitBlock` before it and the `midnight` feature |
-| [Midnight Select](/oura/v2/filters/midnight_select) | keeps only the Midnight records of some kinds, of some contracts, or of some contract events | Midnight's `Select`; needs `ParseTransaction` before it to select by contract or event, and the `midnight` feature |
+Each filter the code knows, with the chains it loads under.
+
+| Filter | Chain | What it does | Notes |
+| :----- | :---- | :----------- | :---- |
+| [Noop](/oura/v2/filters/noop) | every chain | passes every event through unchanged | a placeholder |
+| [Into JSON](/oura/v2/filters/into_json) | every chain | converts any record into generic JSON | handy for sinks that just want JSON |
+| [Rollback Buffer](/oura/v2/filters/rollback_buffer) | every chain | holds blocks until they're _N_ deep, absorbing shallow rollbacks | trades a little latency for fewer rollback events |
+| [Work Stats](/oura/v2/filters/work_stats) | every chain | tracks progress and can stop the pipeline at a target | this is how [finalization](/oura/v2/advanced/finalize_options) works in v2 |
+| [Wasm](/oura/v2/filters/wasm) | every chain | runs your own plugin compiled to WebAssembly | `WasmPlugin`; needs the `wasm` feature |
+| [Split Block](/oura/v2/filters/split_block) | Cardano | breaks a block into one event per transaction | run it first when you want tx-level processing |
+| [Parse CBOR](/oura/v2/filters/parse_cbor) | Cardano | decodes raw CBOR into structured blocks/txs ([UTxORPC](https://utxorpc.org/cardano)) | required before `Select` and most downstream logic |
+| [Select](/oura/v2/filters/select) | Cardano | keeps only events matching a predicate (address, asset, datum, metadata…) | needs `ParseCbor` earlier in the chain |
+| [Legacy V1](/oura/v2/filters/legacy_v1) | Cardano | reshapes records into the Oura v1 event schema | for compatibility with v1 consumers |
+| [Midnight Parse Block](/oura/v2/filters/parse_block) | Midnight | reads raw Midnight blocks into header fields, extrinsics and runtime events | `ParseBlock`; needs the `midnight` feature |
+| [Midnight Split Block](/oura/v2/filters/midnight_split_block) | Midnight | breaks a parsed Midnight block into one event per Midnight transaction | Midnight's `SplitBlock`; needs `ParseBlock` before it and the `midnight` feature |
+| [Midnight Parse Transaction](/oura/v2/filters/midnight_parse_transaction) | Midnight | reads each Midnight transaction with the Midnight ledger: hash, contract actions, unshielded coins, shielded counts, Dust actions, expiry; then sends each event its contracts emit | `ParseTransaction`; needs `SplitBlock` before it and the `midnight` feature |
+| [Midnight Select](/oura/v2/filters/midnight_select) | Midnight | keeps only the Midnight records of some kinds, of some contracts, or of some contract events | Midnight's `Select`; needs `ParseTransaction` before it to select by contract or event, and the `midnight` feature |
 
 :::tip
 The shape of the `record` each filter produces is documented in the
