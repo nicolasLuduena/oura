@@ -49,6 +49,20 @@ flowchart LR
   src[JsonRpc source] --> parse[ParseBlock filter] --> split[SplitBlock filter] --> sink[Stdout sink]
 ```
 
+To read each transaction too, uncomment `ParseTransaction` as well. It reads each raw
+transaction with the Midnight ledger into a transaction record: its `hash`, the
+`contract_actions` it takes (each contract called, deployed or maintained, and a call's
+`entry_point`), the `unshielded_inputs` and `unshielded_outputs` it spends and creates, how many
+shielded coins it touches (`shielded_offers`), what its `dust_actions` offer towards its fees,
+and its `ttl`. It reads Ledger 9 transactions; one it cannot read, such as one of an older
+ledger version, goes on with its `hex` and why, under `error`. The record says what the
+transaction asks for, not whether the chain applied it.
+
+```mermaid
+flowchart LR
+  src[JsonRpc source] --> parse[ParseBlock filter] --> split[SplitBlock filter] --> tx[ParseTransaction filter] --> sink[Stdout sink]
+```
+
 ## Rollbacks
 
 The node can change to another fork. The source then sends a `reset` event to the last block
@@ -64,7 +78,7 @@ takes back more still reaches it as a `reset`.
   to use another node; `wss://` URLs work too. The source reads each block's runtime events from the
   node's state, so to start more than a few hundred blocks behind the head, the node must still
   have old state: use an archive node.
-- Built with the `midnight` feature.
+- Built with the `midnight` feature, on Linux: the feature is built and tested on Linux only.
 
 ## Resume after a restart
 

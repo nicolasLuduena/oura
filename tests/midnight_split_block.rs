@@ -6,17 +6,13 @@
 mod common;
 
 use common::midnight::{
-    metadata, parse_block, point, preprod_block, raw_block, unhex, PREPROD, PREPROD_VERSION,
+    metadata, parse_block, point, preprod_block, raw_block, split_block, unhex, PREPROD,
+    PREPROD_VERSION,
 };
 use common::run_stage_on;
-use oura::filters;
 use oura::framework::midnight::RawTransaction;
 use oura::framework::*;
 use serde_json::{json, Value};
-
-fn split_block() -> filters::Config {
-    filters::Config::Midnight(filters::midnight::Config::SplitBlock(Default::default()))
-}
 
 async fn split(events: Vec<ChainEvent>) -> Vec<ChainEvent> {
     run_stage_on(PREPROD, split_block(), events, None).await

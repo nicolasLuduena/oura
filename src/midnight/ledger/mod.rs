@@ -1,0 +1,343 @@
+//! Reads Midnight transactions with the Midnight ledger.
+//!
+//! A Midnight transaction is the serialization of the ledger's own types,
+//! after a text tag that names them, such as
+//! `midnight:transaction[v12](signature[v2],proof,pedersen-schnorr[v1]):`.
+//! Each ledger version writes its transactions with its own types, under its
+//! own tag, so the tag says which version's crates read the bytes. [`read`]
+//! turns the bytes into a [`Transaction`]: a plain description of what the
+//! transaction does, the same for every ledger version.
+//!
+//! What a transaction says is not what the chain did with it: a transaction
+//! can fail, or apply only in part. The block's runtime events say that.
+//!
+//! The bytes come from a node, so they are not trusted. The ledger's
+//! deserializer bounds what it preallocates for a length it reads, and how
+//! deep values may nest. On top of that, [`read`] refuses transactions over
+//! [`MAX_TRANSACTION_SIZE`], and reads each one on a thread of its own, with
+//! a stack sized for the deepest nesting the deserializer allows, so that a
+//! panic in the ledger's crates comes back as an error, and does not take the
+//! caller down.
+//!
+//! The ledger keeps lists as trees in which identical subtrees are written
+//! once, so a few kilobytes can hold a list of millions of copies of one
+//! item. No valid transaction repeats an item, but the deserializer does not
+//! check that. So before it walks any list, [`read`] adds up the lengths of
+//! every list it would walk, which the ledger keeps with each list and checks
+//! as it reads, and refuses a transaction that holds more than [`MAX_ITEMS`].
+
+use std::thread;
+
+mod v9;
+
+/// The largest transaction [`read`] reads, in bytes: 4 MiB, four times the
+/// 1 MiB the Midnight ledger allows a transaction at launch.
+pub const MAX_TRANSACTION_SIZE: usize = 4 << 20;
+
+/// The most items [`read`] reads from one transaction: its intents, contract
+/// actions, unshielded inputs and outputs, shielded offers and the shielded
+/// coins in them, and Dust spends and registrations, all together. A
+/// transaction with more is malformed.
+///
+/// No block can hold a transaction with that many. Under Ledger 9's initial
+/// limits, a block's transactions take at most 200,000 bytes, and write at
+/// most 50,000 bytes to the chain's state. The ledger rejects a transaction
+/// that repeats an input, a nullifier or a registration, each of which holds
+/// a key, hash or nullifier of 32 bytes or more of its own; each output adds a
+/// coin to the state; and each contract call carries a proof of its own. That
+/// leaves room for a few thousand items at most.
+pub const MAX_ITEMS: usize = 10_000;
+
+/// The stack of the thread that reads a transaction. The ledger's
+/// deserializer recurses once for each level of nesting, up to 250 levels in
+/// a release build.
+const READER_STACK: usize = 64 << 20;
+
+/// What a Midnight transaction does, as its bytes say.
+///
+/// A standard transaction is made of intents, each under a segment number of
+/// its own, which its maker picks, and which is never 0. Each intent has a
+/// guaranteed part and a fallible part. The chain applies the guaranteed
+/// parts of every intent first, as one, and the transaction fails if any of
+/// them fails. Then it applies each intent's fallible part, in segment order,
+/// and one that fails takes back only its own effects. So each action, input
+/// and output says which segment and which part it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Transaction {
+    /// The transaction's hash: the hash the chain and explorers know it by.
+    pub hash: [u8; 32],
+    /// The ledger version the transaction is written in, such as 9.
+    pub ledger_version: u32,
+    pub kind: Kind,
+    /// When the transaction expires, in seconds since the Unix epoch: the
+    /// earliest time to live of its intents. The chain does not take it in a
+    /// block after then. `None` for a transaction without intents.
+    pub ttl: Option<u64>,
+    /// The contract actions of its intents, in segment order, and in each
+    /// intent in the order they run.
+    pub contract_actions: Vec<ContractAction>,
+    /// The unshielded coins it spends, in segment order, each intent's
+    /// guaranteed ones first.
+    pub unshielded_inputs: Vec<UnshieldedInput>,
+    /// The unshielded coins it creates, in the same order as the inputs.
+    pub unshielded_outputs: Vec<UnshieldedOutput>,
+    /// Its shielded offers: the guaranteed one first, then the fallible ones
+    /// in segment order. Shielded coins are private, so only their counts
+    /// are given.
+    pub shielded_offers: Vec<ShieldedOffer>,
+    pub dust_actions: DustActions,
+}
+
+/// The kind of a transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Kind {
+    /// A transaction made of intents and shielded offers.
+    Standard,
+    /// A claim of unshielded rewards. It has no intents and no Dust spends.
+    ClaimRewards(Claim),
+}
+
+/// What a claim transaction claims.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Claim {
+    pub kind: ClaimKind,
+    /// The address of who claims: the hash of the key that signs the claim.
+    pub owner: [u8; 32],
+    /// The amount claimed, in the smallest unit of Night.
+    pub value: u128,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimKind {
+    /// Block rewards.
+    Reward,
+    /// Night sent from Cardano.
+    CardanoBridge,
+}
+
+/// The part of an intent something belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    Guaranteed,
+    Fallible,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionKind {
+    /// A call of one of a contract's entry points.
+    Call,
+    /// The deployment of a new contract.
+    Deploy,
+    /// A change to a contract's verifier keys or maintenance authority.
+    Maintain,
+}
+
+/// A contract action of an intent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContractAction {
+    /// The segment of the intent that holds the action.
+    pub segment: u16,
+    /// The parts the action runs in. A call runs a transcript in each part
+    /// it has one for, so it can run in both, or in none. A deployment and a
+    /// maintenance update run in the fallible part.
+    pub parts: Vec<Part>,
+    pub kind: ActionKind,
+    /// The address of the contract: the one called or maintained, or the
+    /// one deployed.
+    pub contract: [u8; 32],
+    /// The name of the entry point a call calls. `None` for a deployment or
+    /// maintenance update, and for a call whose entry point is not text.
+    pub entry_point: Option<String>,
+}
+
+/// An unshielded coin a transaction spends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnshieldedInput {
+    /// The segment of the intent that spends it.
+    pub segment: u16,
+    pub part: Part,
+    /// The address of the coin's owner: the hash of the key that signs the
+    /// spend.
+    pub owner: [u8; 32],
+    pub token_type: [u8; 32],
+    /// The coin's value, in the smallest unit of its token.
+    pub value: u128,
+    /// The hash of the intent that created the coin.
+    pub intent_hash: [u8; 32],
+    /// The coin's place among the outputs of that intent.
+    pub output_no: u32,
+}
+
+/// An unshielded coin a transaction creates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnshieldedOutput {
+    /// The segment of the intent that creates it.
+    pub segment: u16,
+    pub part: Part,
+    /// The address the coin goes to.
+    pub owner: [u8; 32],
+    pub token_type: [u8; 32],
+    /// The coin's value, in the smallest unit of its token.
+    pub value: u128,
+}
+
+/// How many shielded coins one shielded offer touches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShieldedOffer {
+    /// 0 for the guaranteed offer, which belongs to no intent, and the
+    /// segment of the intent for a fallible one.
+    pub segment: u16,
+    pub part: Part,
+    /// The coins it spends.
+    pub inputs: u32,
+    /// The coins it creates.
+    pub outputs: u32,
+    /// The coins it creates and spends at once.
+    pub transients: u32,
+}
+
+/// What a transaction's Dust actions say about paying its fees. Fees are
+/// paid in Dust, and amounts are in SPECK, the smallest unit of Dust.
+///
+/// The fee the chain charges is not here: it comes from the chain's fee
+/// prices at the block, which are in the chain's state, not in the
+/// transaction. The chain takes it from what the Dust spends offer first,
+/// then from each Dust registration in turn, up to what the registration
+/// allows and the Dust its Night has generated.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DustActions {
+    /// How many Dust spends it makes.
+    pub spends: u32,
+    /// The Dust its Dust spends offer for the fees: the sum of their
+    /// `v_fee`.
+    pub fee_offered_by_spends: u128,
+    /// How many Dust registrations it makes.
+    pub registrations: u32,
+    /// The most Dust its Dust registrations allow the chain to take for the
+    /// fees, from the Dust their Night has generated: the sum of their
+    /// `allow_fee_payment`.
+    pub fee_allowed_from_registrations: u128,
+}
+
+/// Why a transaction cannot be read.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ReadError {
+    #[error("the bytes do not start with a Midnight serialization tag")]
+    NotTagged,
+
+    #[error("Oura does not read this ledger version: the transaction is tagged `{0}`")]
+    UnsupportedVersion(String),
+
+    #[error("the transaction takes {size} bytes, more than the {limit} Oura reads")]
+    TooLarge { size: usize, limit: usize },
+
+    #[error("the transaction is malformed: {0}")]
+    Malformed(String),
+
+    #[error("the ledger failed reading the transaction: {0}")]
+    Failed(String),
+}
+
+/// The serialization tag at the front of `bytes`, without the `midnight:`
+/// in front of it and the `:` after it, such as
+/// `transaction[v12](signature[v2],proof,pedersen-schnorr[v1])`.
+fn tag(bytes: &[u8]) -> Option<&str> {
+    /// How far into the bytes a tag may end.
+    const LONGEST: usize = 512;
+
+    let rest = bytes.strip_prefix(b"midnight:")?;
+    let end = rest.iter().take(LONGEST).position(|byte| *byte == b':')?;
+
+    std::str::from_utf8(&rest[..end]).ok()
+}
+
+/// Reads a Midnight transaction from its bytes, of any ledger version Oura
+/// reads: Ledger 9.
+pub fn read(bytes: &[u8]) -> Result<Transaction, ReadError> {
+    let tag = tag(bytes).ok_or(ReadError::NotTagged)?;
+
+    let read: fn(&[u8]) -> Result<Transaction, String> = match tag {
+        tag if tag == v9::tag() => v9::read,
+        other => return Err(ReadError::UnsupportedVersion(other.to_string())),
+    };
+
+    if bytes.len() > MAX_TRANSACTION_SIZE {
+        return Err(ReadError::TooLarge {
+            size: bytes.len(),
+            limit: MAX_TRANSACTION_SIZE,
+        });
+    }
+
+    contained(|| read(bytes))
+}
+
+/// Runs `read` on a thread of its own, with a stack of [`READER_STACK`], and
+/// turns a panic into an error.
+fn contained(
+    read: impl FnOnce() -> Result<Transaction, String> + Send,
+) -> Result<Transaction, ReadError> {
+    thread::scope(|scope| {
+        let reader = thread::Builder::new()
+            .name("midnight-ledger".into())
+            .stack_size(READER_STACK)
+            .spawn_scoped(scope, read)
+            .map_err(|error| ReadError::Failed(format!("cannot start a thread: {error}")))?;
+
+        match reader.join() {
+            Ok(read) => read.map_err(ReadError::Malformed),
+            Err(panic) => Err(ReadError::Failed(panic_message(panic.as_ref()))),
+        }
+    })
+}
+
+/// The message a panic was raised with.
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
+    match panic
+        .downcast_ref::<&str>()
+        .map(|text| text.to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+    {
+        Some(message) => format!("it panicked: {message}"),
+        None => "it panicked".into(),
+    }
+}
+
+/// An entry point's name, when it is text.
+fn entry_point_name(bytes: &[u8]) -> Option<String> {
+    std::str::from_utf8(bytes)
+        .ok()
+        .filter(|name| !name.chars().any(char::is_control))
+        .map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_tag_is_read_up_to_the_colon_after_it() {
+        assert_eq!(
+            tag(b"midnight:transaction[v12](a,b):\x00\x01"),
+            Some("transaction[v12](a,b)")
+        );
+        assert_eq!(tag(b"midnight:transaction"), None);
+        assert_eq!(tag(b"other:transaction:"), None);
+    }
+
+    #[test]
+    fn a_panic_while_reading_is_an_error() {
+        let read = contained(|| panic!("no such node"));
+
+        assert_eq!(
+            read,
+            Err(ReadError::Failed("it panicked: no such node".into()))
+        );
+    }
+
+    #[test]
+    fn an_entry_point_that_is_not_text_has_no_name() {
+        assert_eq!(entry_point_name(b"transfer"), Some("transfer".into()));
+        assert_eq!(entry_point_name(&[0xff, 0xfe]), None);
+        assert_eq!(entry_point_name(b"a\nb"), None);
+    }
+}

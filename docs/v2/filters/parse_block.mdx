@@ -15,7 +15,8 @@ Add it when you want to read Midnight blocks; leave it out when you want them ra
 
 :::caution[Requires a custom build]
 The filter isn't in the default binary. Build Oura with the `midnight` feature — see
-[Install from source](/oura/v2/installation/from_source).
+[Install from source](/oura/v2/installation/from_source). The `midnight` feature is built and
+tested on Linux only.
 :::
 
 ## Configuration
@@ -245,4 +246,5 @@ The [Data Dictionary](/oura/v2/reference/data_dictionary#midnight-records) descr
 field. A Midnight transaction is the `midnight_tx` argument of a
 `Midnight.send_mn_transaction` extrinsic, as bytes in hex; this filter does not read inside it.
 To get each transaction as its own record, add Midnight's
-[`SplitBlock`](/oura/v2/filters/midnight_split_block) after this filter.
+[`SplitBlock`](/oura/v2/filters/midnight_split_block) after this filter, and
+[`ParseTransaction`](/oura/v2/filters/midnight_parse_transaction) after that to read them.

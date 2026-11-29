@@ -35,9 +35,18 @@ cargo install --path . --features kafka,mithril
 | `zeromq` | a system `libzmq` (install via your OS package manager) |
 | `mithril` | none, but builds a heavy GMP/blst C-crypto toolchain (slow build) |
 | `wasm` | none (pure Rust), but adds a large WASM runtime |
-| `midnight` | none (pure Rust); adds the [Midnight JSON-RPC](/oura/v2/sources/json_rpc) source and the [Midnight Parse Block](/oura/v2/filters/parse_block) and [Midnight Split Block](/oura/v2/filters/midnight_split_block) filters |
+| `midnight` | Linux: the feature is built and tested on Linux only. Pure Rust, but the Midnight ledger makes it a heavy build (see below); adds the [Midnight JSON-RPC](/oura/v2/sources/json_rpc) source and the [Midnight Parse Block](/oura/v2/filters/parse_block), [Midnight Split Block](/oura/v2/filters/midnight_split_block) and [Midnight Parse Transaction](/oura/v2/filters/midnight_parse_transaction) filters |
 
 :::note
 `--all-features` requires a system `libzmq` (for `zeromq`) and builds mithril's
 heavy C-crypto toolchain, so it is slow and best avoided unless you need it.
 :::
+
+### The `midnight` feature
+
+The `midnight` feature reads Midnight transactions with the Midnight ledger's own crates,
+pinned to the versions the Midnight node uses. They bring a zero-knowledge proof stack with them,
+so a build with `midnight` compiles about 125 more crates, takes longer, and gives a larger
+binary. They need Rust 1.95, which the repository's `rust-toolchain.toml` selects for you when
+you build with `rustup`. The feature is built and tested on Linux only: on Windows and macOS it
+may not build.

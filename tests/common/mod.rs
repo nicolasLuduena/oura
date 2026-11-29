@@ -151,6 +151,11 @@ pub mod midnight {
         filters::Config::Midnight(filters::midnight::Config::ParseBlock(Default::default()))
     }
 
+    /// The settings of Midnight's `SplitBlock` filter.
+    pub fn split_block() -> filters::Config {
+        filters::Config::Midnight(filters::midnight::Config::SplitBlock(Default::default()))
+    }
+
     /// Bytes from hex, with or without `0x`.
     pub fn unhex(text: &str) -> Vec<u8> {
         hex::decode(text.trim().trim_start_matches("0x")).unwrap()
@@ -208,6 +213,25 @@ pub mod midnight {
             bytes: unhex(preprod_block(height)["raw"].as_str().unwrap()),
             events,
         })
+    }
+
+    /// The Midnight transaction of the fixture block at height 3379902, a
+    /// Ledger 9 transaction, as its extrinsic 3 holds it: the extrinsic ends
+    /// with the transaction, which starts with its serialization tag.
+    pub fn preprod_transaction() -> Vec<u8> {
+        let block = preprod_block(3379902);
+        let extrinsic = unhex(
+            block["chain_getBlock"]["block"]["extrinsics"][3]
+                .as_str()
+                .unwrap(),
+        );
+        let tag = b"midnight:transaction[";
+        let start = extrinsic
+            .windows(tag.len())
+            .position(|window| window == tag)
+            .unwrap();
+
+        extrinsic[start..].to_vec()
     }
 
     /// The fixture metadata as a metadata record, said to be of

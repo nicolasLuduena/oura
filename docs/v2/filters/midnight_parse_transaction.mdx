@@ -1,0 +1,181 @@
+---
+title: Midnight Parse Transaction filter
+sidebar:
+  label: Midnight Parse Transaction
+  order: 11
+---
+
+On a [Midnight](https://midnight.network/) chain, the `ParseTransaction` filter reads each raw
+transaction record with the Midnight ledger, into a transaction record that says what the
+transaction does: its hash, the contracts it calls, deploys or maintains, the unshielded coins
+it spends and creates, how many shielded coins it touches, what its Dust actions offer towards
+its fees, and when it expires. Add it after Midnight's [`SplitBlock`](/oura/v2/filters/midnight_split_block).
+
+A transaction's bytes say which ledger version they are in, so the filter needs nothing from
+the node. It reads Ledger 9 transactions, the current version.
+
+:::caution[Requires a custom build]
+The filter isn't in the default binary. Build Oura with the `midnight` feature — see
+[Install from source](/oura/v2/installation/from_source). The `midnight` feature is built and
+tested on Linux only, and the Midnight ledger makes it a heavy build.
+:::
+
+## Configuration
+
+The filter reads raw transactions, so [`ParseBlock`](/oura/v2/filters/parse_block) and
+[`SplitBlock`](/oura/v2/filters/midnight_split_block) must come before it:
+
+```toml title="daemon.toml"
+[chain]
+name = "midnight"
+type = "preprod"
+
+[source]
+type = "JsonRpc"
+url = "ws://127.0.0.1:9944"
+
+[intersect]
+type = "Tip"
+
+[[filters]]
+type = "ParseBlock"
+
+[[filters]]
+type = "SplitBlock"
+
+[[filters]]
+type = "ParseTransaction"
+
+[sink]
+type = "Stdout"
+```
+
+This filter takes no additional options.
+
+## What it does
+
+- turns each raw transaction into a transaction record, at the same point, and keeps the
+  `extrinsic`, the `block_time` and the bytes, as `hex`;
+- turns an `undo` of a raw transaction into an `undo` of its transaction;
+- passes every `reset` and every other record through untouched.
+
+It sends one record for each one it receives, so it changes nothing for
+[`RollbackBuffer`](/oura/v2/filters/rollback_buffer) or the cursor:
+[`SplitBlock`'s notes](/oura/v2/filters/midnight_split_block#with-a-cursor) apply as they are.
+
+**A transaction the filter cannot read goes on.** It comes out as a transaction record with its
+`extrinsic`, `block_time` and `hex`, `null` for every field the ledger reads, and why under
+`error`. A warning names its block and extrinsic. The pipeline keeps going. This happens to:
+
+- a transaction of a ledger version the filter does not read, such as one from before the
+  network moved to Ledger 9. The error names the version's serialization tag;
+- bytes that are not a Midnight transaction, or are cut short or malformed;
+- a transaction over 4 MiB, four times the size the ledger allows a transaction at launch;
+- a transaction that holds more than 10,000 intents, contract actions, coins, shielded offers and
+  Dust actions in all, or entry point names of more than 4 MiB in all. The ledger writes repeated
+  items once, so a few kilobytes can stand for millions of them, but no block can hold a
+  transaction with that many.
+
+A record with no `error` was read.
+
+**What a transaction says is not what the chain did with it.** A transaction can fail, or apply
+only in part, and the record does not say so. The block's
+[runtime events](/oura/v2/filters/parse_block#runtime-events) do, and `SplitBlock` does not
+pass them on.
+
+### Guaranteed and fallible parts
+
+A standard Midnight transaction is made of intents, each under a segment number of its own. Each
+intent has a guaranteed part and a fallible part. The chain applies the guaranteed parts of all
+intents first, together: if one fails, the whole transaction fails. Then it applies each
+intent's fallible part, in segment order, and a fallible part that fails takes back only its own
+effects. So each contract action, unshielded coin and shielded offer in the record says the
+`segment` of the intent it is in, and the `part` it runs in.
+
+A contract call runs a transcript in each part it has one for, so its `parts` is a list. A
+deployment and a maintenance update run in the fallible part.
+
+### Fees
+
+Fees are paid in Dust, and `dust_actions` gives what the transaction says about paying them, in
+SPECK, the smallest unit of Dust. The chain takes the fee from what the Dust spends offer first
+(`fee_offered_by_spends`, the sum of their `v_fee`), then from each Dust registration in turn,
+up to what it allows (`fee_allowed_from_registrations` is the sum) and the Dust its Night has
+generated. `spends` and `registrations` count them. The fee actually charged depends on the
+chain's fee prices at the block, which are in the chain's state, not in the transaction, so the
+record does not have it.
+
+## Known limits
+
+- **Ledger 9 only.** A transaction of another ledger version comes out unread, with why.
+- **Shielded coins are counted, not read.** Their details are encrypted for their owners.
+- **Contract events are not read.**
+
+## Output
+
+Each event carries one transaction, at its block's point (the `hex` is shortened here):
+
+```json
+{
+  "event": "apply",
+  "point": { "height": 3379902, "hash": "700cf887f05e049f2a9ea70a9ac9db6188c3a3598384c67127f45cc48d15a414" },
+  "record": {
+    "extrinsic": 3,
+    "block_time": 1794420840000,
+    "hash": "48ed7dc287694fc23c78ab54ecbbb21a6ccc837275ab9395ebbfe1f0aa300a45",
+    "ledger_version": 9,
+    "kind": "standard",
+    "ttl": 1794422618,
+    "contract_actions": [
+      {
+        "segment": 59864,
+        "parts": ["guaranteed"],
+        "kind": "call",
+        "contract": "68fd36c0f59c3850185ffcf631e885a963f1931093b5497c9b01c0134843b7b7",
+        "entry_point": "submitNative"
+      },
+      {
+        "segment": 59864,
+        "parts": ["guaranteed"],
+        "kind": "call",
+        "contract": "798e602d58ca65bae159464f43091bd790b3ef23f10abb49d962bc0efeb00c5e",
+        "entry_point": "signBidirectional"
+      }
+    ],
+    "unshielded_inputs": [],
+    "unshielded_outputs": [],
+    "shielded_offers": [],
+    "dust_actions": {
+      "spends": 1,
+      "fee_offered_by_spends": "994745061203658",
+      "registrations": 0,
+      "fee_allowed_from_registrations": "0"
+    },
+    "claim": null,
+    "hex": "6d69646e696768743a7472616e73616374696f6e5b7631325d287369676e61747572655b76325d…"
+  }
+}
+```
+
+A transaction the filter could not read:
+
+```json
+{
+  "extrinsic": 3,
+  "block_time": 1794420840000,
+  "hash": null,
+  "ledger_version": null,
+  "kind": null,
+  "ttl": null,
+  "contract_actions": null,
+  "unshielded_inputs": null,
+  "unshielded_outputs": null,
+  "shielded_offers": null,
+  "dust_actions": null,
+  "claim": null,
+  "hex": "6d69646e696768743a7472616e73616374696f6e5b7631325d287369676e61747572655b76325d…",
+  "error": "the transaction is malformed: failed to fill whole buffer"
+}
+```
+
+The [Data Dictionary](/oura/v2/reference/data_dictionary#transaction) describes every field.

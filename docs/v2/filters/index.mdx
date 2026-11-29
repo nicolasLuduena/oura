@@ -36,6 +36,7 @@ keep only the ones you care about.
 | [Wasm](/oura/v2/filters/wasm) | runs your own plugin compiled to WebAssembly | for custom logic in any WASM language |
 | [Midnight Parse Block](/oura/v2/filters/parse_block) | reads raw Midnight blocks into header fields, extrinsics and runtime events | Midnight only; needs the `midnight` feature |
 | [Midnight Split Block](/oura/v2/filters/midnight_split_block) | breaks a parsed Midnight block into one event per Midnight transaction | Midnight's `SplitBlock`; needs `ParseBlock` before it and the `midnight` feature |
+| [Midnight Parse Transaction](/oura/v2/filters/midnight_parse_transaction) | reads each Midnight transaction with the Midnight ledger: hash, contract actions, unshielded coins, shielded counts, Dust actions, expiry | Midnight only; needs `SplitBlock` before it and the `midnight` feature |
 
 :::tip
 The shape of the `record` each filter produces is documented in the

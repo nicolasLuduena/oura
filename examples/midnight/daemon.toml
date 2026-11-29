@@ -40,5 +40,14 @@ type = "ParseBlock"
 # [[filters]]
 # type = "SplitBlock"
 
+# To read each transaction with the Midnight ledger, into its hash, the
+# contracts it calls, the coins it moves, what it offers towards its fees and
+# when it expires, add
+# ParseTransaction after SplitBlock. A transaction it cannot read, such as one
+# of an older ledger version, goes on with its bytes and the reason.
+#
+# [[filters]]
+# type = "ParseTransaction"
+
 [sink]
 type = "Stdout"

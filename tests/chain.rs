@@ -615,6 +615,20 @@ mod midnight {
     }
 
     #[test]
+    fn parse_transaction_builds_under_midnight_and_is_refused_under_cardano() {
+        let parse_transaction = "[[filters]]\ntype = \"ParseTransaction\"";
+
+        assert!(matches!(
+            built_filter(&with_filters("midnight", parse_transaction)),
+            oura::filters::Bootstrapper::ParseTransaction(_)
+        ));
+
+        let error = load_error(&with_filters("cardano", parse_transaction));
+        assert!(error.contains("ParseTransaction"), "{error}");
+        assert!(error.contains("cardano"), "{error}");
+    }
+
+    #[test]
     fn midnight_s_split_block_set_in_code_under_cardano_fails_at_start() {
         let mut config = load(&with_filters("cardano", ""));
         config.filters = Some(vec![oura::filters::Config::Midnight(

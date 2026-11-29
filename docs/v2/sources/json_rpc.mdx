@@ -14,7 +14,8 @@ another fork, the source sends a `reset`, as the Cardano sources do: see [Rollba
 
 :::caution[Requires a custom build]
 The source isn't in the default binary. Build Oura with the `midnight` feature — see
-[Install from source](/oura/v2/installation/from_source).
+[Install from source](/oura/v2/installation/from_source). The `midnight` feature is built and
+tested on Linux only.
 :::
 
 ## Configuration
@@ -318,7 +319,7 @@ The Cardano filters (`ParseCbor`, `Select`, `LegacyV1`) cannot read a Midnight b
 `name = "midnight"` a file that names one does not load. Use
 [`ParseBlock`](/oura/v2/filters/parse_block), Midnight's own
 [`SplitBlock`](/oura/v2/filters/midnight_split_block), which `type = "SplitBlock"` names under
-`name = "midnight"`, the filters that do not look inside a record (`Noop`, `IntoJson`,
+`name = "midnight"`, [`ParseTransaction`](/oura/v2/filters/midnight_parse_transaction), the filters that do not look inside a record (`Noop`, `IntoJson`,
 `RollbackBuffer`, `WorkStats` and `WasmPlugin`), and any sink.
 
 For the filters that do not look inside a record, the metadata record is an `apply` event like

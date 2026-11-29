@@ -108,6 +108,7 @@ impl<'de> Deserialize<'de> for ChainConfig {
     }
 }
 
+pub use crate::midnight::ledger;
 pub use crate::midnight::{Event, Phase};
 
 #[derive(Debug, Clone)]
@@ -128,6 +129,27 @@ pub enum Record {
     /// A Midnight transaction as its block holds it. The `SplitBlock` filter
     /// makes these from parsed blocks.
     RawTransaction(RawTransaction),
+
+    /// A Midnight transaction read with the Midnight ledger. The
+    /// `ParseTransaction` filter makes these from raw transactions.
+    Transaction(Transaction),
+}
+
+/// A Midnight transaction read with the Midnight ledger: what it does, as
+/// its bytes say. The event's point is the point of its block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Transaction {
+    /// The `index` of the extrinsic of the block that carries the
+    /// transaction.
+    pub extrinsic: u32,
+    /// When the block was made, as [`RawTransaction::block_time`] says.
+    pub block_time: Option<u64>,
+    /// What the transaction does, or why it could not be read. A transaction
+    /// that cannot be read comes with its bytes and why, so that it does not
+    /// stop the pipeline.
+    pub details: Result<ledger::Transaction, String>,
+    /// The transaction as its block holds it.
+    pub bytes: Vec<u8>,
 }
 
 /// A Midnight transaction as its block holds it: the bytes of the
@@ -325,6 +347,146 @@ impl From<Block> for JsonValue {
     }
 }
 
+fn part_name(part: ledger::Part) -> &'static str {
+    match part {
+        ledger::Part::Guaranteed => "guaranteed",
+        ledger::Part::Fallible => "fallible",
+    }
+}
+
+impl From<ledger::ContractAction> for JsonValue {
+    fn from(action: ledger::ContractAction) -> Self {
+        let kind = match action.kind {
+            ledger::ActionKind::Call => "call",
+            ledger::ActionKind::Deploy => "deploy",
+            ledger::ActionKind::Maintain => "maintain",
+        };
+
+        json!({
+            "segment": action.segment,
+            "parts": action.parts.into_iter().map(part_name).collect::<Vec<_>>(),
+            "kind": kind,
+            "contract": hex::encode(action.contract),
+            "entry_point": action.entry_point,
+        })
+    }
+}
+
+impl From<ledger::UnshieldedInput> for JsonValue {
+    fn from(input: ledger::UnshieldedInput) -> Self {
+        json!({
+            "segment": input.segment,
+            "part": part_name(input.part),
+            "owner": hex::encode(input.owner),
+            "token_type": hex::encode(input.token_type),
+            "value": input.value.to_string(),
+            "intent_hash": hex::encode(input.intent_hash),
+            "output_no": input.output_no,
+        })
+    }
+}
+
+impl From<ledger::UnshieldedOutput> for JsonValue {
+    fn from(output: ledger::UnshieldedOutput) -> Self {
+        json!({
+            "segment": output.segment,
+            "part": part_name(output.part),
+            "owner": hex::encode(output.owner),
+            "token_type": hex::encode(output.token_type),
+            "value": output.value.to_string(),
+        })
+    }
+}
+
+impl From<ledger::ShieldedOffer> for JsonValue {
+    fn from(offer: ledger::ShieldedOffer) -> Self {
+        json!({
+            "segment": offer.segment,
+            "part": part_name(offer.part),
+            "inputs": offer.inputs,
+            "outputs": offer.outputs,
+            "transients": offer.transients,
+        })
+    }
+}
+
+fn kind_name(kind: &ledger::Kind) -> &'static str {
+    match kind {
+        ledger::Kind::Standard => "standard",
+        ledger::Kind::ClaimRewards(_) => "claim_rewards",
+    }
+}
+
+fn claim_json(kind: &ledger::Kind) -> JsonValue {
+    let ledger::Kind::ClaimRewards(claim) = kind else {
+        return JsonValue::Null;
+    };
+
+    let claim_kind = match claim.kind {
+        ledger::ClaimKind::Reward => "reward",
+        ledger::ClaimKind::CardanoBridge => "cardano_bridge",
+    };
+
+    json!({
+        "kind": claim_kind,
+        "owner": hex::encode(claim.owner),
+        "value": claim.value.to_string(),
+    })
+}
+
+fn dust_actions_json(dust: &ledger::DustActions) -> JsonValue {
+    json!({
+        "spends": dust.spends,
+        "fee_offered_by_spends": dust.fee_offered_by_spends.to_string(),
+        "registrations": dust.registrations,
+        "fee_allowed_from_registrations": dust.fee_allowed_from_registrations.to_string(),
+    })
+}
+
+fn list<T: Clone + Into<JsonValue>>(items: &[T]) -> JsonValue {
+    items.iter().cloned().map(Into::into).collect()
+}
+
+/// The fields of a transaction the ledger reads, each with how to write it.
+/// A transaction the ledger could not read has `null` for each.
+#[allow(clippy::type_complexity)]
+const DETAILS: [(&str, fn(&ledger::Transaction) -> JsonValue); 10] = [
+    ("hash", |tx| hex::encode(tx.hash).into()),
+    ("ledger_version", |tx| tx.ledger_version.into()),
+    ("kind", |tx| kind_name(&tx.kind).into()),
+    ("ttl", |tx| tx.ttl.into()),
+    ("contract_actions", |tx| list(&tx.contract_actions)),
+    ("unshielded_inputs", |tx| list(&tx.unshielded_inputs)),
+    ("unshielded_outputs", |tx| list(&tx.unshielded_outputs)),
+    ("shielded_offers", |tx| list(&tx.shielded_offers)),
+    ("dust_actions", |tx| dust_actions_json(&tx.dust_actions)),
+    ("claim", |tx| claim_json(&tx.kind)),
+];
+
+/// A transaction that could not be read has `null` for every field the
+/// ledger reads, and says why under `error`. One that could has no `error`.
+impl From<Transaction> for JsonValue {
+    fn from(tx: Transaction) -> Self {
+        let mut json = Map::new();
+        json.insert("extrinsic".into(), tx.extrinsic.into());
+        json.insert("block_time".into(), tx.block_time.into());
+
+        match tx.details {
+            Ok(details) => {
+                json.extend(DETAILS.map(|(field, write)| (field.to_string(), write(&details))))
+            }
+            Err(error) => {
+                json.extend(DETAILS.map(|(field, _)| (field.to_string(), JsonValue::Null)));
+                json.insert("error".into(), error.into());
+            }
+        }
+
+        json.insert("hex".into(), hex::encode(tx.bytes).into());
+
+        JsonValue::Object(json)
+    }
+}
+
 impl From<Record> for JsonValue {
     fn from(value: Record) -> Self {
         match value {
@@ -343,6 +505,7 @@ impl From<Record> for JsonValue {
                 "block_time": x.block_time,
                 "hex": hex::encode(x.bytes),
             }),
+            Record::Transaction(x) => x.into(),
         }
     }
 }
