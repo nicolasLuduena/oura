@@ -110,8 +110,8 @@ impl<'de> Deserialize<'de> for ChainConfig {
     }
 }
 
-pub use crate::midnight::ledger;
-pub use crate::midnight::{Event, Phase};
+pub use crate::midnight::outcome::{self, Outcome, Status};
+pub use crate::midnight::{ledger, Event, Phase};
 
 #[derive(Debug, Clone)]
 pub enum Record {
@@ -157,11 +157,17 @@ pub struct Transaction {
     pub details: Result<Arc<ledger::Transaction>, String>,
     /// The transaction as its block holds it.
     pub bytes: Vec<u8>,
+    /// How the transaction fared, as the runtime events of its extrinsic
+    /// report, and whether each thing it does took effect: see
+    /// [`outcome::settle`]. A transaction that came without its extrinsic's
+    /// events has the status [`Status::Unknown`] and nothing marked.
+    pub outcome: Outcome,
 }
 
 impl Transaction {
     /// A record for each event the transaction's contract calls log, in
-    /// order. A transaction that could not be read has none, and neither has
+    /// order, each with whether it happened, as the transaction's outcome
+    /// says. A transaction that could not be read has none, and neither has
     /// one whose events were not read. Each record shares the transaction's
     /// details, so it copies none of them.
     pub fn contract_events(&self) -> Vec<ContractEvent> {
@@ -175,6 +181,7 @@ impl Transaction {
                 block_time: self.block_time,
                 transaction: details.clone(),
                 index,
+                applied: self.outcome.contract_events.get(index).copied().flatten(),
             })
             .collect()
     }
@@ -196,6 +203,7 @@ pub struct ContractEvent {
     pub block_time: Option<u64>,
     transaction: Arc<ledger::Transaction>,
     index: usize,
+    applied: Option<bool>,
 }
 
 impl ContractEvent {
@@ -207,6 +215,13 @@ impl ContractEvent {
     /// The event's place among the transaction's contract events, from 0.
     pub fn index(&self) -> usize {
         self.index
+    }
+
+    /// Whether the event happened: whether the part of its call that logged
+    /// it took effect, or `None` when the runtime events do not settle it.
+    /// See [`Outcome::contract_events`].
+    pub fn applied(&self) -> Option<bool> {
+        self.applied
     }
 
     /// The event.
@@ -226,9 +241,10 @@ impl ContractEvent {
 }
 
 /// A Midnight transaction as its block holds it: the bytes of the
-/// `midnight_tx` argument of a `Midnight.send_mn_transaction` extrinsic.
-/// The event's point is the point of its block.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `midnight_tx` argument of a `Midnight.send_mn_transaction` extrinsic,
+/// with the runtime events of that extrinsic. The event's point is the point
+/// of its block.
+#[derive(Debug, Clone, PartialEq)]
 pub struct RawTransaction {
     /// The `index` of the extrinsic of the block that carries the
     /// transaction.
@@ -240,6 +256,29 @@ pub struct RawTransaction {
     /// The transaction, which says which ledger version it is in. It starts
     /// with the text `midnight:transaction[`.
     pub bytes: Vec<u8>,
+    /// The runtime events of the extrinsic that carries the transaction,
+    /// which say how the transaction fared, or why there are none.
+    pub events: ExtrinsicEvents,
+}
+
+/// The runtime events of the extrinsic that carries a raw transaction.
+///
+/// The `SplitBlock` filter attaches them, from the parsed block: the events
+/// whose phase names the extrinsic's index. They are a part of the block's
+/// events, which `ParseBlock` has read within its bounds, so a transaction
+/// carries no more of them than its block does.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExtrinsicEvents {
+    /// The extrinsic's events, in the order the chain recorded them, each
+    /// with its `index` among its block's events. An extrinsic always has
+    /// one at least, but the list is as the block gives it.
+    Read(Vec<(usize, Event)>),
+    /// The block's events could not be read, and why: the parsed block's
+    /// `events_error`.
+    Unreadable(String),
+    /// No events came with the transaction: it was not made by `SplitBlock`
+    /// from a parsed block.
+    Missing,
 }
 
 /// A block as the chain stores it, and the runtime events it recorded.
@@ -527,28 +566,59 @@ fn contract_event_count(events: &ledger::ContractEvents) -> JsonValue {
     }
 }
 
-fn list<T: Clone + Into<JsonValue>>(items: &[T]) -> JsonValue {
-    items.iter().cloned().map(Into::into).collect()
+/// Each of `items` as JSON, with whether it took effect under `applied`:
+/// `true` or `false`, or `null` when the runtime events do not settle it.
+/// `marks` holds that for each item, in the same order.
+fn marked<T: Clone + Into<JsonValue>>(items: &[T], marks: &[Option<bool>]) -> JsonValue {
+    items
+        .iter()
+        .enumerate()
+        .map(|(at, item)| {
+            let mut json: JsonValue = item.clone().into();
+            if let Some(object) = json.as_object_mut() {
+                object.insert("applied".into(), marks.get(at).copied().flatten().into());
+            }
+            json
+        })
+        .collect()
 }
 
-/// The fields of a transaction the ledger reads, each with how to write it.
-/// A transaction the ledger could not read has `null` for each.
+fn status_name(status: &Status) -> &'static str {
+    match status {
+        Status::Applied => "applied",
+        Status::PartlyApplied => "partly_applied",
+        Status::Failed => "failed",
+        Status::Unknown(_) => "unknown",
+    }
+}
+
+/// The fields of a transaction the ledger reads, each with how to write it,
+/// given how the transaction fared. A transaction the ledger could not read
+/// has `null` for each.
 #[allow(clippy::type_complexity)]
-const DETAILS: [(&str, fn(&ledger::Transaction) -> JsonValue); 12] = [
-    ("hash", |tx| hex::encode(tx.hash).into()),
-    ("ledger_version", |tx| tx.ledger_version.into()),
-    ("kind", |tx| kind_name(&tx.kind).into()),
-    ("ttl", |tx| tx.ttl.into()),
-    ("contract_actions", |tx| list(&tx.contract_actions)),
-    ("contract_event_count", |tx| {
+const DETAILS: [(&str, fn(&ledger::Transaction, &Outcome) -> JsonValue); 12] = [
+    ("hash", |tx, _| hex::encode(tx.hash).into()),
+    ("ledger_version", |tx, _| tx.ledger_version.into()),
+    ("kind", |tx, _| kind_name(&tx.kind).into()),
+    ("ttl", |tx, _| tx.ttl.into()),
+    ("contract_actions", |tx, outcome| {
+        marked(&tx.contract_actions, &outcome.contract_actions)
+    }),
+    ("contract_event_count", |tx, _| {
         contract_event_count(&tx.contract_events)
     }),
-    ("unreadable_log_count", |tx| tx.unreadable_logs().into()),
-    ("unshielded_inputs", |tx| list(&tx.unshielded_inputs)),
-    ("unshielded_outputs", |tx| list(&tx.unshielded_outputs)),
-    ("shielded_offers", |tx| list(&tx.shielded_offers)),
-    ("dust_actions", |tx| dust_actions_json(&tx.dust_actions)),
-    ("claim", |tx| claim_json(&tx.kind)),
+    ("unreadable_log_count", |tx, _| tx.unreadable_logs().into()),
+    ("unshielded_inputs", |tx, outcome| {
+        marked(&tx.unshielded_inputs, &outcome.unshielded_inputs)
+    }),
+    ("unshielded_outputs", |tx, outcome| {
+        marked(&tx.unshielded_outputs, &outcome.unshielded_outputs)
+    }),
+    ("shielded_offers", |tx, outcome| {
+        marked(&tx.shielded_offers, &outcome.shielded_offers)
+    }),
+    ("dust_actions", |tx, _| dust_actions_json(&tx.dust_actions)),
+    ("claim", |tx, _| claim_json(&tx.kind)),
 ];
 
 /// A transaction that could not be read has `null` for every field the
@@ -556,15 +626,24 @@ const DETAILS: [(&str, fn(&ledger::Transaction) -> JsonValue); 12] = [
 /// One whose contract events were not read says why under
 /// `contract_events_error`, as a parsed block says why its events are
 /// missing; one whose events were read has no `contract_events_error`.
+/// `status` says how the transaction fared; an `unknown` one says why under
+/// `status_error`, and any other has no `status_error`.
 impl From<Transaction> for JsonValue {
     fn from(tx: Transaction) -> Self {
         let mut json = Map::new();
         json.insert("extrinsic".into(), tx.extrinsic.into());
         json.insert("block_time".into(), tx.block_time.into());
+        json.insert("status".into(), status_name(&tx.outcome.status).into());
+
+        if let Status::Unknown(why) = &tx.outcome.status {
+            json.insert("status_error".into(), why.clone().into());
+        }
 
         match tx.details {
             Ok(details) => {
-                json.extend(DETAILS.map(|(field, write)| (field.to_string(), write(&details))));
+                json.extend(
+                    DETAILS.map(|(field, write)| (field.to_string(), write(&details, &tx.outcome))),
+                );
 
                 if let ledger::ContractEvents::Refused(why) = &details.contract_events {
                     json.insert("contract_events_error".into(), why.clone().into());
@@ -584,7 +663,8 @@ impl From<Transaction> for JsonValue {
 
 /// An event's contract, entry point and segment are its call's. `name` is
 /// the name a `misc` event gives itself, or `null`; `data` is the event's
-/// data in hex, as the ledger keeps it.
+/// data in hex, as the ledger keeps it. `applied` is whether it happened, or
+/// `null` when the runtime events do not settle it.
 impl From<ContractEvent> for JsonValue {
     fn from(record: ContractEvent) -> Self {
         let event = record.event();
@@ -604,6 +684,7 @@ impl From<ContractEvent> for JsonValue {
             "version": event.version,
             "name": event.name(),
             "data": hex::encode(&event.data),
+            "applied": record.applied(),
         })
     }
 }
@@ -621,11 +702,32 @@ impl From<Record> for JsonValue {
                 "metadata": hex::encode(x.bytes),
             }),
             Record::ParsedBlock(x) => x.into(),
-            Record::RawTransaction(x) => json!({
-                "extrinsic": x.extrinsic,
-                "block_time": x.block_time,
-                "hex": hex::encode(x.bytes),
-            }),
+            Record::RawTransaction(x) => {
+                let mut json = json!({
+                    "extrinsic": x.extrinsic,
+                    "block_time": x.block_time,
+                    "hex": hex::encode(x.bytes),
+                });
+
+                // As a parsed block writes its events: `null` with why
+                // under `events_error` when they could not be read, and
+                // `null` alone when none came with the transaction.
+                match x.events {
+                    ExtrinsicEvents::Read(events) => {
+                        json["events"] = events
+                            .into_iter()
+                            .map(|(index, event)| event_json(index, event))
+                            .collect();
+                    }
+                    ExtrinsicEvents::Unreadable(why) => {
+                        json["events"] = JsonValue::Null;
+                        json["events_error"] = why.into();
+                    }
+                    ExtrinsicEvents::Missing => json["events"] = JsonValue::Null,
+                }
+
+                json
+            }
             Record::Transaction(x) => x.into(),
             Record::ContractEvent(x) => x.into(),
         }

@@ -4,7 +4,8 @@
 //! on a WebSocket. This module knows that API, the shape of a block, and how
 //! to read a block's extrinsics and runtime events with the runtime
 //! metadata, how to read a Midnight transaction with the Midnight ledger
-//! (`ledger`), and nothing about Oura's pipeline: no stages, chain events or
+//! (`ledger`), how a transaction fared, from its extrinsic's runtime events
+//! (`outcome`), and nothing about Oura's pipeline: no stages, chain events or
 //! records. The pipeline side lives in `sources::json_rpc`,
 //! `filters::midnight` and `framework::midnight`.
 //!
@@ -19,8 +20,18 @@ mod bounds;
 pub mod ledger;
 mod metadata;
 mod network;
+pub mod outcome;
 mod rpc;
 mod trail;
+
+/// The node's pallet for Midnight transactions, as its runtime metadata names
+/// it: its `send_mn_transaction` call carries one, and its events say how the
+/// transaction fared.
+pub const MIDNIGHT_PALLET: &str = "Midnight";
+
+/// Substrate's own pallet, as the runtime metadata names it: its events say
+/// whether each extrinsic went through.
+pub const SYSTEM_PALLET: &str = "System";
 
 pub use block::{parse_hash, Block, BlockRef, Hash, Header};
 pub use metadata::{Call, Event, Extrinsic, Metadata, Phase};

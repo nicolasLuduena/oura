@@ -19,6 +19,8 @@ use oura::midnight::ledger::{
     self as reader, ActionKind, Claim, ClaimKind, ContractAction, DustActions as ReadDustActions,
     Kind, Part, ReadError, ShieldedOffer, UnshieldedInput, UnshieldedOutput,
 };
+use oura::midnight::outcome::{settle, Outcome, Status};
+use oura::midnight::Event;
 
 use super::coin_structure::coin::{Commitment, Nonce, Nullifier, UnshieldedTokenType, UserAddress};
 use super::coin_structure::contract::ContractAddress;
@@ -40,6 +42,10 @@ use super::transient_crypto::curve::Fr;
 use super::transient_crypto::merkle_tree::MerkleTreeDigest;
 use super::transient_crypto::proofs::Proof;
 use super::zswap::{Input, Offer as ShieldedCoins, Output, Transient};
+use crate::common::midnight::runtime_events::{
+    extrinsic_success, tx_partial_success, unshielded_tokens,
+};
+
 use super::{
     key, real_bytes, Signature, CALLS, DUST_SEGMENT, ENTRY_POINT, LEDGER_VERSION, LOGS_OF_NONE,
     REAL_FEE, REAL_ITEMS, SEGMENT,
@@ -322,6 +328,49 @@ pub fn with_calls(calls: Vec<Action>) -> Standard {
     with_intent(|intent| intent.actions = calls.clone().into())
 }
 
+/// The real transaction, with its intent that makes its calls replaced by
+/// two intents with fallible parts:
+///
+/// - at segment 2, a call of the real contract made by `call`, and a
+///   fallible unshielded offer spending output 2 of the intent `[3; 32]`;
+/// - at segment 3, a deployment, a fallible unshielded offer spending
+///   output 4 of that intent, and a fallible shielded offer.
+pub fn two_fallible_intents(call: Action) -> Standard {
+    let mut standard = real();
+
+    let mut calls = real_intent();
+    calls.actions = vec![call].into();
+    calls.fallible_unshielded_offer =
+        unshielded(vec![spend(30, 2)].into(), vec![output(25, 5)].into());
+
+    let mut deploys = real_intent();
+    deploys.actions = vec![Action::Deploy(Sp::new(ContractDeploy {
+        initial_state: ContractState::<DefaultDB>::default(),
+        nonce: hash(5),
+    }))]
+    .into();
+    deploys.fallible_unshielded_offer =
+        unshielded(vec![spend(40, 4)].into(), vec![output(35, 6)].into());
+
+    standard.intents = standard
+        .intents
+        .remove(&SEGMENT)
+        .insert(2, calls)
+        .insert(3, deploys);
+    standard.fallible_coins = standard.fallible_coins.insert(
+        3,
+        shielded(vec![shielded_input(5)].into(), Array::new(), Array::new()),
+    );
+
+    standard
+}
+
+/// How `tx` fared, by `events`, its extrinsic's runtime events.
+pub fn settled(tx: &reader::Transaction, events: &[Event]) -> Outcome {
+    let events: Vec<&Event> = events.iter().collect();
+    settle(Some(tx), Ok(&events))
+}
+
 pub fn registration(allow_fee_payment: u128) -> DustRegistration<Signature, DefaultDB> {
     DustRegistration {
         night_key: key(),
@@ -595,6 +644,36 @@ fn a_constructed_claim_names_who_claims_what() {
         assert!(tx.contract_actions.is_empty() && tx.shielded_offers.is_empty());
         assert_eq!(tx.dust_actions, ReadDustActions::default());
     }
+}
+
+// The tests of how a transaction fared run on runtime events built as
+// `ParseBlock` gives them, not taken from the chain: the fixture blocks hold
+// only applied transactions.
+
+#[test]
+fn a_constructed_partly_applied_transaction_marks_what_its_spent_coins_show() {
+    let tx = read(two_fallible_intents(call_running(
+        Some(vec![]),
+        Some(vec![]),
+    )))
+    .unwrap();
+
+    // Segment 3's input was spent, so segment 3 took effect; nothing says
+    // whether segment 2 did.
+    let outcome = settled(
+        &tx,
+        &[
+            unshielded_tokens(&[([3; 32], 4)]),
+            tx_partial_success(tx.hash),
+            extrinsic_success(),
+        ],
+    );
+
+    assert_eq!(outcome.status, Status::PartlyApplied);
+    assert_eq!(outcome.contract_actions, [None, Some(true)]);
+    assert_eq!(outcome.unshielded_inputs, [None, Some(true)]);
+    assert_eq!(outcome.unshielded_outputs, [None, Some(true)]);
+    assert_eq!(outcome.shielded_offers, [Some(true)]);
 }
 
 /// How many copies of one item each list holds in the tests of lists past

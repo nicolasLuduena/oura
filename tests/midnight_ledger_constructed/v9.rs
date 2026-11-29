@@ -648,3 +648,31 @@ fn an_event_is_read_only_when_the_vm_logs_it_on_every_path() {
         assert_eq!(count, Some(*counted), "{case}");
     }
 }
+
+#[test]
+fn a_constructed_event_happened_if_the_part_that_logged_it_took_effect() {
+    // Built runtime events, not taken from the chain: the transaction took
+    // effect in part, and the coin segment 3 spends is listed as spent, so
+    // segment 3, which deploys, took effect. Nothing settles segment 2, which
+    // makes the call: its guaranteed event happened, as every guaranteed
+    // part did, and its fallible one is not settled.
+    let call = call_running(
+        Some(emit(misc("Kept", &[1]))),
+        Some(emit(misc("Maybe", &[2]))),
+    );
+    let tx = read(two_fallible_intents(call)).unwrap();
+
+    let outcome = settled(
+        &tx,
+        &[
+            crate::common::midnight::runtime_events::unshielded_tokens(&[([3; 32], 4)]),
+            crate::common::midnight::runtime_events::tx_partial_success(tx.hash),
+            crate::common::midnight::runtime_events::extrinsic_success(),
+        ],
+    );
+
+    let names: Vec<_> = events(&tx).iter().map(|event| event.name()).collect();
+    assert_eq!(names, [Some("Kept"), Some("Maybe")]);
+    assert_eq!(outcome.contract_events, [Some(true), None]);
+    assert_eq!(outcome.contract_actions, [None, Some(true)]);
+}

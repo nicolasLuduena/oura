@@ -12,7 +12,8 @@
 //! the contracts: see [`ContractEvent`].
 //!
 //! What a transaction says is not what the chain did with it: a transaction
-//! can fail, or apply only in part. The block's runtime events say that.
+//! can fail, or apply only in part. The block's runtime events say that:
+//! see [`super::outcome`].
 //!
 //! The bytes come from a node, so they are not trusted. The ledger's
 //! deserializer bounds what it preallocates for a length it reads, and how

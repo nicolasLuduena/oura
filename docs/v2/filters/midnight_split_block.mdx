@@ -8,7 +8,8 @@ sidebar:
 On a [Midnight](https://midnight.network/) chain, the `SplitBlock` filter turns each parsed
 block into its Midnight transactions: one raw transaction record per transaction, in block
 order. If a block holds 3 transactions, the next stage receives 3 events; a block with none
-gives none. Add it when you want to work with transactions rather than whole blocks.
+gives none. Each one carries the runtime events of its extrinsic, in which the node reports how
+the chain applied it. Add it when you want to work with transactions rather than whole blocks.
 
 It does not read inside a transaction, so it needs nothing but the parsed block. To read each
 transaction, add [`ParseTransaction`](/oura/v2/filters/midnight_parse_transaction) after it.
@@ -70,10 +71,22 @@ block, and:
 **`ParseBlock` must come first.** Without it the filter sees raw blocks, which it passes on as
 they are, so the sink gets raw blocks and no transactions.
 
-**The runtime events go with the block.** A parsed block carries its
-[runtime events](/oura/v2/filters/parse_block#runtime-events), the only place that says
-whether a transaction was applied. The raw transaction records do not carry them yet, so after
-this filter they are gone. Leave the filter out to keep them.
+**Each transaction carries the runtime events of its extrinsic.** A parsed block carries its
+[runtime events](/oura/v2/filters/parse_block#runtime-events), the only place the node reports
+how a transaction fared. The filter gives each raw transaction those whose `extrinsic` is the
+`extrinsic` that carries it, in the order the block recorded them, as the parsed block has
+them. [`ParseTransaction`](/oura/v2/filters/midnight_parse_transaction#how-the-transaction-fared)
+reads them into the transaction's `status`. The block's other events, those of no extrinsic
+(block initialization and finalization) and those of extrinsics that carry no Midnight
+transaction, do not go on: leave the filter out to keep them. When the block's events could
+not be read, each of its transactions says so, with `events: null` and the block's
+`events_error`, so that "could not be read" is never taken for "no events".
+
+**The events take no more room than the block's.** `ParseBlock` has read the block's events
+within [its limits](/oura/v2/filters/parse_block), and each event names one extrinsic, so it
+goes with one transaction at most: a block's transactions together carry no more events than
+the block. A transaction's extrinsic records a few events, and, depending on the node, one for
+each contract action.
 
 **An extrinsic `ParseBlock` could not read gives no transaction.** `ParseBlock` keeps such an
 extrinsic in its block, with its bytes and an `error`, but without the pallet and call it names,
@@ -146,7 +159,21 @@ Each event carries one transaction, at its block's point:
   "record": {
     "extrinsic": 3,
     "block_time": 1794420840000,
-    "hex": "6d69646e696768743a7472616e73616374696f6e5b7631325d287369676e61747572655b76325d…"
+    "hex": "6d69646e696768743a7472616e73616374696f6e5b7631325d287369676e61747572655b76325d…",
+    "events": [
+      {
+        "index": 3,
+        "phase": "ApplyExtrinsic",
+        "extrinsic": 3,
+        "pallet": "Midnight",
+        "event": "ContractCall",
+        "fields": { "0": { "tx_hash": "48ed7dc2…", "contract_address": "6d69646e…" } },
+        "topics": []
+      },
+      { "index": 4, "phase": "ApplyExtrinsic", "extrinsic": 3, "pallet": "Midnight", "event": "ContractCall", "fields": { "0": { "…": "…" } }, "topics": [] },
+      { "index": 5, "phase": "ApplyExtrinsic", "extrinsic": 3, "pallet": "Midnight", "event": "TxApplied", "fields": { "0": { "tx_hash": "48ed7dc2…" } }, "topics": [] },
+      { "index": 6, "phase": "ApplyExtrinsic", "extrinsic": 3, "pallet": "System", "event": "ExtrinsicSuccess", "fields": { "dispatch_info": { "…": "…" } }, "topics": [] }
+    ]
   }
 }
 ```
@@ -155,7 +182,11 @@ Each event carries one transaction, at its block's point:
 - `block_time`: when the block was made, in milliseconds since the Unix epoch, as the block's
   `Timestamp.set` extrinsic says. `null` when the block has no `Timestamp.set` extrinsic, or
   has one that could not be read;
-- `hex`: the transaction's bytes, in hex.
+- `hex`: the transaction's bytes, in hex;
+- `events`: the runtime events of the extrinsic, each as in the parsed block, with its `index`
+  among the block's events. `null` when the block's events could not be read;
+- `events_error`: only when the block's events could not be read: why, as the parsed block's
+  `events_error` says.
 
 The block's height and hash are in the point. The
 [Data Dictionary](/oura/v2/reference/data_dictionary#raw-transaction) describes the record.
