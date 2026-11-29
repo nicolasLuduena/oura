@@ -7,7 +7,8 @@ sidebar:
 
 The JSON-RPC source follows a [Midnight](https://midnight.network/) node. It connects to the
 node's JSON-RPC API over a **WebSocket**, subscribes to the node's new blocks, and sends each
-block down the pipeline as a raw Midnight block.
+block down the pipeline as a raw Midnight block. When the node changes to another fork, the
+source sends a `reset`, as the Cardano sources do: see [Rollbacks](#rollbacks).
 
 :::caution[Requires a custom build]
 The source isn't in the default binary. Build Oura with the `midnight` feature — see
@@ -48,7 +49,7 @@ sources that chain has. The Cardano sources likewise do not load under `name = "
 | `Tip` | the newest block the node has when the pipeline starts |
 | `Origin` | the genesis block, at height 0 |
 | `Point` | the block right after the one given |
-| `Breadcrumbs` | the block right after the highest of the points given |
+| `Breadcrumbs` | the block right after the highest of the points given that the node has |
 
 On Midnight, a point's number is the block **height**, and its hash is the block hash in hex,
 with or without `0x` in front. The block named by the point is not sent again: the first block
@@ -72,19 +73,26 @@ Before it sends anything, the source asks the node for its block at the point's 
 - If the node has no block at that height yet, it may still be syncing. The source asks again
   as often as the [`[retries]` policy](/oura/v2/advanced/retry_policy) allows, then stops.
 
-With `Breadcrumbs`, the Cardano sources use the older points to find one the node still has
-after a rollback. The JSON-RPC source does not follow rollbacks yet, so it uses only the highest
-point and checks it like a `Point`. If the node has another block at that height, the source
-stops rather than fall back to an older point, since the blocks already sent after that point
-cannot be taken back.
+With `Breadcrumbs`, the source checks the highest point first. If the node has another block at
+that height, the point is on a fork the node left, and the source tries the next highest point,
+and so on. It starts after the highest point the node has, and first sends a `reset` to it, so
+that a sink drops what it kept from after that point. If the node has none of the points, the
+source stops with the error above, naming the highest one.
 
 ### Resuming after a restart
 
 With a [cursor](/oura/v2/advanced/stateful_cursor) that persists, such as `File` or `Redis`, a
 restart continues right after the newest block the cursor saved. Once the cursor has saved a
-block, `[intersect]` is not used, as with the Cardano sources. The saved block is checked like
-a `Point`. If the node does not have the saved block, the source stops and says so: remove or
+block, `[intersect]` is not used, as with the Cardano sources. The saved blocks are checked like
+`Breadcrumbs`: when the node changed fork while Oura was stopped and no longer has the newest
+saved block, the source falls back to the newest saved block it still has, and sends a `reset`
+to it first. If the node has none of the saved blocks, the source stops and says so: remove or
 fix the cursor to start from `[intersect]` again.
+
+If the node has no block yet at the height of the newest saved block, or of the highest
+`Breadcrumbs` point, because it is still syncing or its chain is shorter, the source does not
+fall back to an older one: a shorter chain does not show that the node left that block. It asks
+again as often as the [`[retries]` policy](/oura/v2/advanced/retry_policy) allows, then stops.
 
 The cursor saves its position every `flush_interval` seconds, so after a restart the source may
 send again the blocks that came after the last save.
@@ -104,13 +112,42 @@ carries on from the last block it sent, so the blocks made while it was away are
 
 ## Rollbacks
 
-The source follows the node's newest blocks and does not report rollbacks yet.
+The source follows the node's newest blocks, so it sees forks that the chain later abandons.
+When the node changes to another fork, the source sends a `reset` to the last block both forks
+share, and then the new fork's blocks, in order. This is what the Cardano sources do. A sink
+that keeps state drops whatever it kept for blocks after the reset point.
 
-- When the node announces a block at or below the height already sent, the source skips it
-  and logs a warning.
-- Before sending a block, the source checks that it is the child of the last block it sent.
-  If it is not, the node has changed fork: the source sends nothing from the new fork and stops
-  the pipeline with an error that says so.
+To find the shared block, the source walks back from the new fork's block through its parents
+until it meets one of the blocks it sent. A new head can show a fork, and so can a block read
+while [catching up](#catching-up). A new head at or below the height already sent is a rollback
+too, when it is not the block the source sent at that height. A head the source has already sent
+changes nothing.
+
+Such a lower head can only be compared with a block the source remembers at its height. Right
+after a restart it remembers only the saved cursor points, with gaps between them, so a lower
+head at a height it remembers no block for is skipped with a warning. The rollback is picked up
+once the new fork grows past the last block sent: the source walks back from that head to a
+block it remembers, sends a `reset` to it, and sends the new fork's blocks from there.
+
+The source remembers the last 100 blocks it sent. When the fork leaves the chain before the
+oldest of them, the source cannot tell which blocks to take back: it stops the pipeline with an
+error that says so, and sends nothing from the new fork. After a restart it remembers only the
+blocks the cursor saved, or the start block, until it has sent more.
+
+### Not seeing rollbacks
+
+There is no setting to follow only final blocks. If your sink cannot take back what it wrote,
+add the [`RollbackBuffer`](/oura/v2/filters/rollback_buffer) filter with a `min_depth`. It holds
+each block back until `min_depth` more blocks have come after it, so a fork that takes back up to
+`min_depth` blocks is resolved in the buffer and the sink sees only the blocks of the final
+chain, each once and in order. A fork that takes back more blocks still reaches the sink as a
+`reset`.
+
+```toml title="daemon.toml"
+[[filters]]
+type = "RollbackBuffer"
+min_depth = 6
+```
 
 ## What it checks
 
@@ -131,7 +168,7 @@ skipped or sent twice.
 
 Each block becomes an `apply` event. Its point names the block by `height` and `hash`, and its
 record holds the block as the chain stores it, in hex: the SCALE-encoded header, then the
-extrinsics.
+extrinsics. A rollback becomes a `reset` event, whose point names the block to go back to.
 
 ```json
 {

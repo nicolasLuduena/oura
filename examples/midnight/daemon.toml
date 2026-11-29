@@ -13,5 +13,14 @@ url = "ws://127.0.0.1:9944"
 [intersect]
 type = "Tip"
 
+# The node can change fork. The source then sends a reset to the last block
+# both forks share, and the new fork's blocks. To keep away from the sink any
+# fork that takes back up to 6 blocks, hold each block until 6 more have come.
+# A fork that takes back 7 or more still reaches the sink as a reset.
+#
+# [[filters]]
+# type = "RollbackBuffer"
+# min_depth = 6
+
 [sink]
 type = "Stdout"

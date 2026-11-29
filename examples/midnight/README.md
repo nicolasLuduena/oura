@@ -16,6 +16,15 @@ flowchart LR
 - **Sink** — `Stdout`: prints one JSON event per line. Each point shows the block's `height`
   and `hash`, and each record holds the raw block in hex.
 
+## Rollbacks
+
+The node can change to another fork. The source then sends a `reset` event to the last block
+both forks share, followed by the new fork's blocks. To keep short forks away from the sink,
+uncomment the `RollbackBuffer` filter in `daemon.toml`: it holds each block until `min_depth`
+more blocks have come after it, so the sink sees each block of the final chain once, a few
+blocks later. A fork that takes back up to `min_depth` blocks never reaches the sink; one that
+takes back more still reaches it as a `reset`.
+
 ## Prerequisites
 
 - A Midnight node with its RPC API on `ws://127.0.0.1:9944`, the default port. Change `url`

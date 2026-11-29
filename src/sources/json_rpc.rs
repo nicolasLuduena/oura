@@ -3,16 +3,20 @@
 //! The source subscribes to the node's new heads and sends each block down
 //! the pipeline as a raw block, in block order. It starts where `[intersect]`
 //! says: at the node's current head, at the genesis block, or right after a
-//! given block.
+//! given block. When the node changes to another fork, the source sends a
+//! reset to the last block both forks share, then the new fork's blocks.
 
 use gasket::framework::*;
 use serde::Deserialize;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::framework::*;
-use crate::midnight::{Block, BlockRef, Client, Error as NodeError, Hash, Header};
+use crate::midnight::{
+    self as node, Block, BlockRef, Client, Error as NodeError, Found, Hash, Header, Place,
+    RejoinError, StartOnNode, Trail,
+};
 
-/// Where the next block sent comes from.
+/// Where the source starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Position {
     /// The node's head, when it announces one.
@@ -26,7 +30,7 @@ enum Position {
 /// Where the start position was read from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StartFrom {
-    /// The newest block the cursor saved.
+    /// The blocks the cursor saved.
     SavedCursor,
     /// `[intersect]`, since the cursor saved no block.
     Intersect,
@@ -37,22 +41,30 @@ enum StartFrom {
 pub struct Stage {
     config: Config,
 
-    /// Where the source starts.
+    /// Where the source starts: the highest of the start blocks, when there
+    /// are several.
     start: Position,
 
     /// Where `start` was read from.
     start_from: StartFrom,
 
-    /// Where the next block sent comes from. It moves past each block sent.
+    /// The newest blocks sent, to find where a fork leaves them. Before
+    /// anything is sent, it holds the blocks the source may start after.
     /// It lives in the stage, not the worker, so that a worker started again
-    /// after a lost connection carries on from it and sends the blocks it
-    /// missed.
-    position: Position,
+    /// after a lost connection carries on from the last block sent and sends
+    /// the blocks it missed.
+    trail: Trail,
+
+    /// Whether the source has sent anything yet.
+    sent_any: bool,
 
     pub output: SourceOutputPort,
 
     #[metric]
     ops_count: gasket::metrics::Counter,
+
+    #[metric]
+    rollback_count: gasket::metrics::Counter,
 
     #[metric]
     current_height: gasket::metrics::Gauge,
@@ -63,26 +75,86 @@ pub struct Stage {
 /// height, this many at a time, until it is that close.
 const MAX_GAP: u64 = 50;
 
+/// How many of the blocks it sent the source remembers. A fork whose last
+/// block shared with the blocks sent is older than all of them stops the
+/// source.
+pub const REMEMBERED_BLOCKS: usize = 100;
+
+fn point_of(block: &BlockRef) -> Point {
+    Point::Specific(block.height, block.hash.to_vec())
+}
+
 impl Stage {
     /// Sends `block` down the pipeline and moves past it. It must follow the
     /// block sent before it.
     async fn send(&mut self, block: Block) -> Result<(), WorkerError> {
-        if let Position::After(last) = &self.position {
-            check_same_fork(last, &block).or_panic()?;
+        // Blocks of another fork are sent only after a reset to a block they
+        // follow, so this holds unless the source has a bug.
+        if let Some(last) = self.trail.last() {
+            block
+                .header
+                .check_follows(&last)
+                .map_err(|reason| {
+                    format!("the next block does not follow the last one sent: {reason}")
+                })
+                .or_panic()?;
         }
 
         let sent = block.header.block_ref();
-        let point = Point::Specific(sent.height, sent.hash.to_vec());
         let record = midnight::Record::RawBlock(block.encode());
 
         self.output
-            .send(ChainEvent::apply(point, record))
+            .send(ChainEvent::apply(point_of(&sent), record))
             .await
             .or_panic()?;
 
-        self.position = Position::After(sent);
+        self.trail.push(sent);
+        self.sent_any = true;
         self.ops_count.inc(1);
         self.current_height.set(sent.height as i64);
+
+        Ok(())
+    }
+
+    /// Sends a reset to `block`, a block on the trail, and then forgets the
+    /// blocks sent after it.
+    async fn roll_back(&mut self, block: BlockRef) -> Result<(), WorkerError> {
+        if !self.trail.contains(&block) {
+            return Err(format!(
+                "cannot roll back to {block}: it is not one of the blocks remembered"
+            ))
+            .or_panic();
+        }
+
+        info!(
+            height = block.height,
+            hash = hex::encode(block.hash),
+            "the Midnight node changed fork, rolling back"
+        );
+
+        self.output
+            .send(ChainEvent::reset(point_of(&block)))
+            .await
+            .or_panic()?;
+
+        self.trail.rewind(&block);
+        self.sent_any = true;
+        self.rollback_count.inc(1);
+        self.current_height.set(block.height as i64);
+
+        Ok(())
+    }
+
+    /// Sends the blocks a search found: a reset first, when they do not
+    /// follow the last block sent, then each block.
+    async fn follow(&mut self, after: BlockRef, blocks: Vec<Block>) -> Result<(), WorkerError> {
+        if self.trail.last() != Some(after) {
+            self.roll_back(after).await?;
+        }
+
+        for block in blocks {
+            self.send(block).await?;
+        }
 
         Ok(())
     }
@@ -94,59 +166,68 @@ pub struct Worker {
     /// A head the source has not reached yet, because it was too far ahead
     /// to reach in one step. It is taken again before any new head.
     unreached: Option<Header>,
+
+    /// A start block older than the highest one, found at start because the
+    /// node no longer has the higher ones. The source rolls back to it before
+    /// anything else.
+    fallback: Option<BlockRef>,
 }
 
 impl Worker {
-    /// The blocks from height `first` up to `head`, oldest first. The node
-    /// may announce a head several blocks past the last one sent, so the
-    /// blocks in between are found through each block's parent.
-    ///
-    /// Each parent must be one block lower than its child, so the walk takes
-    /// at most one block per height between `first` and the head.
-    async fn blocks_up_to(&mut self, first: u64, head: &Header) -> Result<Vec<Block>, NodeError> {
-        let mut blocks = vec![];
-        let mut block = self.client.block(&head.hash()).await?;
-
-        while block.header.number > first {
-            let parent = self.client.block(&block.header.parent_hash).await?;
-            let parent_ref = parent.header.block_ref();
-
-            if !block.header.follows(&parent_ref) {
-                return Err(NodeError::Shape(format!(
-                    "block {} at height {} has as parent block {} at height {}, \
-                     which is not one block lower",
-                    hex::encode(block.hash()),
-                    block.header.number,
-                    hex::encode(parent_ref.hash),
-                    parent_ref.height,
-                )));
-            }
-
-            blocks.push(std::mem::replace(&mut block, parent));
-        }
-
-        blocks.push(block);
-        blocks.reverse();
-
-        Ok(blocks)
+    /// Finds where `block` joins the blocks sent, through its parents. The
+    /// node's chain may have changed fork since the last block sent.
+    async fn rejoin(&mut self, trail: &Trail, block: Block) -> Result<Found, WorkerError> {
+        node::rejoin(&mut self.client, trail, block)
+            .await
+            .map_err(|error| match error {
+                RejoinError::Node(error) => read_failed(error),
+                RejoinError::TooDeep(error) => {
+                    error!("{error}, and the source stops here");
+                    WorkerError::Panic
+                }
+            })
     }
 
-    /// Sends the [`MAX_GAP`] blocks from height `first`, read forward by
-    /// height. Each one is sent as soon as it is read, and must follow the
-    /// block sent before it.
-    async fn catch_up(&mut self, first: u64, stage: &mut Stage) -> Result<(), WorkerError> {
-        for height in first..first + MAX_GAP {
+    /// Sends the [`MAX_GAP`] blocks after the last one sent, read forward by
+    /// height. Each one is sent as soon as it is read. Returns whether the
+    /// node's chain left the blocks sent on the way, so that the source
+    /// rolled back.
+    async fn catch_up(&mut self, stage: &mut Stage) -> Result<bool, WorkerError> {
+        let mut rolled_back = false;
+
+        for _ in 0..MAX_GAP {
+            let Some(last) = stage.trail.last() else {
+                break;
+            };
+
             let block = self
                 .client
-                .block_at(height)
+                .block_at(last.height + 1)
                 .await
-                .inspect_err(|error| warn!(%error, "cannot read a block from the Midnight node"))
-                .map_err(on_node_error)?;
+                .map_err(read_failed)?;
 
-            stage.send(block).await?;
+            if block.header.follows(&last) {
+                stage.send(block).await?;
+                continue;
+            }
+
+            let Found { after, blocks } = self.rejoin(&stage.trail, block).await?;
+            stage.follow(after, blocks).await?;
+            rolled_back = true;
         }
 
-        Ok(())
+        Ok(rolled_back)
+    }
+
+    /// Sends the first block, when nothing was sent and the source starts at
+    /// the node's head or at the genesis block.
+    async fn send_first(&mut self, head: &Header, stage: &mut Stage) -> Result<(), WorkerError> {
+        let first = match stage.start {
+            Position::Origin => self.client.block_at(0).await,
+            _ => self.client.block(&head.hash()).await,
+        };
+
+        stage.send(first.map_err(read_failed)?).await
     }
 }
 
@@ -165,25 +246,11 @@ fn on_node_error(error: NodeError) -> WorkerError {
     }
 }
 
-/// Checks that `next`, the block about to be sent, is the child of `last`,
-/// the last block sent.
-///
-/// It is not when the node switched to another fork. This source does not
-/// follow rollbacks yet, so it refuses to send blocks that would splice two
-/// forks into a chain that never existed.
-fn check_same_fork(last: &BlockRef, next: &Block) -> Result<(), String> {
-    if next.header.follows(last) {
-        return Ok(());
-    }
-
-    Err(format!(
-        "the node changed fork: block {} at height {} does not follow block {} at height {}, \
-         the last one sent. The JsonRpc source does not follow rollbacks yet, so it stops here",
-        hex::encode(next.hash()),
-        next.header.number,
-        hex::encode(last.hash),
-        last.height,
-    ))
+/// What the stage does about a block it could not read from the node, as
+/// [`on_node_error`] says, after a warning.
+fn read_failed(error: NodeError) -> WorkerError {
+    warn!(%error, "cannot read a block from the Midnight node");
+    on_node_error(error)
 }
 
 /// Checks that `node`, the hash of the node's block at the start height, is
@@ -194,7 +261,7 @@ fn check_start(start: &BlockRef, from: StartFrom, node: &Hash) -> Result<(), Str
         return Ok(());
     }
 
-    let BlockRef { height, hash } = start;
+    let height = start.height;
 
     let (given, advice) = match from {
         StartFrom::SavedCursor => (
@@ -209,11 +276,51 @@ fn check_start(start: &BlockRef, from: StartFrom, node: &Hash) -> Result<(), Str
     };
 
     Err(format!(
-        "the JsonRpc source starts after block {} at height {height}, {given}, but the node's \
-         block at height {height} is {}. {advice}",
-        hex::encode(hash),
+        "the JsonRpc source starts after {start}, {given}, but the node's block at height \
+         {height} is {}. {advice}",
         hex::encode(node),
     ))
+}
+
+/// Finds the highest of the start blocks on `trail` that the node has.
+/// Returns `None` when it is the highest one, and stops the source when the
+/// node has none of them. A node with no block at a start height yet may
+/// still be syncing, so the start is tried again later.
+async fn find_start(
+    client: &mut Client,
+    trail: &Trail,
+    from: StartFrom,
+) -> Result<Option<BlockRef>, WorkerError> {
+    let found = node::find_start(client, trail)
+        .await
+        .inspect_err(|error| warn!(%error, "cannot ask the Midnight node for a block"))
+        .or_retry()?;
+
+    match found {
+        StartOnNode::Highest => Ok(None),
+        StartOnNode::Older(older) => {
+            warn!(
+                height = older.height,
+                hash = hex::encode(older.hash),
+                "the Midnight node no longer has the highest start block, starting after an \
+                 older one"
+            );
+
+            Ok(Some(older))
+        }
+        StartOnNode::NotReached(block) => {
+            warn!(
+                height = block.height,
+                "the Midnight node has no block at the start height yet; is it still syncing?"
+            );
+
+            Err(WorkerError::Retry)
+        }
+        StartOnNode::Missing { highest, node } => {
+            check_start(&highest, from, &node).or_panic()?;
+            Ok(None)
+        }
+    }
 }
 
 #[async_trait::async_trait(?Send)]
@@ -226,30 +333,13 @@ impl gasket::framework::Worker<Stage> for Worker {
             .inspect_err(|error| warn!(%error, %url, "cannot connect to the Midnight node"))
             .or_retry()?;
 
-        // Until a block is sent, the node must have the start block. Once
-        // one is sent, the position has moved past it.
-        let nothing_sent = stage.position == stage.start;
-
-        if let (Position::After(start), true) = (stage.start, nothing_sent) {
-            let height = start.height;
-
-            let node = client
-                .block_hash(height)
-                .await
-                .inspect_err(|error| warn!(%error, "cannot ask the Midnight node for a block"))
-                .or_retry()?;
-
-            let Some(node) = node else {
-                warn!(
-                    height,
-                    "the Midnight node has no block at the start height yet; is it still syncing?"
-                );
-
-                return Err(WorkerError::Retry);
-            };
-
-            check_start(&start, stage.start_from, &node).or_panic()?;
-        }
+        // Until something is sent, the node must have one of the start
+        // blocks. Once something is sent, the source has moved past them.
+        let fallback = if stage.sent_any {
+            None
+        } else {
+            find_start(&mut client, &stage.trail, stage.start_from).await?
+        };
 
         client
             .subscribe_new_heads()
@@ -257,20 +347,23 @@ impl gasket::framework::Worker<Stage> for Worker {
             .inspect_err(|error| warn!(%error, "cannot follow the Midnight node's new heads"))
             .or_retry()?;
 
-        match stage.position {
-            Position::Tip => info!(%url, "following the Midnight node from its current head"),
-            Position::Origin => info!(%url, "following the Midnight node from its genesis block"),
-            Position::After(BlockRef { height, hash }) => info!(
+        match (fallback.or(stage.trail.last()), stage.start) {
+            (Some(BlockRef { height, hash }), _) => info!(
                 %url,
                 height,
                 hash = hex::encode(hash),
                 "following the Midnight node after a block"
             ),
+            (None, Position::Origin) => {
+                info!(%url, "following the Midnight node from its genesis block")
+            }
+            (None, _) => info!(%url, "following the Midnight node from its current head"),
         }
 
         Ok(Self {
             client,
             unreached: None,
+            fallback,
         })
     }
 
@@ -290,48 +383,54 @@ impl gasket::framework::Worker<Stage> for Worker {
     }
 
     async fn execute(&mut self, head: &Header, stage: &mut Stage) -> Result<(), WorkerError> {
-        let first = match stage.position {
-            Position::Tip => head.number,
-            Position::Origin => 0,
-            Position::After(last) if head.number <= last.height => {
-                if head.block_ref() == last {
-                    debug!(
-                        height = last.height,
-                        "the node announced the last block sent again"
-                    );
-                } else {
-                    warn!(
-                        head = head.number,
-                        hash = hex::encode(head.hash()),
-                        last = last.height,
-                        "the node's head is not past the last block sent, skipping it; \
-                         the next head must follow the last block sent"
-                    );
-                }
+        if let Some(start) = self.fallback.take() {
+            stage.roll_back(start).await?;
+        }
 
-                return Ok(());
-            }
-            Position::After(last) => last.height + 1,
+        if stage.trail.last().is_none() {
+            self.send_first(head, stage).await?;
+        }
+
+        let Some(last) = stage.trail.last() else {
+            return Ok(());
         };
 
-        if head.number.saturating_sub(first) >= MAX_GAP {
-            self.catch_up(first, stage).await?;
-            self.unreached = Some(head.clone());
+        match stage.trail.place(head) {
+            Place::On => {
+                debug!(
+                    height = head.number,
+                    "the node announced a block already sent"
+                );
+                return Ok(());
+            }
+            _ if stage.trail.cannot_place(head) => {
+                warn!(
+                    head = head.number,
+                    hash = hex::encode(head.hash()),
+                    last = last.height,
+                    "the node's head is not past the last block sent, and the source remembers \
+                     no block at its height to compare it with, skipping it"
+                );
+                return Ok(());
+            }
+            _ => {}
+        }
+
+        if head.number.saturating_sub(last.height) > MAX_GAP {
+            // After a fork found on the way, the head may be of the fork the
+            // node left. The node's next head leads on instead.
+            if !self.catch_up(stage).await? {
+                self.unreached = Some(head.clone());
+            }
 
             return Ok(());
         }
 
-        let blocks = self
-            .blocks_up_to(first, head)
-            .await
-            .inspect_err(|error| warn!(%error, "cannot read a block from the Midnight node"))
-            .map_err(on_node_error)?;
+        let block = self.client.block(&head.hash()).await.map_err(read_failed)?;
 
-        for block in blocks {
-            stage.send(block).await?;
-        }
+        let Found { after, blocks } = self.rejoin(&stage.trail, block).await?;
 
-        Ok(())
+        stage.follow(after, blocks).await
     }
 }
 
@@ -372,54 +471,77 @@ fn saved_block(point: &Point) -> Result<Position, Error> {
     }
 }
 
-/// The newest of several start points: the one with the greatest height.
-fn newest(points: Vec<Position>) -> Option<Position> {
-    points.into_iter().max_by_key(|position| match position {
-        Position::After(block) => Some(block.height),
-        _ => None,
-    })
+/// Where the source starts: where to begin, where that was read from, and
+/// the blocks it may start after, of which `position` names the highest.
+struct Start {
+    position: Position,
+    from: StartFrom,
+    blocks: Vec<BlockRef>,
+}
+
+impl Start {
+    /// A start after the highest of `positions`, or at the first of them
+    /// when none is a block.
+    fn after(positions: Vec<Position>, from: StartFrom) -> Option<Self> {
+        let blocks: Vec<_> = positions
+            .iter()
+            .filter_map(|position| match position {
+                Position::After(block) => Some(*block),
+                _ => None,
+            })
+            .collect();
+
+        let position = match blocks.iter().max_by_key(|block| block.height) {
+            Some(highest) => Position::After(*highest),
+            None => *positions.first()?,
+        };
+
+        Some(Self {
+            position,
+            from,
+            blocks,
+        })
+    }
 }
 
 /// Where the source starts: after the newest point the cursor saved, or
-/// where `[intersect]` says when the cursor saved none.
-fn start(ctx: &Context) -> Result<(Position, StartFrom), Error> {
+/// where `[intersect]` says when the cursor saved none. The other saved
+/// points are kept, to fall back to when the node no longer has the newest.
+fn start(ctx: &Context) -> Result<Start, Error> {
     let saved = ctx.breadcrumbs.points();
     let saved = saved.iter().map(saved_block).collect::<Result<_, _>>()?;
 
-    if let Some(position) = newest(saved) {
-        return Ok((position, StartFrom::SavedCursor));
+    if let Some(start) = Start::after(saved, StartFrom::SavedCursor) {
+        return Ok(start);
     }
 
-    let position = match &ctx.intersect {
-        IntersectConfig::Tip => Position::Tip,
-        IntersectConfig::Origin => Position::Origin,
-        IntersectConfig::Point(height, hash) => Position::After(configured(*height, hash)?),
-        IntersectConfig::Breadcrumbs(points) => {
-            let points = points
-                .iter()
-                .map(|(height, hash)| Ok(Position::After(configured(*height, hash)?)))
-                .collect::<Result<_, Error>>()?;
-
-            newest(points).ok_or_else(|| {
-                Error::config("[intersect] type = \"Breadcrumbs\" needs at least one point")
-            })?
-        }
+    let positions = match &ctx.intersect {
+        IntersectConfig::Tip => vec![Position::Tip],
+        IntersectConfig::Origin => vec![Position::Origin],
+        IntersectConfig::Point(height, hash) => vec![Position::After(configured(*height, hash)?)],
+        IntersectConfig::Breadcrumbs(points) => points
+            .iter()
+            .map(|(height, hash)| Ok(Position::After(configured(*height, hash)?)))
+            .collect::<Result<_, Error>>()?,
     };
 
-    Ok((position, StartFrom::Intersect))
+    Start::after(positions, StartFrom::Intersect)
+        .ok_or_else(|| Error::config("[intersect] type = \"Breadcrumbs\" needs at least one point"))
 }
 
 impl Config {
     pub fn bootstrapper(self, ctx: &Context) -> Result<Stage, Error> {
-        let (start, start_from) = start(ctx)?;
+        let start = start(ctx)?;
 
         let stage = Stage {
             config: self,
-            start,
-            start_from,
-            position: start,
+            start: start.position,
+            start_from: start.from,
+            trail: Trail::from_blocks(start.blocks, REMEMBERED_BLOCKS),
+            sent_any: false,
             output: Default::default(),
             ops_count: Default::default(),
+            rollback_count: Default::default(),
             current_height: Default::default(),
         };
 

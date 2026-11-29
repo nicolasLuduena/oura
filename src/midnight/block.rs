@@ -22,6 +22,17 @@ pub struct BlockRef {
     pub hash: Hash,
 }
 
+impl std::fmt::Display for BlockRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "block {} at height {}",
+            hex::encode(self.hash),
+            self.height
+        )
+    }
+}
+
 /// A block header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Header {
@@ -85,6 +96,20 @@ impl Header {
     /// `parent`'s hash as its parent, and it is one block higher.
     pub fn follows(&self, parent: &BlockRef) -> bool {
         self.parent_hash == parent.hash && parent.height.checked_add(1) == Some(self.number)
+    }
+
+    /// Checks that this header's block is the child of `parent`, as
+    /// [`Header::follows`] tells, and says why not when it is not.
+    pub fn check_follows(&self, parent: &BlockRef) -> Result<(), String> {
+        if self.follows(parent) {
+            return Ok(());
+        }
+
+        Err(format!(
+            "{} does not follow {parent}: it names block {} as its parent, one height lower",
+            self.block_ref(),
+            hex::encode(self.parent_hash),
+        ))
     }
 }
 
