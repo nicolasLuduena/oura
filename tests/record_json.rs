@@ -239,9 +239,9 @@ mod midnight_records {
     }
 
     /// Block 3379902's one Midnight transaction, read, then the same
-    /// transaction with its last byte cut off, which cannot be read. The
-    /// contract event that follows the first is left out: it has its own
-    /// golden file.
+    /// transaction with its last byte cut off, which cannot be read and
+    /// still has the hash its extrinsic's events report. The contract event
+    /// that follows the first is left out: it has its own golden file.
     #[tokio::test(flavor = "multi_thread")]
     async fn midnight_transaction_json() {
         let raw = raw_transaction().await;

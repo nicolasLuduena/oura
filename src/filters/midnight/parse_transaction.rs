@@ -13,7 +13,9 @@
 //! needs nothing but the transaction. A transaction whose bytes cannot be
 //! read, of a ledger version Oura does not read among them, does not stop the
 //! pipeline: it goes on as a transaction record with its bytes and why, with
-//! no contract events, and a warning names it. So does one whose events
+//! no contract events, and a warning names it. Its hash cannot be computed
+//! then, but the one its extrinsic's status event reports still comes with
+//! it, as with every transaction. So does one whose events
 //! would cost too much to read, read without them. One this machine could
 //! not read just now goes through the retry policy instead. An `undo` of a raw
 //! transaction is an `undo` of each of its contract events, last first, then
@@ -189,6 +191,7 @@ impl Config {
 mod tests {
     use super::*;
     use ledger::ReadError;
+    use serde_json::Value;
 
     fn raw() -> RawTransaction {
         RawTransaction {
@@ -419,5 +422,57 @@ mod tests {
         let sent = transaction_record(&point(), applied_in_full(), read).unwrap();
 
         assert_eq!(sent.outcome.status, midnight::Status::Applied);
+    }
+
+    /// The `hash` and `reported_hash` of `sent`, as JSON.
+    fn hash_json(sent: Transaction) -> (Value, Value) {
+        let json = Value::from(sent);
+        (json["hash"].clone(), json["reported_hash"].clone())
+    }
+
+    fn unreadable() -> Result<ledger::Transaction, ReadError> {
+        Err(ReadError::Malformed("it is cut short".into()))
+    }
+
+    #[test]
+    fn a_transaction_that_can_be_read_has_the_hash_its_bytes_hash_to_and_the_one_reported() {
+        let sent = transaction_record(&point(), applied_in_full(), three_events(&[])).unwrap();
+
+        assert_eq!(
+            hash_json(sent),
+            (hex::encode([9; 32]).into(), hex::encode([9; 32]).into())
+        );
+    }
+
+    #[test]
+    fn a_transaction_that_cannot_be_read_has_the_hash_its_status_event_reports() {
+        let sent = transaction_record(&point(), applied_in_full(), unreadable()).unwrap();
+
+        assert_eq!(hash_json(sent), (Value::Null, hex::encode([9; 32]).into()));
+    }
+
+    #[test]
+    fn a_transaction_that_cannot_be_read_and_came_without_events_has_no_hash() {
+        let sent = transaction_record(&point(), raw(), unreadable()).unwrap();
+
+        assert_eq!(hash_json(sent), (Value::Null, Value::Null));
+    }
+
+    #[test]
+    fn a_transaction_that_cannot_be_read_whose_status_events_disagree_has_no_hash() {
+        use crate::midnight::outcome::built::{extrinsic_success, tx_applied, tx_partial_success};
+
+        let disagreeing = RawTransaction {
+            events: ExtrinsicEvents::Read(vec![
+                (4, tx_applied([9; 32])),
+                (5, tx_partial_success([8; 32])),
+                (6, extrinsic_success()),
+            ]),
+            ..raw()
+        };
+
+        let sent = transaction_record(&point(), disagreeing, unreadable()).unwrap();
+
+        assert_eq!(hash_json(sent), (Value::Null, Value::Null));
     }
 }

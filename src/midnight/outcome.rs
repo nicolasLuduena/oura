@@ -89,6 +89,14 @@ pub enum Status {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
     pub status: Status,
+    /// The transaction's hash as the node reports it: the hash its
+    /// extrinsic's `Midnight.TxApplied` or `TxPartialSuccess` event names,
+    /// when exactly one such event names one. `None` otherwise, or when
+    /// there are no events. It is what is known of the hash of a
+    /// transaction whose bytes could not be read; for one whose bytes could
+    /// be, the hash they hash to is the transaction's, and a reported hash
+    /// that is not the same leaves the status unknown.
+    pub reported_hash: Option<[u8; 32]>,
     /// Whether each contract action took effect: `Some(true)` when every part
     /// it runs in did, `Some(false)` when one of them did not, `None`
     /// otherwise. An action that runs in no part counts as guaranteed.
@@ -111,10 +119,12 @@ pub fn settle(transaction: Option<&Transaction>, events: Result<&[&Event], &str>
         Ok(events) => status(transaction.map(|tx| tx.hash), events),
         Err(why) => Status::Unknown(why.to_string()),
     };
+    let reported_hash = events.ok().and_then(reported_hash);
 
     let Some(tx) = transaction else {
         return Outcome {
             status,
+            reported_hash,
             contract_actions: vec![],
             unshielded_inputs: vec![],
             unshielded_outputs: vec![],
@@ -174,6 +184,24 @@ pub fn settle(transaction: Option<&Transaction>, events: Result<&[&Event], &str>
             })
             .collect(),
         status,
+        reported_hash,
+    }
+}
+
+/// The hash the one `Midnight.TxApplied` or `TxPartialSuccess` event of
+/// `events` that names a transaction hash names, or `None` when no such
+/// event or more than one names one, or it names one Oura cannot read.
+fn reported_hash(events: &[&Event]) -> Option<[u8; 32]> {
+    let mut named = events
+        .iter()
+        .filter(|event| {
+            is(event, MIDNIGHT_PALLET, TX_APPLIED) || is(event, MIDNIGHT_PALLET, TX_PARTIAL_SUCCESS)
+        })
+        .filter_map(|event| details(event)?.get(TX_HASH));
+
+    match (named.next(), named.next()) {
+        (Some(hash), None) => super::parse_hash(hash.as_str()?),
+        _ => None,
     }
 }
 
