@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use common::midnight::{
     metadata, point, preprod_block, preprod_events, raw_block, raw_block_with_events, unhex,
-    PREPROD_VERSION,
+    PREPROD, PREPROD_VERSION,
 };
 use common::{run_stage_live, run_stage_on};
 use oura::filters;
@@ -31,7 +31,7 @@ fn parse_block() -> filters::Config {
 }
 
 async fn parse(events: Vec<ChainEvent>) -> Vec<ChainEvent> {
-    run_stage_on(ChainConfig::Midnight, parse_block(), events, None).await
+    run_stage_on(PREPROD, parse_block(), events, None).await
 }
 
 fn parsed(event: &ChainEvent) -> &midnight::Block {
@@ -172,7 +172,7 @@ async fn a_block_whose_metadata_did_not_come_stops_the_filter() {
         ),
     ];
 
-    let running = run_stage_live(ChainConfig::Midnight, parse_block(), events, None).await;
+    let running = run_stage_live(PREPROD, parse_block(), events, None).await;
     let end = end_of(&running.tether).await;
 
     assert!(running.out.is_empty(), "{:?}", running.out);
@@ -190,7 +190,7 @@ async fn metadata_that_cannot_be_read_stops_the_filter() {
         .into(),
     )];
 
-    let running = run_stage_live(ChainConfig::Midnight, parse_block(), events, None).await;
+    let running = run_stage_live(PREPROD, parse_block(), events, None).await;
 
     assert_eq!(
         end_of(&running.tether).await,
@@ -216,7 +216,7 @@ async fn a_block_that_cannot_be_read_stops_the_filter() {
         ),
     ];
 
-    let running = run_stage_live(ChainConfig::Midnight, parse_block(), events, None).await;
+    let running = run_stage_live(PREPROD, parse_block(), events, None).await;
 
     assert!(running.out.is_empty(), "{:?}", running.out);
     assert_eq!(
@@ -304,7 +304,7 @@ async fn a_block_at_another_block_s_point_stops_the_filter() {
         ChainEvent::Apply(point(3379903), raw_block(3379902, PREPROD_VERSION).into()),
     ];
 
-    let running = run_stage_live(ChainConfig::Midnight, parse_block(), events, None).await;
+    let running = run_stage_live(PREPROD, parse_block(), events, None).await;
 
     assert!(running.out.is_empty(), "{:?}", running.out);
     assert_eq!(

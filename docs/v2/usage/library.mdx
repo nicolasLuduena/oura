@@ -32,7 +32,9 @@ complete custom pipeline — a custom filter plus a custom sink that persists ev
 ## Chains and sources
 
 A pipeline follows one chain, set by `Context::chain`: `ChainConfig::Cardano(..)` with a
-Cardano network, or `ChainConfig::Midnight` with the `midnight` feature. The Cardano sources
+Cardano network, or, with the `midnight` feature, `ChainConfig::Midnight(..)` with a Midnight
+network, such as `ChainConfig::Midnight(midnight::ChainConfig(Network::Preprod))`, where
+`Network` is `oura::midnight::Network`. The Cardano sources
 are the variants of `sources::Config`, such as `sources::Config::N2N(..)`. Another chain's
 sources sit under that chain's variant:
 

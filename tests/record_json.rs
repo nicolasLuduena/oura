@@ -118,7 +118,7 @@ fn generic_json_json() {
 #[cfg(feature = "midnight")]
 mod midnight_records {
     use super::*;
-    use common::midnight::{point, preprod_metadata, PREPROD_VERSION};
+    use common::midnight::{point, preprod_metadata, PREPROD, PREPROD_VERSION};
     use common::run_stage_on;
     use oura::framework::midnight::RuntimeMetadata;
 
@@ -174,7 +174,7 @@ mod midnight_records {
 
         let parse_block =
             filters::Config::Midnight(filters::midnight::Config::ParseBlock(Default::default()));
-        let parsed = run_stage_on(ChainConfig::Midnight, parse_block, events, Some(2)).await;
+        let parsed = run_stage_on(PREPROD, parse_block, events, Some(2)).await;
 
         assert_eq!(parsed.len(), 2);
         assert_golden_on(Chain::Midnight, "midnight_parsed_block.jsonl", parsed);

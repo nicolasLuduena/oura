@@ -10,16 +10,17 @@
 
 mod common;
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use common::midnight::{
-    preprod_block, preprod_blocks, preprod_events, preprod_metadata, PREPROD_VERSION,
+    preprod_block, preprod_blocks, preprod_events, preprod_metadata, PREPROD, PREPROD_VERSION,
 };
 use common::{context, policy};
 use futures_util::{SinkExt, StreamExt};
 use gasket::messaging::tokio::connect_ports;
 use oura::framework::*;
+use oura::midnight::Network;
 use oura::sources;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
@@ -49,6 +50,11 @@ fn error_answer(request: &Value, code: i64, message: &str) -> Message {
 
     Message::text(error.to_string())
 }
+
+/// The hash of Midnight preprod's genesis block, which the node gives for
+/// height 0 when it serves no block there: the fixture blocks are preprod
+/// blocks.
+const PREPROD_GENESIS: &str = "0xdf831b09a8baa92badf47762ce5ac439b7e47e3ed3d39600cfdd44fad552361b";
 
 /// How long to wait for each block from the source.
 const WAIT: Duration = Duration::from_secs(10);
@@ -221,9 +227,11 @@ fn answer(blocks: &[Value], request: &Value, answered: usize) -> Message {
                     .is_some_and(|after| answered as u64 >= after)
             });
 
-            took_over
-                .or_else(|| at_height().next())
-                .map_or(Value::Null, |block| block["hash"].clone())
+            match took_over.or_else(|| at_height().next()) {
+                Some(block) => block["hash"].clone(),
+                None if request["params"][0] == 0 => json!(PREPROD_GENESIS),
+                None => Value::Null,
+            }
         }
         _ => return error_answer(request, -32601, "Method not found"),
     };
@@ -397,7 +405,24 @@ fn serve(listener: TcpListener, blocks: Vec<Value>, sessions: Vec<Session>) -> R
                     .and_then(|block| block["events_unavailable"].as_u64())
                     .is_some_and(|times| log.count_events(&request["params"][1]) as u64 <= times);
 
-                if unavailable {
+                // A block marked `hash_unavailable` has the request for the
+                // hash at its height refused, as by a node that cannot answer
+                // yet, for the first that many `chain_getBlockHash` requests.
+                let hash_unavailable = blocks
+                    .iter()
+                    .filter(|_| request["method"] == "chain_getBlockHash")
+                    .find(|block| block["height"] == request["params"][0])
+                    .and_then(|block| block["hash_unavailable"].as_u64())
+                    .is_some_and(|times| {
+                        log.count("chain_getBlockHash", &request["params"][0]) as u64 <= times
+                    });
+
+                if hash_unavailable {
+                    socket
+                        .send(error_answer(&request, -32603, "the node is still starting"))
+                        .await
+                        .ok();
+                } else if unavailable {
                     let null = json!({ "jsonrpc": "2.0", "id": request["id"], "result": null });
                     socket.send(Message::text(null.to_string())).await.ok();
                 } else if events_unavailable {
@@ -446,21 +471,42 @@ fn serve(listener: TcpListener, blocks: Vec<Value>, sessions: Vec<Session>) -> R
     requests
 }
 
-/// Runs a node that serves the fixture blocks and `extra`, and returns its
-/// URL.
-async fn node(extra: Vec<Value>, sessions: Vec<Session>) -> String {
+/// A node a test runs, and the Midnight network the source expects it on.
+struct Node {
+    url: String,
+    network: midnight::ChainConfig,
+}
+
+/// Runs a node that serves the fixture blocks and `extra`.
+///
+/// The source expects it on the network it is on: preprod, whose blocks the
+/// fixtures are, or, when `extra` has a block with a hash at height 0, the
+/// made-up network whose genesis block that is. An entry at height 0 whose
+/// hash is null makes the node answer null for that height.
+async fn node(extra: Vec<Value>, sessions: Vec<Session>) -> Node {
     node_with_requests(extra, sessions).await.0
 }
 
-/// Runs a node as [`node`] does, and returns its URL and the requests it
+/// Runs a node as [`node`] does, and returns it and the requests it
 /// receives.
-async fn node_with_requests(extra: Vec<Value>, sessions: Vec<Session>) -> (String, Requests) {
+async fn node_with_requests(extra: Vec<Value>, sessions: Vec<Session>) -> (Node, Requests) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
 
+    let genesis = extra
+        .iter()
+        .find(|block| block["height"] == 0)
+        .and_then(|block| block["hash"].as_str())
+        .unwrap_or(PREPROD_GENESIS);
+
+    let network = match genesis {
+        PREPROD_GENESIS => midnight::ChainConfig(Network::Preprod),
+        other => midnight::ChainConfig(Network::Custom(oura::midnight::parse_hash(other).unwrap())),
+    };
+
     let requests = serve(listener, [preprod_blocks(), extra].concat(), sessions);
 
-    (url, requests)
+    (Node { url, network }, requests)
 }
 
 fn json_rpc(url: String) -> sources::Config {
@@ -469,25 +515,25 @@ fn json_rpc(url: String) -> sources::Config {
     ))
 }
 
-/// Starts the source against the node at `url`, at the node's head, letting
+/// Starts the source against `node`, at the node's head, letting
 /// each step retry up to `max_retries` times.
-fn start(url: String, max_retries: usize) -> (SinkInputPort, gasket::runtime::Tether) {
-    start_from(url, IntersectConfig::Tip, vec![], max_retries)
+fn start(node: Node, max_retries: usize) -> (SinkInputPort, gasket::runtime::Tether) {
+    start_from(node, IntersectConfig::Tip, vec![], max_retries)
 }
 
-/// Starts the source against the node at `url`, with `intersect` as its
+/// Starts the source against `node`, with `intersect` as its
 /// `[intersect]` setting and `saved` as the points a cursor saved, newest
 /// first.
 fn start_from(
-    url: String,
+    node: Node,
     intersect: IntersectConfig,
     saved: Vec<Point>,
     max_retries: usize,
 ) -> (SinkInputPort, gasket::runtime::Tether) {
-    let mut context = context(ChainConfig::Midnight, intersect);
+    let mut context = context(ChainConfig::Midnight(node.network), intersect);
     context.breadcrumbs = Breadcrumbs::from_points(saved, 10);
 
-    let mut source = json_rpc(url).bootstrapper(&context).unwrap();
+    let mut source = json_rpc(node.url).bootstrapper(&context).unwrap();
 
     let mut output = SinkInputPort::default();
     connect_ports(source.borrow_output(), &mut output, 100);
@@ -536,21 +582,21 @@ async fn take_all(output: &mut SinkInputPort, count: usize) -> Vec<ChainEvent> {
     events
 }
 
-/// Runs the source against the node at `url`, and collects up to `count`
+/// Runs the source against `node`, and collects up to `count`
 /// events from it.
-async fn follow(url: String, count: usize) -> Vec<ChainEvent> {
-    follow_from(url, IntersectConfig::Tip, vec![], count).await
+async fn follow(node: Node, count: usize) -> Vec<ChainEvent> {
+    follow_from(node, IntersectConfig::Tip, vec![], count).await
 }
 
-/// Runs the source against the node at `url`, starting from `intersect` and
+/// Runs the source against `node`, starting from `intersect` and
 /// the points in `saved`, and collects up to `count` events from it.
 async fn follow_from(
-    url: String,
+    node: Node,
     intersect: IntersectConfig,
     saved: Vec<Point>,
     count: usize,
 ) -> Vec<ChainEvent> {
-    let (mut output, tether) = start_from(url, intersect, saved, 0);
+    let (mut output, tether) = start_from(node, intersect, saved, 0);
     let events = take(&mut output, count).await;
 
     tether.dismiss_stage().ok();
@@ -672,9 +718,9 @@ fn point_at(height: u64) -> Point {
 async fn each_new_head_arrives_as_a_raw_block_in_block_order() {
     let session = Session::open(heads(&[3379899]))
         .then_when_idle(heads(&[3379900, 3379901, 3379902, 3379903]));
-    let url = node(vec![], vec![session]).await;
+    let node = node(vec![], vec![session]).await;
 
-    let events = follow(url, 5).await;
+    let events = follow(node, 5).await;
 
     assert_eq!(summary(&events), expected(3379899, 3379903));
 }
@@ -682,9 +728,9 @@ async fn each_new_head_arrives_as_a_raw_block_in_block_order() {
 #[tokio::test(flavor = "multi_thread")]
 async fn blocks_between_two_heads_are_filled_in_from_their_parents() {
     let session = Session::open(heads(&[3379899])).then_when_idle(heads(&[3379903]));
-    let url = node(vec![], vec![session]).await;
+    let node = node(vec![], vec![session]).await;
 
-    let events = follow(url, 5).await;
+    let events = follow(node, 5).await;
 
     assert_eq!(summary(&events), expected(3379899, 3379903));
 }
@@ -693,9 +739,9 @@ async fn blocks_between_two_heads_are_filled_in_from_their_parents() {
 async fn a_head_that_is_not_past_the_last_block_is_skipped() {
     let session = Session::open(heads(&[3379900]))
         .then_when_idle(heads(&[3379899, 3379900, 3379901, 3379902]));
-    let url = node(vec![], vec![session]).await;
+    let node = node(vec![], vec![session]).await;
 
-    let events = follow(url, 3).await;
+    let events = follow(node, 3).await;
 
     assert_eq!(summary(&events), expected(3379900, 3379902));
 }
@@ -719,9 +765,9 @@ async fn a_head_of_another_fork_at_the_last_height_is_a_rollback() {
     let fork = fork_after(&chain[3], 5);
 
     let session = Session::open(vec![chain[4].clone()]).then_after(5, fork.clone());
-    let url = node([chain.clone(), fork.clone()].concat(), vec![session]).await;
+    let node = node([chain.clone(), fork.clone()].concat(), vec![session]).await;
 
-    let events = follow_from(url, IntersectConfig::Origin, vec![], 8).await;
+    let events = follow_from(node, IntersectConfig::Origin, vec![], 8).await;
 
     let mut wanted = applies(&chain);
     wanted.push(reset_to(&chain[3]));
@@ -738,9 +784,9 @@ async fn a_head_of_another_fork_below_the_last_height_is_a_rollback() {
     // The node announces the fork's block at height 3 while the source has
     // sent up to height 4, then the fork's next block.
     let session = Session::open(vec![chain[4].clone()]).then_after(5, fork.clone());
-    let url = node([chain.clone(), fork.clone()].concat(), vec![session]).await;
+    let node = node([chain.clone(), fork.clone()].concat(), vec![session]).await;
 
-    let events = follow_from(url, IntersectConfig::Origin, vec![], 8).await;
+    let events = follow_from(node, IntersectConfig::Origin, vec![], 8).await;
 
     let mut wanted = applies(&chain);
     wanted.push(reset_to(&chain[2]));
@@ -759,7 +805,7 @@ async fn a_low_head_in_a_gap_of_the_saved_points_is_picked_up_once_its_fork_grow
     // skips that head. The fork's block at height 6 is past the last block
     // sent, and leads back to the saved point at height 2.
     let session = Session::open(vec![fork[0].clone()]).then_when_idle(vec![fork[2].clone()]);
-    let (url, requests) =
+    let (node, requests) =
         node_with_requests([chain.clone(), fork.clone()].concat(), vec![session]).await;
 
     let saved = [&chain[5], &chain[2]]
@@ -770,7 +816,7 @@ async fn a_low_head_in_a_gap_of_the_saved_points_is_picked_up_once_its_fork_grow
         })
         .to_vec();
 
-    let events = follow_from(url, IntersectConfig::Tip, saved, 5).await;
+    let events = follow_from(node, IntersectConfig::Tip, saved, 5).await;
 
     let mut wanted = vec![reset_to(&chain[2])];
     wanted.extend(applies(&chain[3..4]));
@@ -791,9 +837,9 @@ async fn a_fork_below_every_block_remembered_stops_the_source() {
 
     // Started at the head, the source remembers only the block it sent.
     let session = Session::open(heads(&[3379899])).then_when_idle(vec![fork_901.clone()]);
-    let url = node(vec![fork_900, fork_901], vec![session]).await;
+    let node = node(vec![fork_900, fork_901], vec![session]).await;
 
-    let (mut output, tether) = start(url, 0);
+    let (mut output, tether) = start(node, 0);
     let events = take(&mut output, 1).await;
     let end = end_of(&tether).await;
 
@@ -817,9 +863,9 @@ async fn a_fork_deeper_than_the_blocks_remembered_stops_the_source() {
     // takes one block request per block.
     let session = Session::open(vec![chain[count as usize - 1].clone()])
         .then_after(count as usize, vec![fork.last().unwrap().clone()]);
-    let url = node([chain.clone(), fork].concat(), vec![session]).await;
+    let node = node([chain.clone(), fork].concat(), vec![session]).await;
 
-    let (mut output, tether) = start_from(url, IntersectConfig::Origin, vec![], 0);
+    let (mut output, tether) = start_from(node, IntersectConfig::Origin, vec![], 0);
     let events = take(&mut output, count as usize).await;
     let end = end_of(&tether).await;
 
@@ -843,9 +889,9 @@ async fn a_fork_found_during_a_catch_up_resets_and_the_catch_up_goes_on() {
     }
 
     let session = Session::open(vec![chain[199].clone()]).then_after(30, vec![fork[179].clone()]);
-    let url = node([chain.clone(), fork.clone()].concat(), vec![session]).await;
+    let node = node([chain.clone(), fork.clone()].concat(), vec![session]).await;
 
-    let events = follow_from(url, IntersectConfig::Origin, vec![], 211).await;
+    let events = follow_from(node, IntersectConfig::Origin, vec![], 211).await;
 
     let mut wanted = applies(&chain[..30]);
     wanted.push(reset_to(&chain[19]));
@@ -857,11 +903,11 @@ async fn a_fork_found_during_a_catch_up_resets_and_the_catch_up_goes_on() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_saved_cursor_falls_back_to_an_older_point_the_node_still_has() {
     let session = Session::open(heads(&[3379903]));
-    let url = node(vec![], vec![session]).await;
+    let node = node(vec![], vec![session]).await;
 
     // The newest saved block is of a fork the node no longer has.
     let saved = vec![Point::Specific(3379902, vec![0xab; 32]), point_at(3379900)];
-    let events = follow_from(url, IntersectConfig::Tip, saved, 4).await;
+    let events = follow_from(node, IntersectConfig::Tip, saved, 4).await;
 
     let mut wanted = vec![reset_to(&preprod_block(3379900))];
     wanted.extend(applies(&heads(&[3379901, 3379902, 3379903])));
@@ -886,9 +932,9 @@ async fn events_of_a_fork() -> Vec<ChainEvent> {
     // The node changes fork once the source has read the first chain: the
     // genesis block, then 5 down to 1 through their parents.
     let session = Session::open(vec![chain[5].clone()]).then_after(6, vec![fork[3].clone()]);
-    let url = node([chain, fork].concat(), vec![session]).await;
+    let node = node([chain, fork].concat(), vec![session]).await;
 
-    follow_from(url, IntersectConfig::Origin, vec![], 11).await
+    follow_from(node, IntersectConfig::Origin, vec![], 11).await
 }
 
 fn rollback_buffer(min_depth: usize) -> oura::filters::Config {
@@ -934,9 +980,9 @@ async fn after_a_dropped_connection_the_blocks_missed_are_filled_in() {
         Session::hanging_up_after(2, heads(&[3379899])).then_when_idle(heads(&[3379900])),
         Session::open(heads(&[3379903])),
     ];
-    let (url, requests) = node_with_requests(vec![], sessions).await;
+    let (node, requests) = node_with_requests(vec![], sessions).await;
 
-    let events = follow_all(url, IntersectConfig::Tip, vec![], 6).await;
+    let events = follow_all(node, IntersectConfig::Tip, vec![], 6).await;
 
     // The metadata is sent once: the pipeline kept it over the new
     // connection.
@@ -954,7 +1000,11 @@ async fn a_node_that_is_not_up_yet_is_retried() {
     let address = listener.local_addr().unwrap();
     drop(listener);
 
-    let (mut output, tether) = start(format!("ws://{address}"), 5000);
+    let node = Node {
+        url: format!("ws://{address}"),
+        network: midnight::ChainConfig(Network::Preprod),
+    };
+    let (mut output, tether) = start(node, 5000);
 
     tokio::time::sleep(Duration::from_millis(200)).await;
 
@@ -975,9 +1025,9 @@ async fn a_node_that_is_not_up_yet_is_retried() {
 async fn the_origin_starts_at_the_genesis_block() {
     let chain = made_up_chain(5);
     let session = Session::open(vec![chain[4].clone()]);
-    let url = node(chain.clone(), vec![session]).await;
+    let node = node(chain.clone(), vec![session]).await;
 
-    let events = follow_from(url, IntersectConfig::Origin, vec![], 5).await;
+    let events = follow_from(node, IntersectConfig::Origin, vec![], 5).await;
 
     assert_eq!(positions(&events), positions_of(&chain));
 }
@@ -985,11 +1035,11 @@ async fn the_origin_starts_at_the_genesis_block() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_saved_cursor_resumes_after_its_newest_point_whatever_intersect_says() {
     let session = Session::open(heads(&[3379903]));
-    let url = node(vec![], vec![session]).await;
+    let node = node(vec![], vec![session]).await;
 
     let intersect = IntersectConfig::Point(3379899, hash_at(3379899));
     let saved = vec![point_at(3379901), point_at(3379900)];
-    let events = follow_from(url, intersect, saved, 2).await;
+    let events = follow_from(node, intersect, saved, 2).await;
 
     assert_eq!(summary(&events), expected(3379902, 3379903));
 }
@@ -1012,6 +1062,8 @@ struct StartCheck {
     end: Option<gasket::runtime::EndCause>,
     sent: bool,
     requests: Requests,
+    /// The node's URL, which the source's log lines name.
+    url: String,
 }
 
 impl StartCheck {
@@ -1019,6 +1071,45 @@ impl StartCheck {
     /// `height`.
     fn asked(&self, height: u64) -> usize {
         self.requests.count("chain_getBlockHash", &json!(height))
+    }
+
+    /// The errors the source logged about this node, from the moment
+    /// [`capture_logs`] was first called.
+    fn logged_errors(&self) -> Vec<String> {
+        let logs = capture_logs().lock().unwrap();
+        let url = format!("url={}", self.url);
+
+        String::from_utf8_lossy(&logs)
+            .lines()
+            .filter(|line| line.contains(" ERROR ") && line.contains(&url))
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+/// Starts the source against `node`, from `intersect` and `saved`, letting
+/// each step retry up to `max_retries` times, and tells how the start went.
+/// `requests` are the node's.
+async fn check_start(
+    node: Node,
+    requests: Requests,
+    intersect: IntersectConfig,
+    saved: Vec<Point>,
+    max_retries: usize,
+) -> StartCheck {
+    let url = node.url.clone();
+
+    let (mut output, tether) = start_from(node, intersect, saved, max_retries);
+    let end = end_of(&tether).await;
+    let sent = sends_more(&mut output).await;
+
+    tether.dismiss_stage().ok();
+
+    StartCheck {
+        end,
+        sent,
+        requests,
+        url,
     }
 }
 
@@ -1031,19 +1122,44 @@ async fn start_against_a_quiet_node(
     saved: Vec<Point>,
     max_retries: usize,
 ) -> StartCheck {
-    let (url, requests) = node_with_requests(vec![], reconnecting(20, vec![])).await;
+    let (node, requests) = node_with_requests(vec![], reconnecting(20, vec![])).await;
 
-    let (mut output, tether) = start_from(url, intersect, saved, max_retries);
-    let end = end_of(&tether).await;
-    let sent = sends_more(&mut output).await;
+    check_start(node, requests, intersect, saved, max_retries).await
+}
 
-    tether.dismiss_stage().ok();
+/// Every line logged at the error level by the stages of this file's tests,
+/// once this is first called. The lines are kept for the whole run; a test
+/// picks its own by the node's URL.
+fn capture_logs() -> &'static Mutex<Vec<u8>> {
+    static LOGS: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
 
-    StartCheck {
-        end,
-        sent,
-        requests,
+    /// Writes each line logged into the shared buffer.
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
+
+    LOGS.get_or_init(|| {
+        let logs = Arc::<Mutex<Vec<u8>>>::default();
+        let shared = logs.clone();
+
+        tracing_subscriber::fmt()
+            .with_max_level(tracing_subscriber::filter::LevelFilter::ERROR)
+            .with_ansi(false)
+            .with_writer(move || Capture(shared.clone()))
+            .try_init()
+            .expect("no other test in this file installs a log subscriber");
+
+        logs
+    })
 }
 
 /// So many retries that a source that retried could not end within [`WAIT`].
@@ -1069,6 +1185,154 @@ async fn a_saved_hash_the_node_does_not_have_at_its_height_stops_the_source() {
     assert_eq!(check.end, Some(gasket::runtime::EndCause::Errored));
     assert!(!check.sent, "a block was sent");
     assert_eq!(check.asked(3379900), 1);
+}
+
+/// The hashes of the genesis blocks of Midnight mainnet and preview.
+const MAINNET_GENESIS: &str = "0x1941ca8e2bb88146c14dea084d3be7eb6e96ca7135429c543848b628124f2854";
+const PREVIEW_GENESIS: &str = "0x3c096de209e06a1a8c52be7bda109ee8c891a42288c0a9db5495f9616dd13796";
+
+/// What the node gives for height 0 when it lists this: the hash of its
+/// genesis block, which tells its network.
+fn genesis(hash: &str) -> Value {
+    json!({ "height": 0, "hash": hash })
+}
+
+/// Starts the source, expecting `network`, against a node that gives
+/// `genesis` for height 0, has the fixture blocks and takes many
+/// connections, letting each step retry up to `max_retries` times. It tells
+/// how the start went.
+async fn start_expecting(network: Network, genesis: Value, max_retries: usize) -> StartCheck {
+    let sessions = reconnecting(20, heads(&[3379899]));
+    let (node, requests) = node_with_requests(vec![genesis], sessions).await;
+
+    let node = Node {
+        network: midnight::ChainConfig(network),
+        ..node
+    };
+
+    check_start(node, requests, IntersectConfig::Tip, vec![], max_retries).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_on_the_network_expected_starts_after_one_check() {
+    let networks = [
+        (Network::Mainnet, MAINNET_GENESIS),
+        (Network::Preprod, PREPROD_GENESIS),
+        (Network::Preview, PREVIEW_GENESIS),
+    ];
+
+    for (network, genesis_hash) in networks {
+        let session = Session::open(heads(&[3379899]));
+        let (node, requests) = node_with_requests(vec![genesis(genesis_hash)], vec![session]).await;
+
+        let node = Node {
+            network: midnight::ChainConfig(network),
+            ..node
+        };
+        let events = follow(node, 1).await;
+
+        assert_eq!(summary(&events), expected(3379899, 3379899), "{network:?}");
+        assert_eq!(
+            requests.count("chain_getBlockHash", &json!(0)),
+            1,
+            "{network:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_on_another_known_network_stops_the_source_at_once() {
+    capture_logs();
+
+    let check = start_expecting(Network::Preprod, genesis(PREVIEW_GENESIS), ENDLESS).await;
+
+    assert_eq!(check.end, Some(gasket::runtime::EndCause::Errored));
+    assert!(!check.sent, "a block was sent");
+    assert_eq!(check.asked(0), 1);
+
+    let errors = check.logged_errors();
+    let wanted = "the Midnight node is not on the network [chain] names: the node is on Midnight \
+                  preview, not Midnight preprod. Point the JsonRpc source at a Midnight preprod \
+                  node, or set [chain] type = \"preview\" to follow this one";
+
+    assert!(
+        errors.iter().any(|line| line.contains(wanted)),
+        "{errors:#?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_on_an_unknown_network_stops_the_source_at_once() {
+    let unknown = format!("0x{}", "ab".repeat(32));
+
+    let check = start_expecting(Network::Mainnet, genesis(&unknown), ENDLESS).await;
+
+    assert_eq!(check.end, Some(gasket::runtime::EndCause::Errored));
+    assert!(!check.sent, "a block was sent");
+    assert_eq!(check.asked(0), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_has_no_genesis_block_is_retried_then_stops_the_source() {
+    // The node, or a proxy in front of it, answers null for height 0. The
+    // source cannot tell its network, so it does not start.
+    let no_genesis = json!({ "height": 0, "hash": null });
+
+    let check = start_expecting(Network::Preprod, no_genesis, 3).await;
+
+    assert_eq!(check.end, Some(gasket::runtime::EndCause::Errored));
+    assert!(!check.sent, "a block was sent");
+    assert_eq!(
+        check.asked(0),
+        4,
+        "asked once, then once for each of 3 retries"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_cannot_give_its_genesis_block_yet_is_retried() {
+    let mut genesis = genesis(PREPROD_GENESIS);
+    genesis["hash_unavailable"] = json!(3);
+
+    let sessions = reconnecting(5, heads(&[3379899]));
+    let (node, requests) = node_with_requests(vec![genesis], sessions).await;
+
+    let (mut output, tether) = start(node, 5);
+    let events = take(&mut output, 1).await;
+    tether.dismiss_stage().ok();
+
+    assert_eq!(summary(&events), expected(3379899, 3379899));
+    assert_eq!(
+        requests.count("chain_getBlockHash", &json!(0)),
+        4,
+        "asked once, then once for each of 3 retries"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_network_is_checked_again_after_a_dropped_connection() {
+    // The node drops the connection once it has given the second block, before
+    // the source has its events, so only the first block is sent. The source
+    // connects again to a node of another network, as behind a load
+    // balancer.
+    let mut moved = genesis(PREVIEW_GENESIS);
+    moved["canonical_after"] = json!(2);
+
+    let sessions = vec![
+        Session::hanging_up_after(2, heads(&[3379899])).then_when_idle(heads(&[3379900])),
+        Session::open(heads(&[3379903])),
+    ];
+    let (node, requests) =
+        node_with_requests(vec![genesis(PREPROD_GENESIS), moved], sessions).await;
+
+    let (mut output, tether) = start(node, ENDLESS);
+    let events = take(&mut output, 1).await;
+    let end = end_of(&tether).await;
+
+    assert_eq!(summary(&events), expected(3379899, 3379899));
+    assert_eq!(end, Some(gasket::runtime::EndCause::Errored));
+    assert!(!sends_more(&mut output).await, "a block was sent after");
+    assert_eq!(requests.count("chain_getBlockHash", &json!(0)), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1111,9 +1375,9 @@ async fn saved_points_past_the_node_s_chain_are_retried_then_stop_the_source() {
 async fn a_long_catch_up_arrives_in_order_and_then_new_heads_follow() {
     let chain = made_up_chain(260);
     let session = Session::open(vec![chain[249].clone()]).then_after(100, chain[250..].to_vec());
-    let url = node(chain.clone(), vec![session]).await;
+    let node = node(chain.clone(), vec![session]).await;
 
-    let events = follow_from(url, IntersectConfig::Origin, vec![], 260).await;
+    let events = follow_from(node, IntersectConfig::Origin, vec![], 260).await;
 
     assert_eq!(positions(&events), positions_of(&chain));
 }
@@ -1125,9 +1389,9 @@ async fn a_long_catch_up_keeps_its_progress_over_dropped_connections() {
     let sessions = (0..4)
         .map(|_| Session::hanging_up_after(150, head()))
         .collect();
-    let url = node(chain.clone(), sessions).await;
+    let node = node(chain.clone(), sessions).await;
 
-    let events = follow_from(url, IntersectConfig::Origin, vec![], 300).await;
+    let events = follow_from(node, IntersectConfig::Origin, vec![], 300).await;
 
     assert_eq!(positions(&events), positions_of(&chain));
 }
@@ -1148,9 +1412,9 @@ async fn a_restart_with_a_file_cursor_continues_after_the_saved_block() {
     let saved = cursor.initial_load().unwrap().points();
 
     let session = Session::open(heads(&[3379903]));
-    let url = node(vec![], vec![session]).await;
+    let node = node(vec![], vec![session]).await;
 
-    let events = follow_from(url, IntersectConfig::Tip, saved, 2).await;
+    let events = follow_from(node, IntersectConfig::Tip, saved, 2).await;
 
     assert_eq!(summary(&events), expected(3379902, 3379903));
 }
@@ -1158,21 +1422,21 @@ async fn a_restart_with_a_file_cursor_continues_after_the_saved_block() {
 #[tokio::test(flavor = "multi_thread")]
 async fn breadcrumbs_start_right_after_their_newest_point() {
     let session = Session::open(heads(&[3379903]));
-    let url = node(vec![], vec![session]).await;
+    let node = node(vec![], vec![session]).await;
 
     let intersect = IntersectConfig::Breadcrumbs(vec![
         (3379900, hash_at(3379900)),
         (3379901, format!("0x{}", hash_at(3379901))),
         (3379899, hash_at(3379899)),
     ]);
-    let events = follow_from(url, intersect, vec![], 2).await;
+    let events = follow_from(node, intersect, vec![], 2).await;
 
     assert_eq!(summary(&events), expected(3379902, 3379903));
 }
 
 /// The error the source's settings give with `intersect`, if any.
 fn config_error(intersect: IntersectConfig) -> Option<String> {
-    let context = context(ChainConfig::Midnight, intersect);
+    let context = context(PREPROD, intersect);
 
     match json_rpc("ws://localhost:9944".into()).bootstrapper(&context) {
         Err(Error::Config(message)) => Some(message),
@@ -1200,10 +1464,10 @@ fn breadcrumbs_without_a_point_are_a_config_error() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_point_starts_right_after_its_block() {
     let session = Session::open(heads(&[3379903]));
-    let url = node(vec![], vec![session]).await;
+    let node = node(vec![], vec![session]).await;
 
     let intersect = IntersectConfig::Point(3379900, hash_at(3379900));
-    let events = follow_from(url, intersect, vec![], 3).await;
+    let events = follow_from(node, intersect, vec![], 3).await;
 
     assert_eq!(summary(&events), expected(3379901, 3379903));
 }
@@ -1229,9 +1493,9 @@ async fn a_block_the_node_cannot_give_stops_the_source_once_retries_run_out() {
     chain[60]["chain_getBlock"] = Value::Null;
 
     let sessions = reconnecting(20, vec![chain[199].clone()]);
-    let (url, requests) = node_with_requests(chain.clone(), sessions).await;
+    let (node, requests) = node_with_requests(chain.clone(), sessions).await;
 
-    let (mut output, tether) = start_from(url, IntersectConfig::Origin, vec![], 3);
+    let (mut output, tether) = start_from(node, IntersectConfig::Origin, vec![], 3);
     let events = take(&mut output, 60).await;
     let end = end_of(&tether).await;
 
@@ -1250,9 +1514,9 @@ async fn a_block_that_does_not_hash_to_the_hash_asked_for_is_refused() {
         json!(format!("0x{}", "33".repeat(32)));
 
     let sessions = reconnecting(20, vec![chain[4].clone()]);
-    let (url, requests) = node_with_requests(chain.clone(), sessions).await;
+    let (node, requests) = node_with_requests(chain.clone(), sessions).await;
 
-    let (mut output, tether) = start_from(url, IntersectConfig::Origin, vec![], 2);
+    let (mut output, tether) = start_from(node, IntersectConfig::Origin, vec![], 2);
     let events = take(&mut output, 1).await;
     let end = end_of(&tether).await;
 
@@ -1273,9 +1537,9 @@ async fn a_block_asked_for_again_is_sent_once_and_in_order() {
     chain[60]["unavailable"] = json!(2);
 
     let session = Session::open(vec![chain[199].clone()]);
-    let url = node(chain.clone(), vec![session]).await;
+    let node = node(chain.clone(), vec![session]).await;
 
-    let (mut output, tether) = start_from(url, IntersectConfig::Origin, vec![], 3);
+    let (mut output, tether) = start_from(node, IntersectConfig::Origin, vec![], 3);
     let events = take(&mut output, 200).await;
     tether.dismiss_stage().ok();
 
@@ -1289,9 +1553,9 @@ async fn a_parent_that_is_not_one_block_lower_is_refused() {
     let chain = chain_with_heights(&[0, 4, 4, 4, 4]);
 
     let session = Session::open(vec![chain[4].clone()]);
-    let url = node(chain.clone(), vec![session]).await;
+    let node = node(chain.clone(), vec![session]).await;
 
-    let (mut output, tether) = start_from(url, IntersectConfig::Origin, vec![], 0);
+    let (mut output, tether) = start_from(node, IntersectConfig::Origin, vec![], 0);
     let events = take(&mut output, 1).await;
     let end = end_of(&tether).await;
 
@@ -1330,12 +1594,12 @@ fn trace(events: &[ChainEvent]) -> Vec<String> {
 /// Runs the source as [`follow_from`] does, and collects up to `count`
 /// events, the runtime metadata among them.
 async fn follow_all(
-    url: String,
+    node: Node,
     intersect: IntersectConfig,
     saved: Vec<Point>,
     count: usize,
 ) -> Vec<ChainEvent> {
-    let (mut output, tether) = start_from(url, intersect, saved, 0);
+    let (mut output, tether) = start_from(node, intersect, saved, 0);
     let events = take_all(&mut output, count).await;
 
     tether.dismiss_stage().ok();
@@ -1354,9 +1618,9 @@ fn parent_point(height: u64) -> Point {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_metadata_arrives_before_the_first_block_at_the_point_of_its_parent() {
     let session = Session::open(heads(&[3379899])).then_when_idle(heads(&[3379900]));
-    let url = node(vec![], vec![session]).await;
+    let node = node(vec![], vec![session]).await;
 
-    let events = follow_all(url, IntersectConfig::Tip, vec![], 3).await;
+    let events = follow_all(node, IntersectConfig::Tip, vec![], 3).await;
 
     assert_eq!(
         trace(&events),
@@ -1382,9 +1646,9 @@ async fn the_metadata_arrives_before_the_first_block_at_the_point_of_its_parent(
 #[tokio::test(flavor = "multi_thread")]
 async fn the_metadata_is_fetched_once_for_blocks_of_one_runtime_version() {
     let session = Session::open(heads(&[3379899])).then_when_idle(heads(&[3379903]));
-    let (url, requests) = node_with_requests(vec![], vec![session]).await;
+    let (node, requests) = node_with_requests(vec![], vec![session]).await;
 
-    let events = follow_all(url, IntersectConfig::Tip, vec![], 6).await;
+    let events = follow_all(node, IntersectConfig::Tip, vec![], 6).await;
 
     let mut wanted = vec!["metadata 2001100 at 3379898".to_owned()];
     wanted.extend((3379899..=3379903).map(|height| format!("block {height} v2001100")));
@@ -1397,9 +1661,9 @@ async fn the_metadata_is_fetched_once_for_blocks_of_one_runtime_version() {
 async fn a_runtime_upgrade_sends_the_new_metadata_before_its_first_block() {
     let chain = chain_with_versions(&[1, 1, 1, 2, 2, 3]);
     let session = Session::open(vec![chain[5].clone()]);
-    let (url, requests) = node_with_requests(chain, vec![session]).await;
+    let (node, requests) = node_with_requests(chain, vec![session]).await;
 
-    let events = follow_all(url, IntersectConfig::Origin, vec![], 9).await;
+    let events = follow_all(node, IntersectConfig::Origin, vec![], 9).await;
 
     assert_eq!(
         trace(&events),
@@ -1438,9 +1702,9 @@ async fn a_catch_up_across_runtime_upgrades_sends_each_version_s_metadata_once()
 
     let chain = chain_with_versions(&versions);
     let session = Session::open(vec![chain[179].clone()]);
-    let (url, requests) = node_with_requests(chain, vec![session]).await;
+    let (node, requests) = node_with_requests(chain, vec![session]).await;
 
-    let events = follow_all(url, IntersectConfig::Origin, vec![], 183).await;
+    let events = follow_all(node, IntersectConfig::Origin, vec![], 183).await;
 
     let metadata: Vec<_> = trace(&events)
         .into_iter()
@@ -1467,10 +1731,10 @@ async fn a_rollback_across_a_runtime_upgrade_sends_the_older_metadata_again() {
     let fork = fork_with_versions(&chain[1], &[1, 1, 1, 1]);
 
     let session = Session::open(vec![chain[4].clone()]).then_after(5, vec![fork[3].clone()]);
-    let (url, requests) =
+    let (node, requests) =
         node_with_requests([chain.clone(), fork.clone()].concat(), vec![session]).await;
 
-    let events = follow_all(url, IntersectConfig::Origin, vec![], 13).await;
+    let events = follow_all(node, IntersectConfig::Origin, vec![], 13).await;
 
     assert_eq!(
         trace(&events),
@@ -1504,9 +1768,9 @@ async fn a_fork_across_an_upgrade_through_a_rollback_buffer_is_parsed_once_in_or
     let fork = fork_with_versions(&chain[2], &[1, 2, 2, 2]);
 
     let session = Session::open(vec![chain[4].clone()]).then_after(5, vec![fork[3].clone()]);
-    let url = node([chain.clone(), fork.clone()].concat(), vec![session]).await;
+    let node = node([chain.clone(), fork.clone()].concat(), vec![session]).await;
 
-    let mut events = follow_all(url, IntersectConfig::Origin, vec![], 13).await;
+    let mut events = follow_all(node, IntersectConfig::Origin, vec![], 13).await;
 
     assert_eq!(
         trace(&events),
@@ -1537,13 +1801,12 @@ async fn a_fork_across_an_upgrade_through_a_rollback_buffer_is_parsed_once_in_or
         }
     }
 
-    let buffered =
-        common::run_stage_on(ChainConfig::Midnight, rollback_buffer(2), events, None).await;
+    let buffered = common::run_stage_on(PREPROD, rollback_buffer(2), events, None).await;
 
     let parse_block = oura::filters::Config::Midnight(oura::filters::midnight::Config::ParseBlock(
         Default::default(),
     ));
-    let running = common::run_stage_live(ChainConfig::Midnight, parse_block, buffered, None).await;
+    let running = common::run_stage_live(PREPROD, parse_block, buffered, None).await;
 
     // The fork takes back 2 blocks, which the buffer still held, so the sink
     // sees only the final chain, less the newest 2 blocks the buffer holds.
@@ -1575,10 +1838,10 @@ async fn a_fork_across_an_upgrade_through_a_rollback_buffer_is_parsed_once_in_or
 #[tokio::test(flavor = "multi_thread")]
 async fn a_resume_sends_the_metadata_again_before_the_first_block() {
     let session = Session::open(heads(&[3379903]));
-    let url = node(vec![], vec![session]).await;
+    let node = node(vec![], vec![session]).await;
 
     let saved = vec![point_at(3379901), point_at(3379900)];
-    let events = follow_all(url, IntersectConfig::Tip, saved, 3).await;
+    let events = follow_all(node, IntersectConfig::Tip, saved, 3).await;
 
     assert_eq!(
         trace(&events),
@@ -1597,9 +1860,9 @@ async fn a_header_that_does_not_name_its_runtime_version_takes_it_from_the_node(
     // runtime version is in the state each block was built on.
     let chain = made_up_chain(3);
     let session = Session::open(vec![chain[2].clone()]);
-    let url = node(chain, vec![session]).await;
+    let node = node(chain, vec![session]).await;
 
-    let events = follow_all(url, IntersectConfig::Origin, vec![], 4).await;
+    let events = follow_all(node, IntersectConfig::Origin, vec![], 4).await;
 
     assert_eq!(
         trace(&events),
@@ -1620,9 +1883,9 @@ async fn metadata_of_another_version_than_the_header_names_stops_the_source() {
     chain[0]["state_version"] = json!(1);
 
     let session = Session::open(vec![chain[1].clone()]);
-    let url = node(chain, vec![session]).await;
+    let node = node(chain, vec![session]).await;
 
-    let (mut output, tether) = start_from(url, IntersectConfig::Origin, vec![], 2);
+    let (mut output, tether) = start_from(node, IntersectConfig::Origin, vec![], 2);
     let events = take_all(&mut output, 2).await;
     let end = end_of(&tether).await;
 
@@ -1647,9 +1910,9 @@ fn events_carried(events: &[ChainEvent]) -> Vec<(u64, Vec<u8>)> {
 #[tokio::test(flavor = "multi_thread")]
 async fn each_raw_block_carries_its_runtime_events_as_the_node_gives_them() {
     let session = Session::open(heads(&[3379899])).then_when_idle(heads(&[3379903]));
-    let (url, requests) = node_with_requests(vec![], vec![session]).await;
+    let (node, requests) = node_with_requests(vec![], vec![session]).await;
 
-    let events = follow(url, 5).await;
+    let events = follow(node, 5).await;
 
     let expected: Vec<_> = (3379899..=3379903)
         .map(|height| (height, preprod_events(height)))
@@ -1669,9 +1932,9 @@ async fn a_block_whose_state_holds_no_events_carries_an_empty_list() {
     // Made-up blocks have no events, so the node gives null for them.
     let chain = made_up_chain(3);
     let session = Session::open(vec![chain[2].clone()]);
-    let url = node(chain.clone(), vec![session]).await;
+    let node = node(chain.clone(), vec![session]).await;
 
-    let events = follow_from(url, IntersectConfig::Origin, vec![], 3).await;
+    let events = follow_from(node, IntersectConfig::Origin, vec![], 3).await;
 
     assert_eq!(
         events_carried(&events),
@@ -1687,9 +1950,9 @@ async fn runtime_events_the_node_cannot_give_stop_the_source_once_retries_run_ou
     chain[60]["events_unavailable"] = json!(1000);
 
     let sessions = reconnecting(20, vec![chain[199].clone()]);
-    let (url, requests) = node_with_requests(chain.clone(), sessions).await;
+    let (node, requests) = node_with_requests(chain.clone(), sessions).await;
 
-    let (mut output, tether) = start_from(url, IntersectConfig::Origin, vec![], 3);
+    let (mut output, tether) = start_from(node, IntersectConfig::Origin, vec![], 3);
     let events = take(&mut output, 60).await;
     let end = end_of(&tether).await;
 
@@ -1707,9 +1970,9 @@ async fn runtime_events_asked_for_again_are_sent_once_and_in_order() {
     chain[60]["events_unavailable"] = json!(2);
 
     let session = Session::open(vec![chain[199].clone()]);
-    let url = node(chain.clone(), vec![session]).await;
+    let node = node(chain.clone(), vec![session]).await;
 
-    let (mut output, tether) = start_from(url, IntersectConfig::Origin, vec![], 3);
+    let (mut output, tether) = start_from(node, IntersectConfig::Origin, vec![], 3);
     let events = take(&mut output, 200).await;
     tether.dismiss_stage().ok();
 
@@ -1728,10 +1991,10 @@ async fn heads_announced_during_a_catch_up_are_followed_from_the_newest_only() {
     announced.extend_from_slice(&chain[71..]);
 
     let session = Session::open(vec![chain[70].clone()]).then_after(10, announced);
-    let (url, requests) =
+    let (node, requests) =
         node_with_requests([chain.clone(), dead.clone()].concat(), vec![session]).await;
 
-    let events = follow_from(url, IntersectConfig::Origin, vec![], 120).await;
+    let events = follow_from(node, IntersectConfig::Origin, vec![], 120).await;
 
     // The newest head leads on: no reset, and each block is read once.
     assert_eq!(moves(&events), applies(&chain));
@@ -1757,10 +2020,10 @@ async fn a_head_whose_block_the_node_no_longer_has_is_skipped() {
     let session = Session::open(vec![chain[55].clone()])
         .then_after(10, vec![abandoned[1].clone()])
         .then_after(52, vec![chain[59].clone()]);
-    let url = node([chain.clone(), abandoned].concat(), vec![session]).await;
+    let node = node([chain.clone(), abandoned].concat(), vec![session]).await;
 
     // No retries: a step that failed would stop the source.
-    let (mut output, tether) = start_from(url, IntersectConfig::Origin, vec![], 0);
+    let (mut output, tether) = start_from(node, IntersectConfig::Origin, vec![], 0);
     let events = take(&mut output, 60).await;
 
     assert_eq!(moves(&events), applies(&chain));

@@ -135,10 +135,15 @@ pub async fn run_stage_live(
 pub mod midnight {
     use oura::framework::midnight::{RawBlock, RuntimeMetadata};
     use oura::framework::*;
+    use oura::midnight::Network;
     use serde_json::Value;
 
     /// The runtime version that built the fixture blocks.
     pub const PREPROD_VERSION: u32 = 2001100;
+
+    /// The chain settings of Midnight preprod, the network of the fixture
+    /// blocks.
+    pub const PREPROD: ChainConfig = ChainConfig::Midnight(midnight::ChainConfig(Network::Preprod));
 
     /// Bytes from hex, with or without `0x`.
     pub fn unhex(text: &str) -> Vec<u8> {
