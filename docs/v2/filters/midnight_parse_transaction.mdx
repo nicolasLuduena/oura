@@ -9,9 +9,11 @@ On a [Midnight](https://midnight.network/) chain, the `ParseTransaction` filter 
 transaction record with the Midnight ledger, into a transaction record that says what the
 transaction does: its hash, the contracts it calls, deploys or maintains, the unshielded coins
 it spends and creates, how many shielded coins it touches, what its Dust actions offer towards
-its fees, and when it expires. After each transaction it sends a record for each event the
-transaction's contracts emit: see [Contract events](#contract-events). Add it after Midnight's
-[`SplitBlock`](/oura/v2/filters/midnight_split_block).
+its fees, and when it expires; and how the transaction fared, applied in full, in part, or
+not at all, with whether each thing it does took effect: see
+[How the transaction fared](#how-the-transaction-fared). After each transaction it sends a record
+for each event the transaction's contracts emit: see [Contract events](#contract-events). Add it
+after Midnight's [`SplitBlock`](/oura/v2/filters/midnight_split_block).
 
 A transaction's bytes say which ledger version they are in, so the filter needs nothing from
 the node. It reads Ledger 9 transactions, the current version, and Ledger 8 ones, which a
@@ -27,7 +29,10 @@ tested on Linux only, and the Midnight ledger makes it a heavy build.
 ## Configuration
 
 The filter reads raw transactions, so [`ParseBlock`](/oura/v2/filters/parse_block) and
-[`SplitBlock`](/oura/v2/filters/midnight_split_block) must come before it:
+[`SplitBlock`](/oura/v2/filters/midnight_split_block) must come before it, in that order.
+`SplitBlock` attaches to each raw transaction the runtime events of its extrinsic, and they are
+the only thing that says how the transaction fared: a raw transaction that comes any other way
+has none, and its status is `unknown`.
 
 ```toml title="daemon.toml"
 [chain]
@@ -125,10 +130,10 @@ record goes on without the transaction: the filter fails the event through the
 unless the retry policy sets `dismissible = true`: the event is then dropped, and that
 transaction, with its contract events, never comes out.
 
-**What a transaction says is not what the chain did with it.** A transaction can fail, or apply
-only in part, and the record does not say so, nor do its contract event records. The block's
-[runtime events](/oura/v2/filters/parse_block#runtime-events) do, and `SplitBlock` does not
-pass them on.
+**A transaction gets its status from its extrinsic's runtime events.** What a transaction
+says is not what the chain did with it: see [How the transaction fared](#how-the-transaction-fared).
+A transaction whose events leave its status `unknown`, though they came with it, logs a warning
+that names its block and extrinsic.
 
 ### Guaranteed and fallible parts
 
@@ -141,6 +146,138 @@ effects. So each contract action, unshielded coin and shielded offer in the reco
 
 A contract call runs a transcript in each part it has one for, so its `parts` is a list. A
 deployment and a maintenance update run in the fallible part.
+
+### How the transaction fared
+
+A transaction's bytes say what it tries to do. What the chain did with it, the node reports in
+the runtime events its runtime records while it applies the extrinsic that carries the
+transaction. [`SplitBlock`](/oura/v2/filters/midnight_split_block) attaches those events to each
+raw transaction, and the filter reads them into the record's `status`, and into `applied` on
+each contract action, unshielded input and output, shielded offer and contract event. The
+events are what the node reports: Oura does not check them against the block header, so
+`status` and `applied` say what the node reports, not what Oura has verified.
+
+#### The events
+
+These are the events of the preprod runtime's metadata (spec version 2001100) that the filter
+reads. The `Midnight` pallet's events each hold one struct of details, which `ParseBlock` writes
+under `"0"`:
+
+| event | fields | when the node records it |
+|---|---|---|
+| `Midnight.TxApplied` | `tx_hash` | the transaction took effect in full; the metadata's own words: "both the guaranteed and conditional part" |
+| `Midnight.TxPartialSuccess` | `tx_hash` | the guaranteed part took effect, and at least one fallible segment did not |
+| `Midnight.UnshieldedTokens` | `spent`, `created`: lists of coins, each `address`, `token_type`, `intent_hash`, `value`, `output_no` | the unshielded coins the transaction spent and created, less those of the fallible segments that failed |
+| `Midnight.ContractCall`, `ContractDeploy`, `ContractMaintain` | `tx_hash`, `contract_address` | contract actions; not read for `applied`, as they do not say which segments took effect (see [What took effect](#what-took-effect)), but their `tx_hash` is checked |
+| `Midnight.ClaimRewards` | `tx_hash`, `value` | a claim (not read for the status, but its `tx_hash` is checked) |
+| `Midnight.PayoutMinted` | `amount`, `receiver` | not read |
+| `System.ExtrinsicSuccess` | `dispatch_info` | the extrinsic went through |
+| `System.ExtrinsicFailed` | `dispatch_error`, `dispatch_info` | the extrinsic failed |
+
+A `contract_address` is the contract's address after its serialization tag,
+`midnight:contract-address[v2]:`. The `Midnight` pallet has no failure event of its own. Its
+`send_mn_transaction` call returns an error when the ledger refuses the transaction; the
+runtime then takes back everything the call did, the pallet's events with it, and records
+`System.ExtrinsicFailed`. Events of other pallets, and events of the `Midnight` pallet not listed
+here, are not read, so a runtime upgrade that adds events changes nothing; one that renames or
+reshapes these makes the status `unknown`, never wrong.
+
+#### The status
+
+| `status` | the extrinsic's events |
+|---|---|
+| `applied` | exactly one `System.ExtrinsicSuccess`, no `System.ExtrinsicFailed`, exactly one `Midnight.TxApplied`, no `Midnight.TxPartialSuccess` |
+| `partly_applied` | exactly one `System.ExtrinsicSuccess`, no `System.ExtrinsicFailed`, exactly one `Midnight.TxPartialSuccess`, no `Midnight.TxApplied` |
+| `failed` | exactly one `System.ExtrinsicFailed`, no `System.ExtrinsicSuccess`, and no event of the `Midnight` pallet |
+| `unknown` | anything else |
+
+On top of that, every event of the `Midnight` pallet that names a transaction hash must name the
+transaction's `hash`, which Oura computes from its bytes. `TxApplied` and `TxPartialSuccess` must
+name one. This should never fail. If it does, the status
+is `unknown`, and `status_error` gives both hashes: Oura does not pick one of the two.
+
+`unknown` always comes with `status_error`, which says why:
+
+- the transaction came without its extrinsic's events: it did not come through `SplitBlock`;
+- its block's runtime events could not be read: the parsed block's `events_error` follows;
+- the events disagree, or are missing: both `ExtrinsicSuccess` and `ExtrinsicFailed`, or two of
+  one; `ExtrinsicSuccess` with neither or both of `TxApplied` and `TxPartialSuccess`;
+  `ExtrinsicFailed` with an event of the `Midnight` pallet, which a failed extrinsic takes back;
+  or neither `ExtrinsicSuccess` nor `ExtrinsicFailed`;
+- an event names another transaction hash, or one Oura cannot read.
+
+A transaction the filter could not read still gets its status from the events, as they are its
+extrinsic's; its hash is unknown, so it cannot be checked against them.
+
+What each status means:
+
+- `applied`: every part of the transaction took effect.
+- `partly_applied`: its guaranteed part took effect, and at least one of its fallible segments
+  did not; see below for which.
+- `failed`: the transaction is in its block, and nothing of it took effect. What such a
+  transaction pays in fees has not been established: the ledger takes fees within the guaranteed
+  part, and leaves its state as it was when that part fails, but whether anything else charges
+  for a failed extrinsic has not been checked. Whether a block can hold such a transaction at
+  all, and whether one has ever been recorded on a public network, has not been established
+  either: the node checks a transaction before it takes it into a block, so a transaction that
+  fails there would be one that passed that check and failed when applied.
+- `unknown`: the events do not settle it.
+
+#### What took effect
+
+The chain applies a transaction in segments. Segment 0 holds every intent's guaranteed part
+and the guaranteed shielded offer, and the fees: if it fails, the transaction fails. Then each
+intent's fallible part, with the fallible shielded offer of the same segment, is applied in
+segment order, as one unit: one that fails takes back only its own effects, and the next is
+still applied. This is how the ledger crates' `apply` works, for Ledger 8 and Ledger 9 alike.
+
+So `applied` is `true` on everything in an `applied` transaction, `false` on everything in a
+`failed` one, and `null` on everything in an `unknown` one. In a `partly_applied` transaction,
+everything guaranteed is `true`, and everything fallible shares the fate of its segment, which
+only a spent coin settles:
+
+- **A spent coin shows its segment took effect.** The node lists in `Midnight.UnshieldedTokens`
+  the coins of the guaranteed part and of each fallible segment that took effect, and leaves out
+  those of the segments that failed. A coin is named by the `intent_hash` of the intent that
+  made it and its `output_no` among that intent's outputs, which no other coin shares, and a
+  transaction cannot spend one coin twice. So a fallible unshielded input listed as `spent`
+  shows that its segment took effect, and everything of that segment is `true`. A guaranteed
+  input never settles a fallible segment.
+- **Nothing else settles a segment.** A coin missing from the list is not taken to show that its
+  segment failed: the list being complete is how the node's source builds it, not something the
+  events state. A fallible segment with no unshielded input listed is `null`, so no fallible item
+  of a `partly_applied` transaction is ever `false`.
+- **The reports of contract actions are not read.** The node reports `ContractCall`,
+  `ContractDeploy` and `ContractMaintain`, but not in a way that says which segments took effect.
+  In the node's source, one version of its `apply_transaction` host function reports every
+  action of a partly applied transaction, those of the segments that failed included, and the
+  other reports none of them. Which runtime versions use which has not been established.
+
+Events that contradict the status settle no fallible item, and the status stays as the rule
+above gives it:
+
+- in an `applied` transaction, a coin it spends missing from the coins listed as `spent`;
+- in a `partly_applied` transaction, a guaranteed coin missing from them, or coins that show
+  every fallible segment took effect, though at least one did not.
+
+What `applied` means on a contract action, which can run in both parts, is in the
+[Data Dictionary](/oura/v2/reference/data_dictionary#how-a-transaction-fared). A contract event's
+`applied` is that of the part that emitted it.
+
+#### What has been seen on chain
+
+- **`applied`**: on real data. Block 3379902 of preprod holds a transaction whose extrinsic
+  records two `Midnight.ContractCall`, `Midnight.TxApplied` and `System.ExtrinsicSuccess`, and
+  `TxApplied` names the hash Oura computes from its bytes. Oura's tests run that block through
+  `ParseBlock`, `SplitBlock` and this filter.
+- **`partly_applied`, `failed` and `unknown`**: not seen on real data. The tests build these
+  outcomes: runtime events encoded by hand against the preprod runtime's metadata, so that they go
+  through the real decoder, around the real transaction, and runtime events built as decoded
+  values around transactions built with the ledger crates, with fallible parts in several
+  segments.
+- **What each event means, how segments fail, and when the node reports what**: read from the
+  runtime metadata, the Midnight ledger crates' source, and the Midnight node's source, not seen
+  on chain.
 
 ### Fees
 
@@ -179,11 +316,11 @@ What to know about them:
   record for either. It counts each in `unreadable_log_count`, on the transaction and on the
   contract action that logged it, so a count above 0 says the chain holds events that did not
   come out.
-- **An event does not say its part took effect.** A fallible part can fail on its own and take
-  back its effects while the rest of the transaction applies, and a whole transaction can fail.
-  An event of a part that failed did not happen, but it still comes out here, with its
-  `segment` and `part`. Whether a transaction applied is in the block's
-  [runtime events](/oura/v2/filters/parse_block#runtime-events).
+- **An event of a part that failed did not happen, and still comes out.** A fallible part can
+  fail on its own and take back its effects while the rest of the transaction applies, and a
+  whole transaction can fail. Such an event still comes out, with its `segment` and `part`, and
+  `applied` says whether its part took effect, or `null` when the runtime events do not settle
+  it: see [How the transaction fared](#how-the-transaction-fared).
 - **An event's data is given as it is.** Ledger 9 numbers eleven event types, but neither the
   ledger nor any published definition Oura could find says how each type's data is laid out:
   only the contract knows. So `data` is the bytes as the ledger keeps them, in hex, without
@@ -238,6 +375,12 @@ the SHA-256 of its bytes, with the contract, entry point, fee and expiry that it
   published layout was found for any type, and only `misc` events have been seen on chain: see
   [Contract events](#contract-events).
 - **Ledger 8 logs are not read.** Contract events as typed records begin with Ledger 9.
+- **Only `applied` has been seen on chain.** The other statuses, and the marks of a partly
+  applied transaction, rest on the node's and the ledger's source and on built events: see
+  [What has been seen on chain](#what-has-been-seen-on-chain).
+- **Most fallible parts of a partly applied transaction stay unmarked.** Only a spent unshielded
+  coin settles a fallible segment, so a segment with none listed has `applied: null`, and no
+  fallible item of a partly applied transaction is `false`.
 
 ## Output
 
@@ -251,6 +394,7 @@ Each event carries one transaction, or one contract event, at its block's point.
   "record": {
     "extrinsic": 3,
     "block_time": 1794420840000,
+    "status": "applied",
     "hash": "48ed7dc287694fc23c78ab54ecbbb21a6ccc837275ab9395ebbfe1f0aa300a45",
     "ledger_version": 9,
     "kind": "standard",
@@ -262,7 +406,8 @@ Each event carries one transaction, or one contract event, at its block's point.
         "kind": "call",
         "contract": "68fd36c0f59c3850185ffcf631e885a963f1931093b5497c9b01c0134843b7b7",
         "entry_point": "submitNative",
-        "unreadable_log_count": 0
+        "unreadable_log_count": 0,
+        "applied": true
       },
       {
         "segment": 59864,
@@ -270,7 +415,8 @@ Each event carries one transaction, or one contract event, at its block's point.
         "kind": "call",
         "contract": "798e602d58ca65bae159464f43091bd790b3ef23f10abb49d962bc0efeb00c5e",
         "entry_point": "signBidirectional",
-        "unreadable_log_count": 0
+        "unreadable_log_count": 0,
+        "applied": true
       }
     ],
     "contract_event_count": 1,
@@ -310,17 +456,19 @@ The contract event that follows it, which its second call emitted. Its `data` st
     "event_type": "misc",
     "version": 1,
     "name": "SignBidirectionalEvent",
-    "data": "5369676e4269646972656374696f6e616c4576656e7400000000000000000000014d0e72c05dc8f269d6824639c349aa29a5f5db1fba30ff1b8308d0532c55460068fd36c0f59c3850185ffcf631e885a963f1931093b5497c9b01c0134843b7b701"
+    "data": "5369676e4269646972656374696f6e616c4576656e7400000000000000000000014d0e72c05dc8f269d6824639c349aa29a5f5db1fba30ff1b8308d0532c55460068fd36c0f59c3850185ffcf631e885a963f1931093b5497c9b01c0134843b7b701",
+    "applied": true
   }
 }
 ```
 
-A transaction the filter could not read:
+A transaction the filter could not read, whose extrinsic's events still say how it fared:
 
 ```json
 {
   "extrinsic": 3,
   "block_time": 1794420840000,
+  "status": "applied",
   "hash": null,
   "ledger_version": null,
   "kind": null,
@@ -335,6 +483,32 @@ A transaction the filter could not read:
   "claim": null,
   "hex": "6d69646e696768743a7472616e73616374696f6e5b7631325d287369676e61747572655b76325d…",
   "error": "the transaction is malformed: failed to fill whole buffer"
+}
+```
+
+In a partly applied transaction, an item of a fallible segment whose spent coin the node lists,
+and one nothing settles (a shortened, made-up transaction):
+
+```json
+{
+  "status": "partly_applied",
+  "contract_actions": [
+    { "segment": 1, "parts": ["guaranteed", "fallible"], "kind": "call", "contract": "0a0a…", "applied": true },
+    { "segment": 2, "parts": ["fallible"], "kind": "deploy", "contract": "1414…", "applied": null }
+  ],
+  "shielded_offers": [
+    { "segment": 0, "part": "guaranteed", "inputs": 1, "outputs": 0, "transients": 0, "applied": true },
+    { "segment": 3, "part": "fallible", "inputs": 1, "outputs": 0, "transients": 0, "applied": null }
+  ]
+}
+```
+
+A transaction that came without its extrinsic's events:
+
+```json
+{
+  "status": "unknown",
+  "status_error": "no runtime events came with the transaction: it did not come from a parsed block through SplitBlock"
 }
 ```
 

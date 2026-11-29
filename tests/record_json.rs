@@ -124,7 +124,9 @@ mod midnight_records {
     use common::run_stage_on;
     use std::sync::Arc;
 
-    use oura::framework::midnight::{ledger, RawTransaction, RuntimeMetadata, Transaction};
+    use oura::framework::midnight::{
+        ledger, ExtrinsicEvents, RawTransaction, RuntimeMetadata, Transaction,
+    };
 
     fn raw_block(height: u64) -> midnight::Record {
         common::midnight::raw_block(height, PREPROD_VERSION)
@@ -297,6 +299,7 @@ mod midnight_records {
             extrinsic: 1,
             block_time: None,
             bytes: common::midnight::preprod_ledger_8_transaction(),
+            events: ExtrinsicEvents::Missing,
         });
 
         let txs = run_stage_on(
@@ -346,10 +349,117 @@ mod midnight_records {
         midnight::Record::Transaction(Transaction {
             extrinsic: 4,
             block_time: None,
+            outcome: midnight::outcome::settle(None, Err("no events")),
             details: Ok(Arc::new(details)),
             bytes: vec![],
         })
         .into()
+    }
+
+    /// A transaction built here, not read from the chain, that took effect in
+    /// part, with runtime events built as `ParseBlock` gives them, then its
+    /// two contract events. The node lists as spent its guaranteed coin and
+    /// the fallible coin of its intent at segment 1, so segment 1 took
+    /// effect; nothing settles its intent at segment 2, which deploys
+    /// contract `[20; 32]`, or its fallible shielded offer at segment 3, of
+    /// no intent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn midnight_transaction_partly_applied_json() {
+        use common::midnight::runtime_events::{
+            extrinsic_success, tx_partial_success, unshielded_tokens,
+        };
+        use ledger::{ActionKind, Part};
+
+        let action = |segment, parts: &[Part], kind, contract: u8| ledger::ContractAction {
+            segment,
+            parts: parts.to_vec(),
+            kind,
+            contract: [contract; 32],
+            entry_point: (kind == ActionKind::Call).then(|| "go".into()),
+            unreadable_logs: Some(0),
+        };
+        let input = |segment, part, output_no| ledger::UnshieldedInput {
+            segment,
+            part,
+            owner: [1; 32],
+            token_type: [0; 32],
+            value: 10,
+            intent_hash: [7; 32],
+            output_no,
+        };
+        let offer = |segment, part| ledger::ShieldedOffer {
+            segment,
+            part,
+            inputs: 1,
+            outputs: 0,
+            transients: 0,
+        };
+        let event = |action, part, name: &str| {
+            let mut data = name.as_bytes().to_vec();
+            data.resize(32, 0);
+            ledger::ContractEvent {
+                action,
+                part,
+                version: 1,
+                event_type: ledger::EventType::Misc,
+                data,
+            }
+        };
+
+        let details = ledger::Transaction {
+            hash: [9; 32],
+            ledger_version: 9,
+            kind: ledger::Kind::Standard,
+            ttl: Some(1000),
+            contract_actions: vec![
+                action(1, &[Part::Guaranteed, Part::Fallible], ActionKind::Call, 10),
+                action(2, &[Part::Fallible], ActionKind::Deploy, 20),
+            ],
+            unshielded_inputs: vec![
+                input(1, Part::Guaranteed, 0),
+                input(1, Part::Fallible, 1),
+                input(2, Part::Fallible, 2),
+            ],
+            unshielded_outputs: vec![],
+            shielded_offers: vec![offer(0, Part::Guaranteed), offer(3, Part::Fallible)],
+            dust_actions: Default::default(),
+            contract_events: ledger::ContractEvents::Read(vec![
+                event(0, Part::Guaranteed, "Kept"),
+                event(0, Part::Fallible, "AlsoKept"),
+            ]),
+        };
+
+        let events = [
+            unshielded_tokens(&[([7; 32], 0), ([7; 32], 1)]),
+            tx_partial_success([9; 32]),
+            extrinsic_success(),
+        ];
+        let events: Vec<_> = events.iter().collect();
+        let outcome = midnight::outcome::settle(Some(&details), Ok(&events));
+
+        let tx = Transaction {
+            extrinsic: 3,
+            block_time: Some(1794420840000),
+            outcome,
+            details: Ok(Arc::new(details)),
+            bytes: vec![],
+        };
+
+        let point = Point::Specific(3379902, vec![0; 32]);
+        let records = std::iter::once(midnight::Record::Transaction(tx.clone()))
+            .chain(
+                tx.contract_events()
+                    .into_iter()
+                    .map(midnight::Record::ContractEvent),
+            )
+            .map(|record| ChainEvent::Apply(point.clone(), record.into()))
+            .collect();
+
+        assert_golden_on(
+            Chain::Midnight,
+            "midnight_transaction_partly_applied.jsonl",
+            records,
+        );
     }
 
     /// The keys of `record`'s JSON that say what its contract calls log.

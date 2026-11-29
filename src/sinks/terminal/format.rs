@@ -613,7 +613,8 @@ mod midnight_tests {
 
     use super::*;
     use crate::framework::midnight::{
-        ledger, Block, Header, RawBlock, RawTransaction, RuntimeMetadata, Transaction,
+        ledger, Block, ExtrinsicEvents, Header, RawBlock, RawTransaction, RuntimeMetadata,
+        Transaction,
     };
 
     const HEIGHT: u64 = 3379902;
@@ -659,6 +660,7 @@ mod midnight_tests {
         Transaction {
             extrinsic: 2,
             block_time: Some(1000),
+            outcome: midnight::outcome::settle(None, Err("no events")),
             details,
             bytes: vec![1, 2, 3],
         }
@@ -695,6 +697,7 @@ mod midnight_tests {
                 extrinsic: 2,
                 block_time: Some(1000),
                 bytes: vec![1, 2, 3],
+                events: ExtrinsicEvents::Missing,
             }),
             midnight::Record::Transaction(read),
             midnight::Record::Transaction(transaction(Err("it is cut short".into()))),
@@ -720,6 +723,7 @@ mod midnight_tests {
             extrinsic: 2,
             block_time: None,
             bytes: vec![],
+            events: ExtrinsicEvents::Missing,
         });
 
         let log = LogLine::handle(&Point::Origin, &record.into(), None, &None);

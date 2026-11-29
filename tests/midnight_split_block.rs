@@ -10,7 +10,7 @@ use common::midnight::{
     PREPROD_VERSION,
 };
 use common::run_stage_on;
-use oura::framework::midnight::RawTransaction;
+use oura::framework::midnight::{ExtrinsicEvents, RawTransaction};
 use oura::framework::*;
 use serde_json::{json, Value};
 
@@ -92,6 +92,47 @@ async fn a_real_block_gives_its_midnight_transaction_with_the_bytes_the_block_ho
         "{} bytes before",
         extrinsic.len() - tail.len()
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_real_transaction_carries_the_runtime_events_of_its_extrinsic() {
+    let out = split(vec![applied(3379902, parsed_block(3379902).await)], 1).await;
+
+    let ExtrinsicEvents::Read(events) = &transaction(&out[0]).events else {
+        panic!("expected the transaction's events");
+    };
+
+    // The block's events 3 to 6 are those of extrinsic 3, which carries it.
+    let names: Vec<_> = events
+        .iter()
+        .map(|(index, event)| (*index, format!("{}.{}", event.pallet, event.name)))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            (3, "Midnight.ContractCall".to_string()),
+            (4, "Midnight.ContractCall".to_string()),
+            (5, "Midnight.TxApplied".to_string()),
+            (6, "System.ExtrinsicSuccess".to_string()),
+        ]
+    );
+
+    let json = out[0].clone().into_json(Chain::Midnight);
+    assert_eq!(json["record"]["events"][2]["event"], "TxApplied");
+    assert_eq!(json["record"]["events"][2]["index"], 5);
+    assert!(json["record"].get("events_error").is_none(), "{json}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transaction_of_a_block_whose_events_could_not_be_read_says_why() {
+    let mut block = parsed_block(3379902).await;
+    block.events = Err("they are cut short".into());
+
+    let out = split(vec![applied(3379902, block)], 1).await;
+
+    let json = out[0].clone().into_json(Chain::Midnight);
+    assert_eq!(json["record"]["events"], Value::Null);
+    assert_eq!(json["record"]["events_error"], "they are cut short");
 }
 
 #[tokio::test(flavor = "multi_thread")]

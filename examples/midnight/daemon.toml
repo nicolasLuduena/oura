@@ -35,14 +35,14 @@ type = "ParseBlock"
 
 # To print each Midnight transaction rather than whole blocks, send each parsed
 # block's transactions on in its place, one event each, in block order. It
-# needs ParseBlock before it. The block's runtime events do not go with them.
+# needs ParseBlock before it. Each carries the runtime events of its extrinsic.
 #
 # [[filters]]
 # type = "SplitBlock"
 
 # To read each transaction with the Midnight ledger, into its hash, the
 # contracts it calls, the coins it moves, what it offers towards its fees and
-# when it expires, add
+# when it expires, and how its extrinsic's runtime events report it fared, add
 # ParseTransaction after SplitBlock. A transaction it cannot read, such as one
 # of an older ledger version, goes on with its bytes and the reason.
 #

@@ -37,8 +37,8 @@ To print each Midnight transaction rather than whole blocks, uncomment the `Spli
 in `daemon.toml`. Under `name = "midnight"` that name is Midnight's own filter: it sends each
 parsed block's transactions on in place of the block, one event each, in block order, at the
 block's point. Each record has the `extrinsic` that carries the transaction, the block's
-`block_time`, and the transaction's bytes in `hex`. The block's runtime events, which say whether
-a transaction was applied, do not go with them.
+`block_time`, the transaction's bytes in `hex`, and the runtime events of its extrinsic under
+`events`, in which the node reports how the chain applied it.
 
 Keep `RollbackBuffer`, if you use it, before `ParseBlock`, as `daemon.toml` has it: after
 `SplitBlock` it would count only the blocks that hold a transaction. With a cursor, read the
@@ -56,8 +56,11 @@ transaction with the Midnight ledger into a transaction record: its `hash`, the
 shielded coins it touches (`shielded_offers`), what its `dust_actions` offer towards its fees,
 and its `ttl`. It reads Ledger 8 and Ledger 9 transactions, and `ledger_version` says which;
 one it cannot read, such as one of another ledger version, goes on with its `hex` and why,
-under `error`. The record says what the
-transaction asks for, not whether the chain applied it.
+under `error`. From the extrinsic's runtime events, as the node reports them, it says how the
+transaction fared, in `status`: `applied`, `partly_applied`, `failed`, or `unknown` with `status_error` when
+the events do not settle it. Each contract action, unshielded input and output, and shielded
+offer has `applied`: `true` or `false`, or `null` when the events do not settle it. Only `applied` has been seen
+on a public network so far; the filter's page says what the other statuses rest on.
 
 After each transaction, `ParseTransaction` sends a contract event record for each event the
 transaction's contracts emit, in the order the chain runs them: the `contract`, the
@@ -66,7 +69,7 @@ transaction's contracts emit, in the order the chain runs them: the `contract`, 
 transaction, where the contract writes the value it emits, without running the contract. A
 logged value the transaction does not hold that way is counted in the transaction's
 `unreadable_log_count`, not guessed. Contract events as typed records begin with Ledger 9, and
-an event says what a call emitted, not that its part of the transaction took effect.
+each event's `applied` says whether the part of the transaction that emitted it took effect.
 
 ```mermaid
 flowchart LR

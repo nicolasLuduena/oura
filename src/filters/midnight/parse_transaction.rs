@@ -3,6 +3,12 @@
 //! transaction record is followed by a contract event record for each event
 //! its contract calls log, in order, at the same point.
 //!
+//! How the chain applied the transaction comes from the runtime events, as
+//! the node reports them, that `SplitBlock` attaches to it, settled by
+//! [`outcome::settle`]: the record's status, and whether each thing it does
+//! took effect. A raw transaction that came without them, or whose events do
+//! not settle it, is `unknown`, with why; the latter also logs a warning.
+//!
 //! A transaction's bytes say which ledger version they are in, so the filter
 //! needs nothing but the transaction. A transaction whose bytes cannot be
 //! read, of a ledger version Oura does not read among them, does not stop the
@@ -20,7 +26,9 @@ use gasket::framework::*;
 use serde::Deserialize;
 use tracing::warn;
 
-use crate::framework::midnight::{ledger, RawTransaction, Transaction};
+use crate::framework::midnight::{
+    ledger, outcome, ExtrinsicEvents, Outcome, RawTransaction, Status, Transaction,
+};
 use crate::framework::*;
 
 /// The transaction record of the raw transaction `raw`, at `point`, as
@@ -66,12 +74,53 @@ fn transaction_record(
         }
     };
 
+    let outcome = settled(point, &raw, details.as_deref().ok());
+
     Ok(Transaction {
         extrinsic: raw.extrinsic,
         block_time: raw.block_time,
+        outcome,
         details,
         bytes: raw.bytes,
     })
+}
+
+/// How the transaction `raw` fared, as the runtime events it carries say,
+/// with `details`, what its bytes say, when they could be read. Events that
+/// came with it and do not settle its status are logged, as they mean the
+/// chain did something Oura does not expect.
+fn settled(point: &Point, raw: &RawTransaction, details: Option<&ledger::Transaction>) -> Outcome {
+    let events: Vec<_> = match &raw.events {
+        ExtrinsicEvents::Read(events) => events.iter().map(|(_, event)| event).collect(),
+        ExtrinsicEvents::Unreadable(why) => {
+            let why = format!("the runtime events of its block could not be read: {why}");
+            return outcome::settle(details, Err(&why));
+        }
+        ExtrinsicEvents::Missing => {
+            return outcome::settle(
+                details,
+                Err(
+                    "no runtime events came with the transaction: it did not come from a \
+                     parsed block through SplitBlock",
+                ),
+            );
+        }
+    };
+
+    let outcome = outcome::settle(details, Ok(&events));
+
+    if let Status::Unknown(why) = &outcome.status {
+        warn!(
+            height = point.index(),
+            hash = hex::encode(point.id()),
+            extrinsic = raw.extrinsic,
+            why,
+            "the runtime events of a Midnight transaction do not say how it fared, sending it \
+             with an unknown status"
+        );
+    }
+
+    outcome
 }
 
 /// Reads a transaction from its bytes.
@@ -146,6 +195,7 @@ mod tests {
             extrinsic: 2,
             block_time: Some(1000),
             bytes: vec![1, 2, 3],
+            events: ExtrinsicEvents::Missing,
         }
     }
 
@@ -304,5 +354,70 @@ mod tests {
             let action = if apply { "apply" } else { "undo" };
             assert_eq!(carried(&sent), [format!("{action} tx")]);
         }
+    }
+
+    /// `raw`, with its extrinsic's events: the transaction of hash
+    /// `[9; 32]` applied in full, and the extrinsic gone through.
+    fn applied_in_full() -> RawTransaction {
+        use crate::midnight::outcome::built::{extrinsic_success, tx_applied};
+
+        RawTransaction {
+            events: ExtrinsicEvents::Read(vec![(4, tx_applied([9; 32])), (5, extrinsic_success())]),
+            ..raw()
+        }
+    }
+
+    #[test]
+    fn a_transaction_s_status_and_its_contract_events_follow_its_extrinsic_s_events() {
+        let sent = transaction_record(&point(), applied_in_full(), three_events(&[])).unwrap();
+
+        assert_eq!(sent.outcome.status, midnight::Status::Applied);
+        assert_eq!(sent.outcome.contract_actions, [Some(true)]);
+
+        let applied: Vec<_> = sent
+            .contract_events()
+            .iter()
+            .map(|event| event.applied())
+            .collect();
+        assert_eq!(applied, [Some(true); 3]);
+    }
+
+    #[test]
+    fn a_transaction_that_came_without_its_extrinsic_s_events_has_an_unknown_status() {
+        let sent = transaction_record(&point(), raw(), three_events(&[])).unwrap();
+
+        let midnight::Status::Unknown(why) = &sent.outcome.status else {
+            panic!("expected an unknown status, got {:?}", sent.outcome.status);
+        };
+        assert!(why.contains("SplitBlock"), "{why}");
+        assert_eq!(sent.outcome.contract_actions, [None]);
+        assert!(sent
+            .contract_events()
+            .iter()
+            .all(|event| event.applied().is_none()));
+    }
+
+    #[test]
+    fn a_transaction_whose_block_s_events_could_not_be_read_has_an_unknown_status() {
+        let raw = RawTransaction {
+            events: ExtrinsicEvents::Unreadable("they are cut short".into()),
+            ..raw()
+        };
+
+        let sent = transaction_record(&point(), raw, three_events(&[])).unwrap();
+
+        let midnight::Status::Unknown(why) = &sent.outcome.status else {
+            panic!("expected an unknown status, got {:?}", sent.outcome.status);
+        };
+        assert!(why.contains("they are cut short"), "{why}");
+    }
+
+    #[test]
+    fn a_transaction_that_cannot_be_read_still_takes_its_status_from_the_events() {
+        let read = Err(ReadError::Malformed("it is cut short".into()));
+
+        let sent = transaction_record(&point(), applied_in_full(), read).unwrap();
+
+        assert_eq!(sent.outcome.status, midnight::Status::Applied);
     }
 }
