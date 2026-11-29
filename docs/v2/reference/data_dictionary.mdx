@@ -207,7 +207,8 @@ they can pass 2^53; counts, segment numbers and times are numbers.
   "kind": "standard",
   "ttl": 1794422618,
   "contract_actions": [
-    { "segment": 59864, "parts": ["guaranteed"], "kind": "call", "contract": "68fd36c0f59c3850185ffcf631e885a963f1931093b5497c9b01c0134843b7b7", "entry_point": "submitNative", "unreadable_log_count": 0, "applied": true }
+    { "segment": 59864, "parts": ["guaranteed"], "kind": "call", "contract": "68fd36c0f59c3850185ffcf631e885a963f1931093b5497c9b01c0134843b7b7", "entry_point": "submitNative", "unreadable_log_count": 0, "applied": true },
+    { "segment": 59864, "parts": ["guaranteed"], "kind": "call", "contract": "798e602d58ca65bae159464f43091bd790b3ef23f10abb49d962bc0efeb00c5e", "entry_point": "signBidirectional", "unreadable_log_count": 0, "applied": true }
   ],
   "contract_event_count": 1,
   "unreadable_log_count": 0,
@@ -227,12 +228,12 @@ they can pass 2^53; counts, segment numbers and times are numbers.
 | `status` | how the transaction fared, as its extrinsic's runtime events report: `"applied"`, `"partly_applied"`, `"failed"` or `"unknown"` (see [How it fared](#how-a-transaction-fared)). Present on every transaction, one the filter could not read included |
 | `status_error` | only when `status` is `"unknown"`: why |
 | `hash` | the transaction's hash: the one the chain's `Midnight.TxApplied` runtime event gives, and explorers show |
-| `ledger_version` | the Midnight ledger version the transaction is written in: `9`, or `8` for a transaction from before the network's fork to Ledger 9. Every field below means the same for both. Contract events as typed records begin with Ledger 9, and Ledger 8 logs are not read, so a Ledger 8 transaction has none, and no `unreadable_log_count` |
+| `ledger_version` | the Midnight ledger version the transaction is written in: `9`, or `8` for a transaction from before the network's fork to Ledger 9. Every field below means the same for both, but Ledger 8 logs are not read: no contract event records follow a Ledger 8 transaction, and its `unreadable_log_count` is `null` |
 | `kind` | `"standard"`, or `"claim_rewards"` for a claim of unshielded rewards, which has no intents, contract actions, coins or Dust spends |
 | `ttl` | when the transaction expires, in seconds since the Unix epoch (`block_time` is in milliseconds): the earliest time to live of its intents. The chain does not take it in a block after then. `null` for a claim |
 | `contract_actions` | the contract actions of its intents, in segment order, each intent's in the order they run (see below) |
-| `contract_event_count` | how many [contract events](#contract-event) its contract calls emit: the contract event records that follow it. `0` for a Ledger 8 transaction; `null` when its events were not read, as `contract_events_error` says |
-| `unreadable_log_count` | how many `log` operations of its contract calls gave no contract event record: their value could not be read without running the contract, or their event's data is not one run of bytes. The sum of its contract actions' `unreadable_log_count`. Above 0, the chain holds events of it that did not come out. `null` for a Ledger 8 transaction, whose logs are not read, and when its events were not read |
+| `contract_event_count` | how many [contract events](#contract-event) its contract calls emit: the contract event records that follow it. `0` for a Ledger 8 transaction, as no records follow it because its logs are not read, not because its contracts logged nothing; `null` when its events were not read, as `contract_events_error` says |
+| `unreadable_log_count` | how many `log` operations of its contract calls gave no contract event record: their value could not be read without running the contract, or their event's data is not one run of bytes. The sum of its contract actions' `unreadable_log_count`. Above 0, the chain holds events of it that did not come out. `null` for a Ledger 8 transaction, whose logs are not read, so the count does not apply; and `null` when its events were not read |
 | `contract_events_error` | only in a transaction whose contract events were not read, as reading them would cost too much: why. No contract event records follow it. See [ParseTransaction](/oura/v2/filters/midnight_parse_transaction#what-it-does) |
 | `unshielded_inputs` | the unshielded coins it spends, in segment order, each intent's guaranteed ones first (see below) |
 | `unshielded_outputs` | the unshielded coins it creates, in the same order (see below) |
