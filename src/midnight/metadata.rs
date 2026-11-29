@@ -182,7 +182,9 @@ impl Metadata {
     /// this way:
     ///
     /// - bytes, as a list or a fixed array of `u8`, are hex;
-    /// - integers of up to 64 bits are numbers, wider ones are decimal text;
+    /// - integers of up to 32 bits are numbers, wider ones are decimal text,
+    ///   since a JSON reader such as JavaScript's rounds integers past 2^53;
+    ///   a compact integer goes by the width of its type;
     /// - an `Option` is `null` or its value;
     /// - an enum variant without fields is its name, otherwise an object
     ///   with its name as the only key;
@@ -400,14 +402,14 @@ impl Metadata {
             .is_some_and(|ty| ty.path.segments == ["Option"])
     }
 
-    /// Whether an integer type has at most 64 bits, so that it is written as
-    /// a JSON number.
+    /// Whether an integer type has at most 32 bits, so that it is written as
+    /// a JSON number that any JSON reader reads exactly.
     fn fits_a_json_number(&self, id: u32) -> bool {
         use TypeDefPrimitive::*;
 
         match self.type_def(id) {
             Some(TypeDef::Compact(compact)) => self.fits_a_json_number(compact.type_param.id),
-            Some(TypeDef::Primitive(U8 | U16 | U32 | U64 | I8 | I16 | I32 | I64)) => true,
+            Some(TypeDef::Primitive(U8 | U16 | U32 | I8 | I16 | I32)) => true,
             _ => false,
         }
     }
@@ -545,7 +547,7 @@ mod tests {
 
         let extrinsics = calls(3379902);
 
-        assert_eq!(extrinsics[0].call.args["now"], json!(now));
+        assert_eq!(extrinsics[0].call.args["now"], json!(now.to_string()));
     }
 
     #[test]
@@ -633,7 +635,10 @@ mod tests {
         assert!(extrinsic.signed);
         assert_eq!(extrinsic.call.pallet, "Timestamp");
         assert_eq!(extrinsic.call.name, "set");
-        assert_eq!(extrinsic.call.args["now"], json!(0x11d3_72bc_u64 * 6000));
+        assert_eq!(
+            extrinsic.call.args["now"],
+            json!((0x11d3_72bc_u64 * 6000).to_string())
+        );
     }
 
     #[test]
@@ -1061,6 +1066,71 @@ mod tests {
             .unwrap_err();
 
         assert!(error.to_string().contains("take no bytes"), "{error}");
+    }
+
+    #[test]
+    fn integers_of_64_bits_are_decimal_text_and_narrower_ones_numbers() {
+        use scale_info::TypeDefCompact;
+
+        // `Utility.call` takes a u8, a u32, a u64, an i64, a compact u32 and
+        // a compact u64, unnamed.
+        let metadata = hand_made(|types, _| {
+            let call = types.next_type_id();
+            let [u8_, u32_, u64_, i64_, compact_u32, compact_u64] =
+                [1, 2, 3, 4, 5, 6].map(|i| call + i);
+
+            types.register_type(named("Call").variant(Variants::new().variant(
+                "call".into(),
+                |variant| {
+                    let mut fields = Fields::unnamed();
+                    for ty in [u8_, u32_, u64_, i64_, compact_u32, compact_u64] {
+                        fields = fields.field_portable(|field| field.ty(ty));
+                    }
+                    variant.index(0).fields(fields)
+                },
+            )));
+
+            for primitive in [
+                TypeDefPrimitive::U8,
+                TypeDefPrimitive::U32,
+                TypeDefPrimitive::U64,
+                TypeDefPrimitive::I64,
+            ] {
+                types.register_type(Type::new(Path::default(), vec![], primitive, vec![]));
+            }
+            for inner in [u32_, u64_] {
+                types.register_type(Type::new(
+                    Path::default(),
+                    vec![],
+                    TypeDefCompact::new(inner.into()),
+                    vec![],
+                ));
+            }
+        });
+
+        // 2^53 + 1, which a JSON number in JavaScript cannot hold.
+        let big = (1u64 << 53) + 1;
+
+        let mut call = vec![0x00, 0x00, 3];
+        call.extend(7u32.to_le_bytes());
+        call.extend(big.to_le_bytes());
+        call.extend((-5i64).to_le_bytes());
+        Compact(9u32).encode_to(&mut call);
+        Compact(big).encode_to(&mut call);
+
+        let extrinsic = metadata.extrinsic(&unsigned(&call)).unwrap();
+
+        assert_eq!(
+            json!(extrinsic.call.args),
+            json!({
+                "0": 3,
+                "1": 7,
+                "2": big.to_string(),
+                "3": "-5",
+                "4": 9,
+                "5": big.to_string(),
+            })
+        );
     }
 
     #[test]
