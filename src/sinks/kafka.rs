@@ -56,7 +56,7 @@ impl gasket::framework::Worker<Stage> for Worker {
 
         match self.partitioning {
             PartitionStrategy::ByBlock => {
-                let slot = point.slot_or_default().to_be_bytes();
+                let slot = point.index().to_be_bytes();
                 let kafka_record = Record::from_key_value(&stage.config.topic, &slot[..], payload);
                 self.producer.send(&kafka_record)
             }
@@ -68,7 +68,7 @@ impl gasket::framework::Worker<Stage> for Worker {
         .or_retry()?;
 
         stage.ops_count.inc(1);
-        stage.latest_block.set(point.slot_or_default() as i64);
+        stage.latest_block.set(point.index() as i64);
         stage.cursor.send(point.clone().into()).await.or_panic()?;
 
         Ok(())

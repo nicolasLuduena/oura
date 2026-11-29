@@ -1,8 +1,6 @@
 use tokio::net::TcpStream;
 use tokio_tungstenite::MaybeTlsStream;
 
-use pallas::network::miniprotocols::Point;
-
 use gasket::framework::*;
 use tracing::{debug, error, info, warn};
 
@@ -149,13 +147,13 @@ impl Worker {
                 let target = Point::Specific(*slot, hash.clone());
                 debug!(
                     "Skipping message {} before (or at) requested intersection {}",
-                    point.slot_or_default(),
-                    target.slot_or_default()
+                    point.index(),
+                    target.index()
                 );
 
                 if target == point {
                     self.intersect = WorkerIntersect::ProcessMessages;
-                } else if point.slot_or_default() >= target.slot_or_default() {
+                } else if point.index() >= target.index() {
                     warn!(
                         "Skipping message from wrong hydra chain (intersection point hash mismatch) {:?} {:?}",
                         target, point
@@ -186,7 +184,7 @@ impl Worker {
             stage.output.send(evt.into()).await.or_panic()?;
             stage.ops_count.inc(1);
 
-            stage.current_slot.set(point.slot_or_default() as i64);
+            stage.current_slot.set(point.index() as i64);
             stage.ops_count.inc(1);
         }
 

@@ -16,10 +16,10 @@ use pallas::ledger::traverse::{
     ComputeHash, MultiEraAsset, MultiEraBlock, MultiEraCert, MultiEraInput, MultiEraOutput,
     MultiEraRedeemer, MultiEraRedeemerTag, MultiEraTx, OriginalHash,
 };
-use pallas::network::miniprotocols::Point;
 use pallas::{codec::utils::KeepRaw, crypto::hash::Hash};
 
 use crate::framework::legacy_v1::*;
+use crate::framework::Point;
 
 use super::EventWriter;
 

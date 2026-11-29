@@ -50,7 +50,7 @@ impl gasket::framework::Worker<Stage> for Worker {
         req.send().await.or_retry()?;
 
         stage.ops_count.inc(1);
-        stage.latest_block.set(point.slot_or_default() as i64);
+        stage.latest_block.set(point.index() as i64);
         stage.cursor.send(point.clone().into()).await.or_panic()?;
 
         Ok(())
