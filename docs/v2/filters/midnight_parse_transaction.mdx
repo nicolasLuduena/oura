@@ -12,7 +12,9 @@ it spends and creates, how many shielded coins it touches, what its Dust actions
 its fees, and when it expires. Add it after Midnight's [`SplitBlock`](/oura/v2/filters/midnight_split_block).
 
 A transaction's bytes say which ledger version they are in, so the filter needs nothing from
-the node. It reads Ledger 9 transactions, the current version.
+the node. It reads Ledger 9 transactions, the current version, and Ledger 8 ones, which a
+network's blocks hold from before its fork to Ledger 9. Both come out as the same record, and
+its `ledger_version` says which: see [Ledger versions](#ledger-versions).
 
 :::caution[Requires a custom build]
 The filter isn't in the default binary. Build Oura with the `midnight` feature — see
@@ -67,14 +69,18 @@ It sends one record for each one it receives, so it changes nothing for
 `extrinsic`, `block_time` and `hex`, `null` for every field the ledger reads, and why under
 `error`. A warning names its block and extrinsic. The pipeline keeps going. This happens to:
 
-- a transaction of a ledger version the filter does not read, such as one from before the
-  network moved to Ledger 9. The error names the version's serialization tag;
+- a transaction of a ledger version the filter does not read, such as one newer than Ledger 9.
+  The error names the version's serialization tag;
 - bytes that are not a Midnight transaction, or are cut short or malformed;
 - a transaction over 4 MiB, four times the size the ledger allows a transaction at launch;
 - a transaction that holds more than 10,000 intents, contract actions, coins, shielded offers and
   Dust actions in all, or entry point names of more than 4 MiB in all. The ledger writes repeated
   items once, so a few kilobytes can stand for millions of them, but no block can hold a
-  transaction with that many.
+  transaction with that many;
+- a Ledger 8 transaction whose parts, written out in full with every repeat, come to more than
+  1 Mi storage nodes. The Ledger 8 crates check a list by walking every repeat, so the filter
+  counts them before it reads. A transaction that repeats no part takes a byte at least for
+  each, so any one of up to 1 MiB, the most the ledger allows at launch, is within that.
 
 A record with no `error` was read.
 
@@ -105,9 +111,35 @@ generated. `spends` and `registrations` count them. The fee actually charged dep
 chain's fee prices at the block, which are in the chain's state, not in the transaction, so the
 record does not have it.
 
+### Ledger versions
+
+Each ledger version is read with its own set of Midnight ledger crates. The serialization tag at
+the front of the bytes picks the set:
+
+| `ledger_version` | serialization tag |
+|---|---|
+| `8` | `midnight:transaction[v9](signature[v1],proof,pedersen-schnorr[v1]):` |
+| `9` | `midnight:transaction[v12](signature[v2],proof,pedersen-schnorr[v1]):` |
+
+A Ledger 8 transaction holds the same kinds of things as a Ledger 9 one: intents under segments,
+with guaranteed and fallible parts, contract calls, deployments and maintenance updates,
+unshielded and shielded offers, Dust spends and registrations, and reward and bridge claims. So
+the record has every field for both versions, with the same meaning, and no field is `null` or
+empty because a transaction is Ledger 8. What differs is inside the bytes: Ledger 8 signs with
+Schnorr keys only, where Ledger 9 also takes ECDSA keys. An `owner` is the hash of the key either
+way.
+
+What is known of the Ledger 8 set: its own crates are pinned to exact versions, and the crates it
+shares with the Ledger 9 set (`midnight-base-crypto`, `midnight-serialize`,
+`midnight-storage-core` and their macro crates) are built at the Ledger 9 set's versions, which
+its version ranges accept. Nothing shows these are the versions the Midnight node built Ledger 8
+with. The check is a real Ledger 8 transaction from preprod: it decodes, and reads to its hash,
+the SHA-256 of its bytes, with the contract, entry point, fee and expiry that its bytes hold.
+
 ## Known limits
 
-- **Ledger 9 only.** A transaction of another ledger version comes out unread, with why.
+- **Ledger 8 and Ledger 9 only.** A transaction of another ledger version comes out unread, with
+  why.
 - **Shielded coins are counted, not read.** Their details are encrypted for their owners.
 - **Contract events are not read.**
 

@@ -142,6 +142,16 @@ pub mod midnight {
     /// The runtime version that built the fixture blocks.
     pub const PREPROD_VERSION: u32 = 2001100;
 
+    /// The serialization tag of a Ledger 9 transaction, such as
+    /// [`preprod_transaction`].
+    pub const LEDGER_9_TAG: &str =
+        "midnight:transaction[v12](signature[v2],proof,pedersen-schnorr[v1]):";
+
+    /// The serialization tag of a Ledger 8 transaction, such as
+    /// [`preprod_ledger_8_transaction`].
+    pub const LEDGER_8_TAG: &str =
+        "midnight:transaction[v9](signature[v1],proof,pedersen-schnorr[v1]):";
+
     /// The chain settings of Midnight preprod, the network of the fixture
     /// blocks.
     pub const PREPROD: ChainConfig = ChainConfig::Midnight(midnight::ChainConfig(Network::Preprod));
@@ -232,6 +242,12 @@ pub mod midnight {
             .unwrap();
 
         extrinsic[start..].to_vec()
+    }
+
+    /// A Ledger 8 Midnight transaction from preprod, from before the
+    /// network's Ledger 9 fork, as its extrinsic holds it.
+    pub fn preprod_ledger_8_transaction() -> Vec<u8> {
+        unhex(include_str!("../midnight/preprod_transaction_ledger_8.hex"))
     }
 
     /// The fixture metadata as a metadata record, said to be of

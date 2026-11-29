@@ -206,7 +206,7 @@ text, since they can pass 2^53; counts, segment numbers and times are numbers.
 | `extrinsic` | as in the [raw transaction](#raw-transaction) |
 | `block_time` | as in the [raw transaction](#raw-transaction) |
 | `hash` | the transaction's hash: the one the chain's `Midnight.TxApplied` runtime event gives, and explorers show |
-| `ledger_version` | the Midnight ledger version the transaction is written in, such as `9` |
+| `ledger_version` | the Midnight ledger version the transaction is written in: `9`, or `8` for a transaction from before the network's fork to Ledger 9. Every field below means the same for both, and none is left out for Ledger 8 |
 | `kind` | `"standard"`, or `"claim_rewards"` for a claim of unshielded rewards, which has no intents, contract actions, coins or Dust spends |
 | `ttl` | when the transaction expires, in seconds since the Unix epoch (`block_time` is in milliseconds): the earliest time to live of its intents. The chain does not take it in a block after then. `null` for a claim |
 | `contract_actions` | the contract actions of its intents, in segment order, each intent's in the order they run (see below) |

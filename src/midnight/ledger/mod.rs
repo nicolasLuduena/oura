@@ -4,9 +4,10 @@
 //! after a text tag that names them, such as
 //! `midnight:transaction[v12](signature[v2],proof,pedersen-schnorr[v1]):`.
 //! Each ledger version writes its transactions with its own types, under its
-//! own tag, so the tag says which version's crates read the bytes. [`read`]
-//! turns the bytes into a [`Transaction`]: a plain description of what the
-//! transaction does, the same for every ledger version.
+//! own tag, so the tag says which version's crates read the bytes: Ledger 9's
+//! (`v9`) or Ledger 8's (`v8`), which a network used until its Ledger 9 fork.
+//! [`read`] turns the bytes into a [`Transaction`]: a plain description of
+//! what the transaction does, the same for every ledger version.
 //!
 //! What a transaction says is not what the chain did with it: a transaction
 //! can fail, or apply only in part. The block's runtime events say that.
@@ -25,9 +26,13 @@
 //! check that. So before it walks any list, [`read`] adds up the lengths of
 //! every list it would walk, which the ledger keeps with each list and checks
 //! as it reads, and refuses a transaction that holds more than [`MAX_ITEMS`].
+//! The Ledger 8 crates check such a list as they read it by walking every
+//! copy, so for Ledger 8, [`read`] first counts the copies from the bytes
+//! alone; `v8` says how.
 
 use std::thread;
 
+mod v8;
 mod v9;
 
 /// The largest transaction [`read`] reads, in bytes: 4 MiB, four times the
@@ -39,13 +44,14 @@ pub const MAX_TRANSACTION_SIZE: usize = 4 << 20;
 /// coins in them, and Dust spends and registrations, all together. A
 /// transaction with more is malformed.
 ///
-/// No block can hold a transaction with that many. Under Ledger 9's initial
-/// limits, a block's transactions take at most 200,000 bytes, and write at
-/// most 50,000 bytes to the chain's state. The ledger rejects a transaction
-/// that repeats an input, a nullifier or a registration, each of which holds
-/// a key, hash or nullifier of 32 bytes or more of its own; each output adds a
-/// coin to the state; and each contract call carries a proof of its own. That
-/// leaves room for a few thousand items at most.
+/// No block can hold a transaction with that many. Under the initial limits
+/// of Ledger 8 and Ledger 9 alike, a block's transactions take at most
+/// 200,000 bytes, and write at most 50,000 bytes to the chain's state. The
+/// ledger rejects a transaction that repeats an input, a nullifier or a
+/// registration, each of which holds a key, hash or nullifier of 32 bytes or
+/// more of its own; each output adds a coin to the state; and each contract
+/// call carries a proof of its own. That leaves room for a few thousand items
+/// at most.
 pub const MAX_ITEMS: usize = 10_000;
 
 /// The stack of the thread that reads a transaction. The ledger's
@@ -66,7 +72,7 @@ const READER_STACK: usize = 64 << 20;
 pub struct Transaction {
     /// The transaction's hash: the hash the chain and explorers know it by.
     pub hash: [u8; 32],
-    /// The ledger version the transaction is written in, such as 9.
+    /// The ledger version the transaction is written in: 8 or 9.
     pub ledger_version: u32,
     pub kind: Kind,
     /// When the transaction expires, in seconds since the Unix epoch: the
@@ -240,24 +246,27 @@ pub enum ReadError {
 
 /// The serialization tag at the front of `bytes`, without the `midnight:`
 /// in front of it and the `:` after it, such as
-/// `transaction[v12](signature[v2],proof,pedersen-schnorr[v1])`.
-fn tag(bytes: &[u8]) -> Option<&str> {
+/// `transaction[v12](signature[v2],proof,pedersen-schnorr[v1])`, and the
+/// bytes after the tag.
+fn split_tag(bytes: &[u8]) -> Option<(&str, &[u8])> {
     /// How far into the bytes a tag may end.
     const LONGEST: usize = 512;
 
     let rest = bytes.strip_prefix(b"midnight:")?;
     let end = rest.iter().take(LONGEST).position(|byte| *byte == b':')?;
+    let tag = std::str::from_utf8(&rest[..end]).ok()?;
 
-    std::str::from_utf8(&rest[..end]).ok()
+    Some((tag, &rest[end + 1..]))
 }
 
 /// Reads a Midnight transaction from its bytes, of any ledger version Oura
-/// reads: Ledger 9.
+/// reads: Ledger 8 or Ledger 9.
 pub fn read(bytes: &[u8]) -> Result<Transaction, ReadError> {
-    let tag = tag(bytes).ok_or(ReadError::NotTagged)?;
+    let (tag, _) = split_tag(bytes).ok_or(ReadError::NotTagged)?;
 
     let read: fn(&[u8]) -> Result<Transaction, String> = match tag {
         tag if tag == v9::tag() => v9::read,
+        tag if tag == v8::tag() => v8::read,
         other => return Err(ReadError::UnsupportedVersion(other.to_string())),
     };
 
@@ -317,11 +326,15 @@ mod tests {
     #[test]
     fn the_tag_is_read_up_to_the_colon_after_it() {
         assert_eq!(
-            tag(b"midnight:transaction[v12](a,b):\x00\x01"),
-            Some("transaction[v12](a,b)")
+            split_tag(b"midnight:transaction[v12](a,b):\x00\x01"),
+            Some(("transaction[v12](a,b)", &[0, 1][..]))
         );
-        assert_eq!(tag(b"midnight:transaction"), None);
-        assert_eq!(tag(b"other:transaction:"), None);
+        assert_eq!(
+            split_tag(b"midnight:transaction:"),
+            Some(("transaction", &[][..]))
+        );
+        assert_eq!(split_tag(b"midnight:transaction"), None);
+        assert_eq!(split_tag(b"other:transaction:"), None);
     }
 
     #[test]

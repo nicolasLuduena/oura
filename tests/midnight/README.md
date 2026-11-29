@@ -8,6 +8,17 @@ the blocks and their runtime events with the `ParseBlock` filter,
 
 All of it is from Midnight preprod. There are no preview or mainnet fixtures yet.
 
+`preprod_transaction_ledger_8.hex` holds a Midnight transaction from preprod, in hex: the
+`midnight_tx` argument of a `Midnight.send_mn_transaction` extrinsic. Its tag,
+`midnight:transaction[v9](signature[v1],proof,pedersen-schnorr[v1]):`, is Ledger 8's, and its
+time to live is 2026-11-09. The block that holds it was not recorded. It calls one contract's
+`attest` entry point and makes one Dust spend. Its hash,
+`ab764653a595a0c67ada025c9cb89d1759bd111f0a5d717cb0aa69c56beafaf9`, is the SHA-256 of its bytes,
+which is how the ledger hashes a transaction. There is no block fixture around it, so
+`tests/midnight_ledger.rs`, `tests/midnight_ledger_constructed.rs`,
+`tests/midnight_parse_transaction.rs` and `tests/record_json.rs` start from the transaction, at a
+stand-in point.
+
 `preprod_blocks.json` holds five consecutive Midnight preprod blocks, heights 3379899 to
 3379903. Each entry has:
 
