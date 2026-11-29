@@ -24,8 +24,9 @@ fn parse_transaction() -> filters::Config {
     ))
 }
 
-async fn parse(events: Vec<ChainEvent>) -> Vec<ChainEvent> {
-    run_stage_on(PREPROD, parse_transaction(), events, None).await
+/// What the filter sends for `events`, once it has sent `expected` events.
+async fn parse(events: Vec<ChainEvent>, expected: usize) -> Vec<ChainEvent> {
+    run_stage_on(PREPROD, parse_transaction(), events, Some(expected)).await
 }
 
 /// The fixture transaction as a raw transaction record, with `bytes`.
@@ -89,10 +90,13 @@ fn assert_is_the_real_event(record: &ContractEvent) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_raw_transaction_becomes_the_transaction_it_holds_then_its_contract_events() {
-    let out = parse(vec![ChainEvent::Apply(
-        point(3379902),
-        raw(preprod_transaction()),
-    )])
+    let out = parse(
+        vec![ChainEvent::Apply(
+            point(3379902),
+            raw(preprod_transaction()),
+        )],
+        2,
+    )
     .await;
 
     assert_eq!(out.len(), 2, "{out:?}");
@@ -127,10 +131,13 @@ async fn a_raw_ledger_8_transaction_becomes_the_transaction_it_holds() {
         bytes: preprod_ledger_8_transaction(),
     });
 
-    let out = parse(vec![
-        ChainEvent::Apply(ledger_8_point(), raw.clone().into()),
-        ChainEvent::Undo(ledger_8_point(), raw.into()),
-    ])
+    let out = parse(
+        vec![
+            ChainEvent::Apply(ledger_8_point(), raw.clone().into()),
+            ChainEvent::Undo(ledger_8_point(), raw.into()),
+        ],
+        2,
+    )
     .await;
 
     assert_eq!(out.len(), 2, "{out:?}");
@@ -166,11 +173,14 @@ async fn a_transaction_that_cannot_be_read_goes_on_with_why_and_the_next_one_is_
     let mut cut = preprod_transaction();
     cut.truncate(cut.len() / 2);
 
-    let out = parse(vec![
-        ChainEvent::Apply(point(3379902), raw(other.clone())),
-        ChainEvent::Apply(point(3379902), raw(cut.clone())),
-        ChainEvent::Apply(point(3379902), raw(preprod_transaction())),
-    ])
+    let out = parse(
+        vec![
+            ChainEvent::Apply(point(3379902), raw(other.clone())),
+            ChainEvent::Apply(point(3379902), raw(cut.clone())),
+            ChainEvent::Apply(point(3379902), raw(preprod_transaction())),
+        ],
+        4,
+    )
     .await;
 
     // A transaction that cannot be read has no contract events to follow it.
@@ -196,10 +206,10 @@ async fn a_transaction_that_cannot_be_read_goes_on_with_why_and_the_next_one_is_
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_undone_raw_transaction_undoes_its_contract_events_then_the_transaction() {
-    let out = parse(vec![ChainEvent::Undo(
-        point(3379902),
-        raw(preprod_transaction()),
-    )])
+    let out = parse(
+        vec![ChainEvent::Undo(point(3379902), raw(preprod_transaction()))],
+        2,
+    )
     .await;
 
     assert_eq!(out.len(), 2, "{out:?}");
@@ -228,7 +238,7 @@ async fn resets_and_other_records_pass_through_untouched() {
         ChainEvent::Apply(point(3379901), json),
     ];
 
-    let out = parse(events.clone()).await;
+    let out = parse(events.clone(), 6).await;
 
     let as_json = |events: Vec<ChainEvent>| -> Vec<Value> {
         events
@@ -240,9 +250,14 @@ async fn resets_and_other_records_pass_through_untouched() {
     assert_eq!(as_json(out), as_json(events));
 }
 
-/// Runs `events` through `filter` and gives what comes out.
-async fn through(filter: filters::Config, events: Vec<ChainEvent>) -> Vec<ChainEvent> {
-    run_stage_on(PREPROD, filter, events, None).await
+/// Runs `events` through `filter` and gives what comes out, once it has
+/// sent `expected` events.
+async fn through(
+    filter: filters::Config,
+    events: Vec<ChainEvent>,
+    expected: usize,
+) -> Vec<ChainEvent> {
+    run_stage_on(PREPROD, filter, events, Some(expected)).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -253,11 +268,12 @@ async fn a_real_block_gives_its_transaction_with_the_hash_the_chain_reports_then
             ChainEvent::Apply(point(3379901), metadata(PREPROD_VERSION).into()),
             ChainEvent::Apply(point(3379902), raw_block(3379902, PREPROD_VERSION).into()),
         ],
+        1,
     )
     .await;
 
-    let raw = through(split_block(), parsed.clone()).await;
-    let out = parse(raw).await;
+    let raw = through(split_block(), parsed.clone(), 1).await;
+    let out = parse(raw, 2).await;
 
     assert_eq!(out.len(), 2, "{out:?}");
     assert_eq!(out[0].point(), &point(3379902));

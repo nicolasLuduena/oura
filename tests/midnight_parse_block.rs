@@ -25,8 +25,9 @@ fn metadata_then_block(height: u64) -> Vec<ChainEvent> {
     ]
 }
 
-async fn parse(events: Vec<ChainEvent>) -> Vec<ChainEvent> {
-    run_stage_on(PREPROD, parse_block(), events, None).await
+/// What the filter sends for `events`, once it has sent `expected` events.
+async fn parse(events: Vec<ChainEvent>, expected: usize) -> Vec<ChainEvent> {
+    run_stage_on(PREPROD, parse_block(), events, Some(expected)).await
 }
 
 fn parsed(event: &ChainEvent) -> &midnight::Block {
@@ -38,7 +39,7 @@ fn parsed(event: &ChainEvent) -> &midnight::Block {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_raw_block_comes_out_as_a_parsed_block_at_its_point() {
-    let out = parse(metadata_then_block(3379902)).await;
+    let out = parse(metadata_then_block(3379902), 1).await;
 
     // The filter keeps the metadata and does not pass it on.
     assert_eq!(out.len(), 1, "{out:?}");
@@ -69,7 +70,7 @@ async fn a_raw_block_comes_out_as_a_parsed_block_at_its_point() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn each_extrinsic_keeps_its_bytes_as_the_block_holds_them() {
-    let out = parse(metadata_then_block(3379902)).await;
+    let out = parse(metadata_then_block(3379902), 1).await;
     let block = parsed(&out[0]);
 
     let given = preprod_block(3379902)["chain_getBlock"]["block"]["extrinsics"].clone();
@@ -96,7 +97,7 @@ async fn one_metadata_reads_every_block_of_its_version() {
         ));
     }
 
-    let out = parse(events).await;
+    let out = parse(events, 4).await;
 
     let heights: Vec<_> = out
         .iter()
@@ -113,7 +114,7 @@ async fn an_undone_raw_block_comes_out_as_an_undone_parsed_block() {
         raw_block(3379902, PREPROD_VERSION).into(),
     ));
 
-    let out = parse(events).await;
+    let out = parse(events, 2).await;
 
     assert_eq!(out.len(), 2, "{out:?}");
     assert!(matches!(&out[1], ChainEvent::Undo(..)));
@@ -131,7 +132,7 @@ async fn records_the_filter_does_not_read_pass_through_untouched() {
         ChainEvent::Undo(point(3379900), cardano.clone()),
     ];
 
-    let out = parse(events.clone()).await;
+    let out = parse(events.clone(), 3).await;
 
     let as_json = |events: &[ChainEvent]| -> Vec<Value> {
         events
@@ -250,7 +251,7 @@ async fn an_extrinsic_that_cannot_be_read_comes_out_in_its_place_with_why() {
         ChainEvent::Apply(point(3379903), raw_block(3379903, PREPROD_VERSION).into()),
     ];
 
-    let out = parse(events).await;
+    let out = parse(events, 2).await;
     assert_eq!(out.len(), 2, "{out:?}");
 
     let block = parsed(&out[0]);
@@ -284,7 +285,7 @@ async fn an_extrinsic_that_cannot_be_read_comes_out_in_its_place_with_why() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_readable_extrinsic_has_no_error_key() {
-    let out = parse(metadata_then_block(3379902)).await;
+    let out = parse(metadata_then_block(3379902), 1).await;
     let json = out[0].clone().into_json(Chain::Midnight);
 
     for extrinsic in json["record"]["extrinsics"].as_array().unwrap() {
@@ -320,7 +321,7 @@ fn events_json(event: &ChainEvent) -> Vec<Value> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_parsed_block_lists_its_runtime_events_in_the_order_the_chain_recorded_them() {
-    let out = parse(metadata_then_block(3379902)).await;
+    let out = parse(metadata_then_block(3379902), 1).await;
     let events = events_json(&out[0]);
 
     let summary: Vec<_> = events
@@ -388,7 +389,7 @@ async fn a_parsed_block_lists_its_runtime_events_in_the_order_the_chain_recorded
 
 #[tokio::test(flavor = "multi_thread")]
 async fn each_runtime_event_carries_its_decoded_fields() {
-    let out = parse(metadata_then_block(3379902)).await;
+    let out = parse(metadata_then_block(3379902), 1).await;
     let events = events_json(&out[0]);
 
     assert_eq!(
@@ -409,7 +410,7 @@ async fn each_runtime_event_carries_its_decoded_fields() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_events_of_an_extrinsic_are_those_that_name_its_index() {
-    let out = parse(metadata_then_block(3379902)).await;
+    let out = parse(metadata_then_block(3379902), 1).await;
     let json = out[0].clone().into_json(Chain::Midnight);
 
     let transaction = &json["record"]["extrinsics"][3];
@@ -447,7 +448,7 @@ async fn runtime_events_that_cannot_be_read_leave_the_block_with_why() {
         ChainEvent::Apply(point(3379903), raw_block(3379903, PREPROD_VERSION).into()),
     ];
 
-    let out = parse(events).await;
+    let out = parse(events, 2).await;
     assert_eq!(out.len(), 2, "{out:?}");
 
     let block = parsed(&out[0]);
@@ -477,7 +478,7 @@ async fn no_runtime_events_for_a_block_with_extrinsics_are_not_taken_for_none() 
         ),
     ];
 
-    let out = parse(events).await;
+    let out = parse(events, 1).await;
     let json = out[0].clone().into_json(Chain::Midnight);
 
     assert_eq!(json["record"]["events"], Value::Null);
@@ -508,7 +509,7 @@ async fn no_runtime_events_for_a_block_without_extrinsics_are_an_empty_list() {
         ),
     ];
 
-    let out = parse(events).await;
+    let out = parse(events, 1).await;
     let json = out[0].clone().into_json(Chain::Midnight);
 
     assert_eq!(json["record"]["events"], json!([]));
@@ -517,7 +518,7 @@ async fn no_runtime_events_for_a_block_without_extrinsics_are_an_empty_list() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn readable_runtime_events_have_no_error_key() {
-    let out = parse(metadata_then_block(3379902)).await;
+    let out = parse(metadata_then_block(3379902), 1).await;
     let json = out[0].clone().into_json(Chain::Midnight);
 
     assert!(json["record"].get("events_error").is_none(), "{json}");
@@ -681,7 +682,7 @@ async fn an_event_of_a_pallet_oura_has_never_seen_reads_with_the_metadata() {
         ),
     ];
 
-    let out = parse(input).await;
+    let out = parse(input, 1).await;
 
     assert_eq!(
         events_json(&out[0]),

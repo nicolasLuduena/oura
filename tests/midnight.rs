@@ -947,7 +947,7 @@ async fn a_rollback_buffer_as_deep_as_the_fork_hides_it_from_the_sink() {
     assert_eq!(events.len(), 11);
 
     // The fork takes back 2 blocks, heights 4 and 5.
-    let delivered = common::run_stage(rollback_buffer(2), events.clone(), None).await;
+    let delivered = common::run_stage(rollback_buffer(2), events.clone(), Some(6)).await;
 
     // The final chain is the blocks up to height 3, then the fork's 4 to 7.
     // The newest 2 of them are still held.
@@ -963,7 +963,7 @@ async fn a_fork_deeper_than_the_rollback_buffer_reaches_the_sink_as_a_reset() {
     assert_eq!(events.len(), 11);
 
     // The fork takes back 2 blocks, one more than the buffer holds.
-    let delivered = common::run_stage(rollback_buffer(1), events.clone(), None).await;
+    let delivered = common::run_stage(rollback_buffer(1), events.clone(), Some(9)).await;
 
     // Height 5 was still held when the reset to height 3 came. Height 4 had
     // been delivered, so the reset goes on.
@@ -1801,16 +1801,24 @@ async fn a_fork_across_an_upgrade_through_a_rollback_buffer_is_parsed_once_in_or
         }
     }
 
-    let buffered = common::run_stage_on(PREPROD, rollback_buffer(2), events, None).await;
+    // The fork takes back 2 blocks, which the buffer still held, so the sink
+    // sees only the final chain, less the newest 2 blocks the buffer holds.
+    let final_chain = [&chain[..3], &fork[..2]].concat();
+
+    // The buffer passes on those blocks and 3 metadata records.
+    let buffered = common::run_stage_on(
+        PREPROD,
+        rollback_buffer(2),
+        events,
+        Some(final_chain.len() + 3),
+    )
+    .await;
 
     let parse_block = oura::filters::Config::Midnight(oura::filters::midnight::Config::ParseBlock(
         Default::default(),
     ));
-    let running = common::run_stage_live(PREPROD, parse_block, buffered, None).await;
-
-    // The fork takes back 2 blocks, which the buffer still held, so the sink
-    // sees only the final chain, less the newest 2 blocks the buffer holds.
-    let final_chain = [&chain[..3], &fork[..2]].concat();
+    let running =
+        common::run_stage_live(PREPROD, parse_block, buffered, Some(final_chain.len())).await;
 
     let parsed: Vec<_> = running
         .out

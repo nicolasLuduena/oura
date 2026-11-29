@@ -76,29 +76,29 @@ fn cbor_block_json() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cbor_tx_json() {
-    let txs = run_stage(split_block(), vec![block_event()], None).await;
+    let txs = run_stage(split_block(), vec![block_event()], Some(1)).await;
 
     assert_golden("cbor_tx.jsonl", txs);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn parsed_block_json() {
-    let blocks = run_stage(parse_cbor(), vec![block_event()], None).await;
+    let blocks = run_stage(parse_cbor(), vec![block_event()], Some(1)).await;
 
     assert_golden("parsed_block.jsonl", blocks);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn parsed_tx_json() {
-    let txs = run_stage(split_block(), vec![block_event()], None).await;
-    let parsed = run_stage(parse_cbor(), txs, None).await;
+    let txs = run_stage(split_block(), vec![block_event()], Some(1)).await;
+    let parsed = run_stage(parse_cbor(), txs, Some(1)).await;
 
     assert_golden("parsed_tx.jsonl", parsed);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn legacy_v1_json() {
-    let events = run_stage(legacy_v1(), vec![block_event()], None).await;
+    let events = run_stage(legacy_v1(), vec![block_event()], Some(8)).await;
 
     assert_golden("legacy_v1.jsonl", events);
 }

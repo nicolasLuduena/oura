@@ -14,8 +14,9 @@ use oura::framework::midnight::RawTransaction;
 use oura::framework::*;
 use serde_json::{json, Value};
 
-async fn split(events: Vec<ChainEvent>) -> Vec<ChainEvent> {
-    run_stage_on(PREPROD, split_block(), events, None).await
+/// What the filter sends for `events`, once it has sent `expected` events.
+async fn split(events: Vec<ChainEvent>, expected: usize) -> Vec<ChainEvent> {
+    run_stage_on(PREPROD, split_block(), events, Some(expected)).await
 }
 
 /// The fixture block at `height`, read by `ParseBlock`.
@@ -70,7 +71,7 @@ fn compact(n: usize) -> Vec<u8> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_real_block_gives_its_midnight_transaction_with_the_bytes_the_block_holds() {
-    let out = split(vec![applied(3379902, parsed_block(3379902).await)]).await;
+    let out = split(vec![applied(3379902, parsed_block(3379902).await)], 1).await;
 
     assert_eq!(out.len(), 1, "{out:?}");
     assert!(matches!(&out[0], ChainEvent::Apply(..)));
@@ -95,7 +96,7 @@ async fn a_real_block_gives_its_midnight_transaction_with_the_bytes_the_block_ho
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_transaction_says_when_its_block_was_made() {
-    let out = split(vec![applied(3379902, parsed_block(3379902).await)]).await;
+    let out = split(vec![applied(3379902, parsed_block(3379902).await)], 1).await;
 
     // The block's `Timestamp.set` extrinsic sets 1794420840000 ms.
     assert_eq!(transaction(&out[0]).block_time, Some(1794420840000));
@@ -108,7 +109,7 @@ async fn a_real_block_without_midnight_transactions_gives_none() {
     // A reset after it shows the stage ran and sent nothing for the block.
     events.push(ChainEvent::Reset(point(3379901)));
 
-    let out = split(events).await;
+    let out = split(events, 1).await;
 
     assert!(
         matches!(out.as_slice(), [ChainEvent::Reset(p)] if p == &point(3379901)),
@@ -144,10 +145,10 @@ async fn block_with_three_transactions() -> midnight::Block {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn transactions_come_out_in_block_order() {
-    let out = split(vec![applied(
-        3379902,
-        block_with_three_transactions().await,
-    )])
+    let out = split(
+        vec![applied(3379902, block_with_three_transactions().await)],
+        3,
+    )
     .await;
 
     let found: Vec<_> = out
@@ -171,7 +172,7 @@ async fn an_undone_block_undoes_its_transactions_last_first() {
     let block = block_with_three_transactions().await;
     let undo = ChainEvent::Undo(point(3379902), midnight::Record::ParsedBlock(block).into());
 
-    let out = split(vec![undo]).await;
+    let out = split(vec![undo], 3).await;
 
     let found: Vec<_> = out
         .iter()
@@ -199,7 +200,7 @@ async fn resets_and_other_records_pass_through_untouched() {
         ChainEvent::Apply(point(3379901), json),
     ];
 
-    let out = split(events.clone()).await;
+    let out = split(events.clone(), 6).await;
 
     let as_json = |events: Vec<ChainEvent>| -> Vec<Value> {
         events
@@ -219,7 +220,7 @@ async fn an_extrinsic_that_could_not_be_read_gives_no_transaction() {
     let mut events = vec![applied(3379902, block)];
     events.push(ChainEvent::Reset(point(3379902)));
 
-    let out = split(events).await;
+    let out = split(events, 1).await;
 
     assert!(matches!(out.as_slice(), [ChainEvent::Reset(_)]), "{out:?}");
 }
