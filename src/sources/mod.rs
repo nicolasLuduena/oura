@@ -23,6 +23,12 @@ pub mod s3;
 #[cfg(feature = "mithril")]
 pub mod mithril;
 
+#[cfg(feature = "midnight")]
+pub mod json_rpc;
+
+#[cfg(feature = "midnight")]
+pub mod midnight;
+
 pub enum Bootstrapper {
     N2N(n2n::Stage),
 
@@ -40,6 +46,9 @@ pub enum Bootstrapper {
 
     #[cfg(feature = "mithril")]
     Mithril(mithril::Stage),
+
+    #[cfg(feature = "midnight")]
+    JsonRpc(json_rpc::Stage),
 }
 
 impl Bootstrapper {
@@ -61,6 +70,9 @@ impl Bootstrapper {
 
             #[cfg(feature = "mithril")]
             Bootstrapper::Mithril(p) => &mut p.output,
+
+            #[cfg(feature = "midnight")]
+            Bootstrapper::JsonRpc(p) => &mut p.output,
         }
     }
 
@@ -82,10 +94,21 @@ impl Bootstrapper {
 
             #[cfg(feature = "mithril")]
             Bootstrapper::Mithril(x) => gasket::runtime::spawn_stage(x, policy),
+
+            #[cfg(feature = "midnight")]
+            Bootstrapper::JsonRpc(x) => gasket::runtime::spawn_stage(x, policy),
         }
     }
 }
 
+/// A source, as set in `[source]`.
+///
+/// Each chain has its own list of sources, looked up by the `type` key. The
+/// Cardano sources sit directly in this enum, as they did before Oura
+/// followed other chains, so deserializing a `Config` reads a Cardano source.
+/// Another chain's sources sit under that chain's variant and are never read
+/// from here: `daemon::ConfigRoot` reads `[chain]` first and looks `type` up
+/// in that chain's list. Two chains may each have a source of the same name.
 #[derive(Deserialize)]
 #[serde(tag = "type")]
 pub enum Config {
@@ -105,10 +128,62 @@ pub enum Config {
 
     #[cfg(feature = "mithril")]
     Mithril(mithril::Config),
+
+    #[cfg(feature = "midnight")]
+    #[serde(skip)]
+    Midnight(midnight::Config),
 }
 
 impl Config {
+    /// The source's name, as written in the `type` key of `[source]`.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Config::N2N(_) => "N2N",
+
+            #[cfg(target_family = "unix")]
+            Config::N2C(_) => "N2C",
+
+            #[cfg(feature = "hydra")]
+            Config::Hydra(_) => "Hydra",
+
+            #[cfg(feature = "u5c")]
+            Config::U5C(_) => "U5C",
+
+            #[cfg(feature = "aws")]
+            Config::S3(_) => "S3",
+
+            #[cfg(feature = "mithril")]
+            Config::Mithril(_) => "Mithril",
+
+            #[cfg(feature = "midnight")]
+            Config::Midnight(c) => c.name(),
+        }
+    }
+
+    /// The chain the source reads.
+    pub fn chain(&self) -> Chain {
+        match self {
+            #[cfg(feature = "midnight")]
+            Config::Midnight(_) => Chain::Midnight,
+
+            _ => Chain::Cardano,
+        }
+    }
+
+    /// Prepares the source, after checking that it reads the chain named in
+    /// `[chain]`. A loaded `daemon.toml` always passes this check; a config
+    /// put together in code may not.
     pub fn bootstrapper(self, ctx: &Context) -> Result<Bootstrapper, Error> {
+        let chain = ctx.chain.chain();
+
+        if self.chain() != chain {
+            return Err(Error::config(format!(
+                "the {} source reads a {} chain, but [chain] name is \"{chain}\"",
+                self.name(),
+                self.chain(),
+            )));
+        }
+
         match self {
             Config::N2N(c) => Ok(Bootstrapper::N2N(c.bootstrapper(ctx)?)),
 
@@ -126,6 +201,9 @@ impl Config {
 
             #[cfg(feature = "mithril")]
             Config::Mithril(c) => Ok(Bootstrapper::Mithril(c.bootstrapper(ctx)?)),
+
+            #[cfg(feature = "midnight")]
+            Config::Midnight(c) => c.bootstrapper(ctx),
         }
     }
 }

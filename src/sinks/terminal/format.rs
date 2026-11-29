@@ -94,13 +94,21 @@ impl LogLine {
 
                 log
             }
+            #[cfg(feature = "midnight")]
+            Record::Midnight(midnight::Record::RawBlock(bytes)) => {
+                let mut log = LogLine::new("BLOCK", Color::Magenta);
+                log.max_width = max_width;
+                log.content = format!("raw Midnight block, {} bytes", bytes.len());
+
+                log
+            }
             Record::GenericJson(_json) => {
                 todo!("GenericJson not implemented yet")
             }
         }
     }
 
-    pub fn reset(point: Point) -> LogLine {
+    pub fn reset(chain: Chain, point: Point) -> LogLine {
         let mut log = LogLine::new("RESET", Color::DarkRed);
 
         match &point {
@@ -108,9 +116,10 @@ impl LogLine {
                 log.content = "origin".to_string();
             }
             point => {
-                let slot = point.index();
+                let name = chain.index_name();
+                let index = point.index();
                 let hash = hex::encode(point.id());
-                log.content = format!("slot: {slot}, hash: {hash}");
+                log.content = format!("{name}: {index}, hash: {hash}");
             }
         }
 

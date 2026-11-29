@@ -1,0 +1,12 @@
+[chain]
+name = "midnight"
+
+[source]
+type = "JsonRpc"
+url = "ws://127.0.0.1:9944"
+
+[intersect]
+type = "Tip"
+
+[sink]
+type = "Stdout"

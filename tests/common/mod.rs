@@ -1,4 +1,7 @@
-//! Helpers shared by the integration tests that run Oura's filter stages.
+//! Helpers shared by the integration tests that run Oura's stages.
+
+// Each test crate uses only some of the helpers.
+#![allow(dead_code)]
 
 use std::time::Duration;
 
@@ -14,18 +17,21 @@ const FIRST_EVENT: Duration = Duration::from_secs(5);
 /// take its output as complete.
 const QUIET: Duration = Duration::from_millis(500);
 
-fn context() -> Context {
+/// A pipeline context on `chain`, starting at `intersect`.
+pub fn context(chain: ChainConfig, intersect: IntersectConfig) -> Context {
     Context {
-        chain: ChainConfig::default(),
-        intersect: IntersectConfig::Origin,
+        chain,
+        intersect,
         current_dir: std::env::temp_dir(),
         breadcrumbs: Breadcrumbs::from_points(vec![], 1),
     }
 }
 
-fn policy() -> gasket::runtime::Policy {
+/// A policy that tries each step of a stage up to `max_retries` more times,
+/// a millisecond apart.
+pub fn policy(max_retries: usize) -> gasket::runtime::Policy {
     let retry = gasket::retries::Policy {
-        max_retries: 0,
+        max_retries,
         backoff_unit: Duration::from_millis(1),
         backoff_factor: 1,
         max_backoff: Duration::from_millis(1),
@@ -52,14 +58,15 @@ pub async fn run_stage(
     events: Vec<ChainEvent>,
     expected: Option<usize>,
 ) -> Vec<ChainEvent> {
-    let mut stage = config.bootstrapper(&context()).unwrap();
+    let context = context(ChainConfig::default(), IntersectConfig::Origin);
+    let mut stage = config.bootstrapper(&context).unwrap();
 
     let mut input = FilterOutputPort::default();
     let mut output = FilterInputPort::default();
     connect_ports(&mut input, stage.borrow_input(), 1000);
     connect_ports(stage.borrow_output(), &mut output, 1000);
 
-    let tether = stage.spawn(policy());
+    let tether = stage.spawn(policy(0));
 
     for event in events {
         input.send(event.into()).await.unwrap();

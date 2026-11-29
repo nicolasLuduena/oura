@@ -1,0 +1,88 @@
+---
+title: Midnight JSON-RPC
+sidebar:
+  label: Midnight JSON-RPC
+  order: 7
+---
+
+The JSON-RPC source follows a [Midnight](https://midnight.network/) node. It connects to the
+node's JSON-RPC API over a **WebSocket**, subscribes to the node's new blocks, and sends each
+block down the pipeline as a raw Midnight block.
+
+:::caution[Requires a custom build]
+The source isn't in the default binary. Build Oura with the `midnight` feature — see
+[Install from source](/oura/v2/installation/from_source).
+:::
+
+## Configuration
+
+The source reads a Midnight chain, so `[chain]` must name it:
+
+```toml title="daemon.toml"
+[chain]
+name = "midnight"
+
+[source]
+type = "JsonRpc"
+url = "ws://127.0.0.1:9944"
+
+[intersect]
+type = "Tip"
+```
+
+- `type` (required): the literal value `JsonRpc`.
+- `url` (required): the node's WebSocket URL, `ws://` or `wss://`. A Midnight node serves
+  its RPC API on port 9944 by default.
+
+Source names are looked up among the sources of the chain that `[chain]` names. `JsonRpc` is
+a Midnight source, so under any other chain the file does not load, and the error lists the
+sources that chain has. The Cardano sources likewise do not load under `name = "midnight"`.
+
+## Where it starts
+
+The source starts at the node's current head: the first block it sends is the newest block
+the node has when the pipeline starts. `[intersect]` must be `type = "Tip"`; any other type
+stops the pipeline at start with an error. When Oura itself restarts, it starts at the head
+again.
+
+From there it sends every block in order. When the node announces a block several blocks
+past the last one sent, the source fetches the blocks in between first.
+
+If the node is not up yet, or the connection drops, the source connects again, as often as
+the [`[retries]` policy](/oura/v2/advanced/retry_policy) allows. After a dropped connection
+it carries on from the last block it sent, so the blocks made while it was away are sent too.
+
+## Rollbacks
+
+The source follows the node's newest blocks and does not report rollbacks yet.
+
+- When the node announces a block at or below the height already sent, the source skips it
+  and logs a warning.
+- Before sending blocks, the source checks that the oldest one is the child of the last block
+  it sent. If it is not, the node has changed fork: the source sends nothing from the new fork
+  and stops the pipeline with an error that says so.
+
+## What it checks
+
+For each block, the source rebuilds the header from the node's answer and checks that it
+hashes to the block's hash, so the header and the chain of parents are verified. The
+extrinsics are not checked against the header's extrinsics root: they are trusted from the
+node, so connect to a node you trust.
+
+## Output
+
+Each block becomes an `apply` event. Its point names the block by `height` and `hash`, and its
+record holds the block as the chain stores it, in hex: the SCALE-encoded header, then the
+extrinsics.
+
+```json
+{
+  "event": "apply",
+  "point": { "height": 3379899, "hash": "81e8780b1ce0b918795de74db31d92ff0416bb257066dd9febd43f83d697c354" },
+  "record": { "hex": "1e3783ce10e7ee77…" }
+}
+```
+
+The Cardano filters (`SplitBlock`, `ParseCbor`, `Select`, `LegacyV1`) cannot read a Midnight
+block. Use sinks and the filters that do not look inside a record, such as `IntoJson`,
+`RollbackBuffer` and `WorkStats`.

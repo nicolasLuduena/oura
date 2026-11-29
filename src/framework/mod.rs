@@ -8,13 +8,15 @@ use std::path::PathBuf;
 
 pub use crate::cursor::Config as CursorConfig;
 
-// we use GenesisValues from Pallas as our ChainConfig
-pub use pallas::ledger::traverse::wellknown::GenesisValues;
-
 pub mod cardano;
+pub mod chain;
 pub mod errors;
 pub mod point;
 
+#[cfg(feature = "midnight")]
+pub mod midnight;
+
+pub use chain::{Chain, ChainConfig};
 pub use errors::*;
 pub use point::Point;
 
@@ -61,29 +63,6 @@ impl Breadcrumbs {
     }
 }
 
-#[derive(Deserialize, Clone, Default)]
-#[serde(tag = "type", rename_all = "lowercase")]
-pub enum ChainConfig {
-    #[default]
-    Mainnet,
-    Testnet,
-    PreProd,
-    Preview,
-    Custom(GenesisValues),
-}
-
-impl From<ChainConfig> for GenesisValues {
-    fn from(other: ChainConfig) -> Self {
-        match other {
-            ChainConfig::Mainnet => GenesisValues::mainnet(),
-            ChainConfig::Testnet => GenesisValues::testnet(),
-            ChainConfig::PreProd => GenesisValues::preprod(),
-            ChainConfig::Preview => GenesisValues::preview(),
-            ChainConfig::Custom(x) => x,
-        }
-    }
-}
-
 pub struct Context {
     pub chain: ChainConfig,
     pub intersect: IntersectConfig,
@@ -101,6 +80,10 @@ pub struct Context {
 #[derive(Debug, Clone)]
 pub enum Record {
     Cardano(cardano::Record),
+
+    #[cfg(feature = "midnight")]
+    Midnight(midnight::Record),
+
     GenericJson(JsonValue),
 }
 
@@ -110,10 +93,21 @@ impl From<cardano::Record> for Record {
     }
 }
 
+#[cfg(feature = "midnight")]
+impl From<midnight::Record> for Record {
+    fn from(value: midnight::Record) -> Self {
+        Record::Midnight(value)
+    }
+}
+
 impl From<Record> for JsonValue {
     fn from(value: Record) -> Self {
         match value {
             Record::Cardano(x) => x.into(),
+
+            #[cfg(feature = "midnight")]
+            Record::Midnight(x) => x.into(),
+
             Record::GenericJson(x) => x,
         }
     }
@@ -202,34 +196,29 @@ impl ChainEvent {
     }
 }
 
-fn point_to_json(point: Point) -> JsonValue {
-    match &point {
-        Point::Origin => JsonValue::from("origin"),
-        point => json!({ "slot": point.index(), "hash": hex::encode(point.id())}),
-    }
-}
-
-impl From<ChainEvent> for JsonValue {
-    fn from(value: ChainEvent) -> Self {
-        match value {
+impl ChainEvent {
+    /// The event as the JSON that sinks write. The point's number is named
+    /// the way `chain` names it.
+    pub fn into_json(self, chain: Chain) -> JsonValue {
+        match self {
             ChainEvent::Apply(point, record) => {
                 json!({
                     "event": "apply",
-                    "point": point_to_json(point),
-                    "record": JsonValue::from(record.clone())
+                    "point": chain.point_json(&point),
+                    "record": JsonValue::from(record)
                 })
             }
             ChainEvent::Undo(point, record) => {
                 json!({
                     "event": "undo",
-                    "point": point_to_json(point),
-                    "record": JsonValue::from(record.clone())
+                    "point": chain.point_json(&point),
+                    "record": JsonValue::from(record)
                 })
             }
             ChainEvent::Reset(point) => {
                 json!({
                     "event": "reset",
-                    "point": point_to_json(point)
+                    "point": chain.point_json(&point)
                 })
             }
         }

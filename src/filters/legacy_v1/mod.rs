@@ -91,7 +91,7 @@ impl Config {
     pub fn bootstrapper(self, ctx: &Context) -> Result<Stage, Error> {
         let stage = Stage {
             config: self,
-            genesis: ctx.chain.clone().into(),
+            genesis: ctx.chain.cardano("the LegacyV1 filter")?.clone().into(),
             ops_count: Default::default(),
             input: Default::default(),
             output: Default::default(),

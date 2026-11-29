@@ -97,7 +97,7 @@ impl gasket::framework::Worker<Stage> for Worker {
 #[stage(name = "sink-elasticsearch", unit = "ChainEvent", worker = "Worker")]
 pub struct Stage {
     config: Config,
-    genesis: GenesisValues,
+    genesis: cardano::GenesisValues,
 
     pub input: MapperInputPort,
     pub cursor: SinkCursorPort,
@@ -138,7 +138,7 @@ impl Config {
     pub fn bootstrapper(self, ctx: &Context) -> Result<Stage, Error> {
         let stage = Stage {
             config: self,
-            genesis: ctx.chain.clone().into(),
+            genesis: ctx.chain.cardano("the ElasticSearch sink")?.clone().into(),
             ops_count: Default::default(),
             latest_block: Default::default(),
             input: Default::default(),

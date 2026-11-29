@@ -1,0 +1,29 @@
+//! Speaks to a Midnight node and reads its data.
+//!
+//! Midnight is a Substrate chain. A node serves its blocks over a JSON-RPC API
+//! on a WebSocket. This module knows that API and the shape of a block, and
+//! nothing about Oura's pipeline: no stages, events or records. The pipeline
+//! side lives in `sources::json_rpc` and `framework::midnight`.
+//!
+//! What is checked: each block's header is rebuilt from the node's answer and
+//! must hash to the block hash asked for, so the header, and with it the
+//! chain of parents, is verified. The extrinsics are not checked against the
+//! header's extrinsics root: they are trusted from the node.
+
+mod block;
+mod rpc;
+
+pub use block::{Block, Hash, Header};
+pub use rpc::Client;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("connection to the node failed: {0}")]
+    Connection(String),
+
+    #[error("the node rejected `{method}`: {message}")]
+    Rejected { method: String, message: String },
+
+    #[error("unexpected answer from the node: {0}")]
+    Shape(String),
+}

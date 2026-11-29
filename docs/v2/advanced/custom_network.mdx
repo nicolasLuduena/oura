@@ -4,8 +4,36 @@ sidebar:
   order: 5
 ---
 
-Connecting to a network other than mainnet, testnet, preprod, or preview? The `[chain]` block
-gives Oura the parameters it needs to make sense of that network.
+The `[chain]` block says which chain a pipeline follows, and which network of that chain.
+Connecting to a Cardano network other than mainnet, testnet, preprod, or preview? The same
+block gives Oura the parameters it needs to make sense of that network.
+
+## Choosing the chain
+
+The `name` key picks the chain: `cardano` or `midnight`. A `[chain]` block without `name`
+is Cardano, and so is a file without a `[chain]` block, so files written for earlier versions
+keep working unchanged.
+
+```toml title="daemon.toml"
+# Cardano preprod. Same as `name = "cardano"`.
+[chain]
+type = "preprod"
+
+# Midnight. Needs a build with the `midnight` feature.
+[chain]
+name = "midnight"
+```
+
+Each chain has its own sources: the Cardano sources read a Cardano chain, and the
+[Midnight JSON-RPC](/oura/v2/sources/json_rpc) source reads a Midnight chain. Oura reads
+`[chain]` first and looks the `type` of `[source]` up among that chain's sources. A name the
+chain does not have stops the file from loading, with an error that names the chain and lists
+its sources. A stage that needs Cardano network settings (the N2N and N2C sources, the
+`LegacyV1` filter and the Elasticsearch sink) stops the pipeline at start under a Midnight
+chain. Under `name = "midnight"` the other keys below do not apply.
+
+Each chain also names the number in an event's `point`: Cardano writes `slot`, Midnight
+writes `height`.
 
 ## Context
 
@@ -21,6 +49,7 @@ The `[chain]` section has the following properties:
 
 | Name                 | DataType | Description                                                   |
 | :------------------- | :------- | :------------------------------------------------------------ |
+| name                 | string   | the chain (cardano, midnight); `cardano` when missing         |
 | type                 | string   | types of network (mainnet, testnet, preprod, preview, custom) |
 | magic                | integer  | the network number                                            |
 | byron_epoch_length   | integer  | the length (in seconds) of a Byron epoch in this network      |

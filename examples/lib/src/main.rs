@@ -4,7 +4,7 @@ use dotenv::dotenv;
 use gasket::{daemon::Daemon, messaging::tokio::connect_ports, runtime::Policy};
 use oura::{
     cursor, filters,
-    framework::{ChainConfig, Context, IntersectConfig},
+    framework::{ChainConfig, Context, IntersectConfig, cardano},
     sources,
 };
 use tracing::{Level, info};
@@ -26,7 +26,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with(env_filter)
         .init();
 
-    let chain = ChainConfig::Mainnet;
+    let chain = ChainConfig::Cardano(cardano::ChainConfig::Mainnet);
     //let intersect = IntersectConfig::Tip;
     let intersect = IntersectConfig::Point(
         146787124,

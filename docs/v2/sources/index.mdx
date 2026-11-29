@@ -19,10 +19,11 @@ rest cover more specialized cases like fast bootstrapping, archived blocks, or L
 | [Hydra](/oura/v2/sources/hydra) | a Hydra head over a WebSocket | you're observing events on a Hydra Layer 2 head |
 | [Mithril](/oura/v2/sources/mithril) | a Mithril aggregator snapshot | you need to bootstrap historical chain data quickly |
 | [S3](/oura/v2/sources/s3) | block objects stored in an AWS S3 bucket | you're replaying blocks you previously archived |
+| [Midnight JSON-RPC](/oura/v2/sources/json_rpc) | a Midnight node's JSON-RPC API over a WebSocket | you're following the Midnight chain instead of Cardano |
 
 :::note
-N2N and N2C are bundled in the default binary. Mithril needs a custom build — see the
-note on its page.
+N2N and N2C are bundled in the default binary. Mithril and Midnight JSON-RPC need a custom
+build — see the note on their pages.
 :::
 
 ## How sources fit together

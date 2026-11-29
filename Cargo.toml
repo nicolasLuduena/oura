@@ -20,6 +20,8 @@ zeromq = ["zmq"]
 u5c = ["utxorpc", "futures"]
 mithril = ["mithril-client"]
 hydra = ["tungstenite", "tokio-tungstenite", "futures-util", "bytes"]
+# Follow a Midnight node over its JSON-RPC API, on ws:// or wss://
+midnight = ["tokio-tungstenite", "tokio-tungstenite/rustls-tls-webpki-roots", "futures-util"]
 # kafka's only TLS backend is openssl-sys; pull vendored OpenSSL alongside it so
 # `--features kafka` (and `--all-features`) build on targets without a system
 # OpenSSL (e.g. windows-msvc). Not part of the default/release bundle.

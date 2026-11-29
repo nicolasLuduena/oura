@@ -14,7 +14,6 @@ use goldenfile::Mint;
 use oura::filters;
 use oura::framework::*;
 use pallas::ledger::traverse::MultiEraBlock;
-use serde_json::Value as JsonValue;
 
 const BLOCK: &str = include_str!("protocol/conway-v9.block");
 
@@ -51,7 +50,7 @@ fn assert_golden(name: &str, events: Vec<ChainEvent>) {
     let mut golden = mint.new_goldenfile(name).unwrap();
 
     for event in events {
-        let line = JsonValue::from(event).to_string();
+        let line = event.into_json(Chain::Cardano).to_string();
         writeln!(golden, "{line}").unwrap();
     }
 }

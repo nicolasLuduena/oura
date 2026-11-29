@@ -18,7 +18,7 @@ use crate::framework::*;
 pub struct Stage {
     config: Config,
 
-    chain: GenesisValues,
+    chain: cardano::GenesisValues,
 
     intersect: IntersectConfig,
 
@@ -324,7 +324,7 @@ impl Config {
         let stage = Stage {
             config: self,
             breadcrumbs: ctx.breadcrumbs.clone(),
-            chain: ctx.chain.clone().into(),
+            chain: ctx.chain.cardano("the N2N source")?.clone().into(),
             intersect: ctx.intersect.clone(),
             output: Default::default(),
             ops_count: Default::default(),

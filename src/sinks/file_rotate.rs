@@ -8,7 +8,6 @@ use file_rotate::ContentLimit;
 use file_rotate::FileRotate;
 use gasket::framework::*;
 use serde::Deserialize;
-use serde_json::Value as JsonValue;
 
 use crate::framework::*;
 
@@ -63,7 +62,7 @@ impl gasket::framework::Worker<Stage> for Worker {
 
     async fn execute(&mut self, unit: &ChainEvent, stage: &mut Stage) -> Result<(), WorkerError> {
         let point = unit.point();
-        let json = JsonValue::from(unit.clone());
+        let json = unit.clone().into_json(stage.chain);
 
         self.writer
             .write_all(json.to_string().as_bytes())
@@ -84,6 +83,7 @@ impl gasket::framework::Worker<Stage> for Worker {
 pub struct Stage {
     config: Config,
     current_dir: PathBuf,
+    chain: Chain,
 
     pub input: MapperInputPort,
     pub cursor: SinkCursorPort,
@@ -118,6 +118,7 @@ impl Config {
         let stage = Stage {
             config: self,
             current_dir: ctx.current_dir.clone(),
+            chain: ctx.chain.chain(),
             ops_count: Default::default(),
             latest_block: Default::default(),
             input: Default::default(),
