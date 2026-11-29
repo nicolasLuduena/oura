@@ -1,5 +1,10 @@
+# The network the node is on: "mainnet", "preprod", "preview" or "custom". The
+# source checks it at start and stops if the node is on another network. For a
+# local development network or one Oura does not know, use type = "custom" with
+# genesis_hash = "<the node's block hash at height 0>".
 [chain]
 name = "midnight"
+type = "preprod"
 
 [source]
 type = "JsonRpc"

@@ -10,7 +10,11 @@ flowchart LR
   src[JsonRpc source] --> parse[ParseBlock filter] --> sink[Stdout sink]
 ```
 
-- **Chain** — `name = "midnight"`: the pipeline follows a Midnight chain.
+- **Chain** — `name = "midnight"`, `type = "preprod"`: the pipeline follows Midnight preprod.
+  Set `type` to the network your node is on: `mainnet`, `preprod`, `preview`, or `custom`
+  with `genesis_hash`, the hash of the node's block at height 0, for a local development
+  network or one Oura does not know. At start the source checks that the node is on that
+  network, by its genesis block, and stops if it is not.
 - **Source** — `JsonRpc`: connects to the node's JSON-RPC API at `url` and starts at the
   node's current head (`[intersect] type = "Tip"`). The comments in `daemon.toml` show how to
   start at the genesis block (`Origin`) or right after a given block (`Point`). With each

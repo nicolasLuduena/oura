@@ -1,5 +1,9 @@
 //! Follows a Midnight node through its JSON-RPC API.
 //!
+//! On each connection, before anything else, the source checks that the node
+//! is on the network `[chain]` names, by the hash of its genesis block, and
+//! stops at once when it is not.
+//!
 //! The source subscribes to the node's new heads and sends each block down
 //! the pipeline as a raw block, in block order. It starts where `[intersect]`
 //! says: at the node's current head, at the genesis block, or right after a
@@ -23,8 +27,8 @@ use tracing::{debug, error, info, warn};
 
 use crate::framework::*;
 use crate::midnight::{
-    self as node, Block, BlockRef, Client, Error as NodeError, Found, Hash, Header, Place,
-    RejoinError, StartOnNode, Trail,
+    self as node, Block, BlockRef, Client, Error as NodeError, Found, Hash, Header, Network, Place,
+    RejoinError, StartOnNode, Trail, WrongNetwork,
 };
 
 /// Where the source starts.
@@ -51,6 +55,9 @@ enum StartFrom {
 #[stage(name = "source", unit = "Header", worker = "Worker")]
 pub struct Stage {
     config: Config,
+
+    /// The network `[chain]` names, which the node must be on.
+    network: Network,
 
     /// Where the source starts: the highest of the start blocks, when there
     /// are several.
@@ -422,6 +429,62 @@ fn check_start(start: &BlockRef, from: StartFrom, node: &Hash) -> Result<(), Str
     ))
 }
 
+/// The error for a node on another network than the one `[chain]` names,
+/// with the change to `[chain]` that would follow it.
+fn wrong_network(wrong: &WrongNetwork) -> String {
+    let node = hex::encode(wrong.node_genesis);
+
+    let advice = match (wrong.node_network(), wrong.expected) {
+        (Some(network), Network::Custom(_)) => format!(
+            "Point the JsonRpc source at a node of that network, or set [chain] type = \
+             \"{network}\", without genesis_hash, to follow this one"
+        ),
+        (Some(network), expected) => format!(
+            "Point the JsonRpc source at a Midnight {expected} node, or set [chain] type = \
+             \"{network}\" to follow this one"
+        ),
+        (None, Network::Custom(_)) => format!(
+            "Point the JsonRpc source at a node of that network, or set [chain] genesis_hash = \
+             \"{node}\" to follow this one"
+        ),
+        (None, expected) => format!(
+            "Point the JsonRpc source at a Midnight {expected} node. A network Oura does not \
+             know needs [chain] type = \"{}\" with genesis_hash = \"{node}\"",
+            Network::CUSTOM
+        ),
+    };
+
+    format!("the Midnight node is not on the network [chain] names: {wrong}. {advice}")
+}
+
+/// Checks that the node is on `network`, by the hash of its genesis block.
+///
+/// A node on another network stops the source at once: asking again cannot
+/// change its answer. A node that cannot answer yet is asked again, from a
+/// fresh connection, as often as the retry policy allows.
+async fn check_network(
+    client: &mut Client,
+    url: &str,
+    network: Network,
+) -> Result<(), WorkerError> {
+    let genesis = client
+        .block_hash(0)
+        .await
+        .inspect_err(|error| warn!(%error, "cannot ask the Midnight node for its genesis block"))
+        .or_retry()?;
+
+    let Some(genesis) = genesis else {
+        warn!("the Midnight node has no genesis block yet; is it still starting?");
+        return Err(WorkerError::Retry);
+    };
+
+    network.check(&genesis).map_err(|wrong| {
+        error!(%url, "{}", wrong_network(&wrong));
+
+        WorkerError::Panic
+    })
+}
+
 /// Finds the highest of the start blocks on `trail` that the node has.
 /// Returns `None` when it is the highest one, and stops the source when the
 /// node has none of them. A node with no block at a start height yet may
@@ -472,6 +535,10 @@ impl gasket::framework::Worker<Stage> for Worker {
             .await
             .inspect_err(|error| warn!(%error, %url, "cannot connect to the Midnight node"))
             .or_retry()?;
+
+        // On each connection, since a connection made again may reach
+        // another node, as behind a load balancer.
+        check_network(&mut client, url, stage.network).await?;
 
         // Until something is sent, the node must have one of the start
         // blocks. Once something is sent, the source has moved past them.
@@ -680,10 +747,12 @@ fn start(ctx: &Context) -> Result<Start, Error> {
 
 impl Config {
     pub fn bootstrapper(self, ctx: &Context) -> Result<Stage, Error> {
+        let midnight::ChainConfig(network) = *ctx.chain.midnight("the JsonRpc source")?;
         let start = start(ctx)?;
 
         let stage = Stage {
             config: self,
+            network,
             start: start.position,
             start_from: start.from,
             trail: Trail::from_blocks(start.blocks, REMEMBERED_BLOCKS),
@@ -740,5 +809,77 @@ mod tests {
     #[test]
     fn the_start_block_the_node_has_passes() {
         assert!(check_start(&GIVEN, StartFrom::SavedCursor, &[0xab; 32]).is_ok());
+    }
+
+    /// The hashes of the genesis blocks of Midnight mainnet and preprod.
+    const MAINNET: &str = "1941ca8e2bb88146c14dea084d3be7eb6e96ca7135429c543848b628124f2854";
+    const PREPROD: &str = "df831b09a8baa92badf47762ce5ac439b7e47e3ed3d39600cfdd44fad552361b";
+
+    /// The error for a node whose genesis block is `node_genesis`, when the
+    /// source expects `expected`.
+    fn wrong_network_error(expected: Network, node_genesis: &str) -> String {
+        let node_genesis = node::parse_hash(node_genesis).unwrap();
+        wrong_network(&expected.check(&node_genesis).unwrap_err())
+    }
+
+    #[test]
+    fn a_node_on_another_built_in_network_says_to_point_the_source_or_change_type() {
+        let error = wrong_network_error(Network::Preprod, MAINNET);
+
+        assert_eq!(
+            error,
+            "the Midnight node is not on the network [chain] names: the node is on Midnight \
+             mainnet, not Midnight preprod. Point the JsonRpc source at a Midnight preprod node, \
+             or set [chain] type = \"mainnet\" to follow this one"
+        );
+    }
+
+    #[test]
+    fn a_node_on_an_unknown_network_says_that_needs_a_custom_type() {
+        let node = "ab".repeat(32);
+        let error = wrong_network_error(Network::Mainnet, &node);
+
+        assert_eq!(
+            error,
+            format!(
+                "the Midnight node is not on the network [chain] names: the node's genesis block \
+                 is {node}, not {MAINNET}, the genesis block of Midnight mainnet. Point the \
+                 JsonRpc source at a Midnight mainnet node. A network Oura does not know needs \
+                 [chain] type = \"custom\" with genesis_hash = \"{node}\""
+            )
+        );
+    }
+
+    #[test]
+    fn a_node_off_a_custom_network_names_the_expected_hash_once() {
+        let node = "ab".repeat(32);
+        let expected = "cd".repeat(32);
+        let error = wrong_network_error(Network::Custom([0xcd; 32]), &node);
+
+        assert_eq!(
+            error,
+            format!(
+                "the Midnight node is not on the network [chain] names: the node's genesis block \
+                 is {node}, not {expected}, the genesis block of the custom network. Point the \
+                 JsonRpc source at a node of that network, or set [chain] genesis_hash = \
+                 \"{node}\" to follow this one"
+            )
+        );
+    }
+
+    #[test]
+    fn a_node_on_a_built_in_network_against_a_custom_one_says_to_drop_genesis_hash() {
+        let expected = "cd".repeat(32);
+        let error = wrong_network_error(Network::Custom([0xcd; 32]), PREPROD);
+
+        assert_eq!(
+            error,
+            format!(
+                "the Midnight node is not on the network [chain] names: the node is on Midnight \
+                 preprod, not the custom network whose genesis block is {expected}. Point the \
+                 JsonRpc source at a node of that network, or set [chain] type = \"preprod\", \
+                 without genesis_hash, to follow this one"
+            )
+        );
     }
 }

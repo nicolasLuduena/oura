@@ -19,11 +19,12 @@ The source isn't in the default binary. Build Oura with the `midnight` feature â
 
 ## Configuration
 
-The source reads a Midnight chain, so `[chain]` must name it:
+The source reads a Midnight chain, so `[chain]` must name it, and the network the node is on:
 
 ```toml title="daemon.toml"
 [chain]
 name = "midnight"
+type = "preprod"
 
 [source]
 type = "JsonRpc"
@@ -37,9 +38,49 @@ type = "Tip"
 - `url` (required): the node's WebSocket URL, `ws://` or `wss://`. A Midnight node serves
   its RPC API on port 9944 by default.
 
+`[chain] type` is `mainnet`, `preprod`, `preview`, or `custom` with the network's
+`genesis_hash`, for a local development network or one Oura does not know. It has no default. The source checks that the node is on that network: see
+[Network check](#network-check) and [Midnight networks](/oura/v2/advanced/custom_network#midnight-networks).
+
 Source names are looked up among the sources of the chain that `[chain]` names. `JsonRpc` is
 a Midnight source, so under any other chain the file does not load, and the error lists the
 sources that chain has. The Cardano sources likewise do not load under `name = "midnight"`.
+
+## Network check
+
+Each time it connects to the node, before anything else, the source asks the node for the hash
+of its genesis block (`chain_getBlockHash(0)`) and compares it with the genesis block of the
+network `[chain]` names. Oura has the genesis blocks of mainnet, preprod and preview built
+in, read from real nodes; [Midnight networks](/oura/v2/advanced/custom_network#midnight-networks)
+lists them and says where each was read.
+
+- **The node is on another network.** The source stops the pipeline at once, without retrying,
+  and sends nothing. The error says what is wrong and what to change. When the node is on
+  another public Midnight network, it names both networks:
+
+  ```
+  the Midnight node is not on the network [chain] names: the node is on Midnight preview, not
+  Midnight preprod. Point the JsonRpc source at a Midnight preprod node, or set [chain] type =
+  "preview" to follow this one
+  ```
+
+  When the node is on a network Oura does not know, it gives both genesis hashes, and the
+  `[chain]` settings that would follow that network:
+
+  ```
+  the Midnight node is not on the network [chain] names: the node's genesis block is <node's
+  hash>, not <preprod's hash>, the genesis block of Midnight preprod. Point the JsonRpc source
+  at a Midnight preprod node. A network Oura does not know needs [chain] type = "custom" with
+  genesis_hash = "<node's hash>"
+  ```
+
+  Each error is one line in the log; it is wrapped here to fit.
+- **The node cannot answer yet**, because it is not up, does not answer the request, or has no
+  block at height 0, the source asks again, from a new connection, as often as the
+  [`[retries]` policy](/oura/v2/advanced/retry_policy) allows, then stops.
+
+The check runs again after a dropped connection, since the new connection may reach another
+node, as behind a load balancer. It costs one request per connection.
 
 ## Where it starts
 
@@ -223,6 +264,8 @@ metadata.
   node.**
 
 ## What it checks
+
+The node must be on the network `[chain]` names: see [Network check](#network-check).
 
 For each block, the source rebuilds the header from the node's answer and checks that it
 hashes to the block's hash, so the header and the chain of parents are verified. When it fills

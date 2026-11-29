@@ -5,6 +5,8 @@ use std::fmt;
 use serde::{de, de::DeserializeOwned, Deserialize, Deserializer};
 use serde_json::{json, Value as JsonValue};
 
+#[cfg(feature = "midnight")]
+use super::midnight;
 use super::{cardano, Error, Point};
 
 /// Cardano's name, as written in the `name` key of `[chain]`.
@@ -112,7 +114,7 @@ pub enum ChainConfig {
     Cardano(cardano::ChainConfig),
 
     #[cfg(feature = "midnight")]
-    Midnight,
+    Midnight(midnight::ChainConfig),
 }
 
 impl Default for ChainConfig {
@@ -128,7 +130,7 @@ impl ChainConfig {
             ChainConfig::Cardano(_) => Chain::Cardano,
 
             #[cfg(feature = "midnight")]
-            ChainConfig::Midnight => Chain::Midnight,
+            ChainConfig::Midnight(_) => Chain::Midnight,
         }
     }
 
@@ -141,6 +143,19 @@ impl ChainConfig {
             #[allow(unreachable_patterns)]
             other => Err(Error::config(format!(
                 "{stage} needs a Cardano chain, but [chain] name is \"{}\"",
+                other.chain()
+            ))),
+        }
+    }
+
+    /// The Midnight network settings, for a stage that cannot run without
+    /// them. `stage` names that stage in the error given on any other chain.
+    #[cfg(feature = "midnight")]
+    pub fn midnight(&self, stage: &str) -> Result<&midnight::ChainConfig, Error> {
+        match self {
+            ChainConfig::Midnight(x) => Ok(x),
+            other => Err(Error::config(format!(
+                "{stage} needs a Midnight chain, but [chain] name is \"{}\"",
                 other.chain()
             ))),
         }
@@ -170,7 +185,9 @@ impl<'de> Deserialize<'de> for ChainConfig {
                 .map_err(de::Error::custom),
 
             #[cfg(feature = "midnight")]
-            Some(MIDNIGHT) => Ok(ChainConfig::Midnight),
+            Some(MIDNIGHT) => midnight::ChainConfig::deserialize(settings)
+                .map(ChainConfig::Midnight)
+                .map_err(de::Error::custom),
 
             #[cfg(not(feature = "midnight"))]
             Some(MIDNIGHT) => Err(de::Error::custom(format!(

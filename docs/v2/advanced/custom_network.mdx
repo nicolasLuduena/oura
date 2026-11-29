@@ -19,9 +19,10 @@ keep working unchanged.
 [chain]
 type = "preprod"
 
-# Midnight. Needs a build with the `midnight` feature.
+# Midnight preprod. Needs a build with the `midnight` feature.
 [chain]
 name = "midnight"
+type = "preprod"
 ```
 
 Each chain has its own sources: the Cardano sources read a Cardano chain, and the
@@ -36,10 +37,73 @@ Filters are looked up the same way. `Noop`, `IntoJson`, `RollbackBuffer`, `WorkS
 whose `type` the chain does not have stops the file from loading, with an error that names the
 chain and lists its filters. A stage that needs Cardano network settings (the N2N and N2C sources, the
 `LegacyV1` filter and the Elasticsearch sink) stops the pipeline at start under a Midnight
-chain. Under `name = "midnight"` the other keys below do not apply.
+chain. Under `name = "midnight"` the Cardano keys below do not apply: see
+[Midnight networks](#midnight-networks).
 
 Each chain also names the number in an event's `point`: Cardano writes `slot`, Midnight
 writes `height`.
+
+## Midnight networks
+
+Under `name = "midnight"`, the `type` key picks the Midnight network. It takes one of four
+values:
+
+- `mainnet`, `preprod` or `preview`: a public Midnight network, whose genesis block Oura has
+  built in.
+- `custom`: any other Midnight network, such as a local development network or one Oura does
+  not know, given by the hash of its genesis block in `genesis_hash`. See
+  [A network of your own](#a-network-of-your-own).
+
+`type` has no default. Unlike Cardano, where a missing `[chain]` block means mainnet, Midnight
+asks you to name the network, because Oura checks the node against it. A Midnight `[chain]`
+block loads only with one of the four values; without `type`, or with any other value, it does
+not load, and the error lists the four. `genesis_hash` is read only with `type = "custom"`, and
+no other key is read: a key the block does not use, such as a misspelt one, stops the file from
+loading too.
+
+```toml title="daemon.toml"
+[chain]
+name = "midnight"
+type = "mainnet"
+```
+
+### The network check
+
+When the [Midnight JSON-RPC](/oura/v2/sources/json_rpc#network-check) source connects to the
+node, before it sends anything, it asks the node for the hash of its genesis block, the block
+at height 0 (`chain_getBlockHash(0)`), and compares it with the genesis block of the network
+`[chain]` names. Every block of a chain descends from its genesis block, so the hash tells one
+network from another. If the node is on another network, the pipeline stops at once with an
+error that says what to change: it names both networks when the node is on a public Midnight
+network, and both hashes otherwise.
+
+Oura knows these genesis blocks. Each value was read from a real node:
+
+| `type` | genesis block hash | where it was read |
+|---|---|---|
+| `mainnet` | `1941ca8e2bb88146c14dea084d3be7eb6e96ca7135429c543848b628124f2854` | `chain_getBlockHash(0)` on the public endpoint `https://rpc.ankr.com/midnight_mainnet`, on 2026-11-29. Its `system_chain` answers "Midnight Mainnet". |
+| `preprod` | `df831b09a8baa92badf47762ce5ac439b7e47e3ed3d39600cfdd44fad552361b` | `chain_getBlockHash(0)` on the public endpoint `https://rpc.ankr.com/midnight_testnet`, on 2026-11-29. Its `system_chain` answers "Midnight Preprod", and its hash for block 3379899 matches the preprod block of that height in Oura's tests (`tests/midnight/`). |
+| `preview` | `3c096de209e06a1a8c52be7bda109ee8c891a42288c0a9db5495f9616dd13796` | `chain_getBlockHash(0)` on the public endpoint `https://rpc.preview.midnight.network`, on 2026-11-29. Its `system_chain` answers "Midnight Preview". |
+
+### A network of your own
+
+To follow a Midnight network that is not one of the three above, such as a local development
+node or a private network, set `type = "custom"` and give the hash of its genesis block in hex,
+with or without `0x`, in `genesis_hash`. The source checks the node against it the same way.
+Ask the node for it:
+
+```sh
+curl -s -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"chain_getBlockHash","params":[0]}' \
+  http://127.0.0.1:9944
+```
+
+```toml title="daemon.toml"
+[chain]
+name = "midnight"
+type = "custom"
+genesis_hash = "0x<the node's answer>"
+```
 
 ## Context
 

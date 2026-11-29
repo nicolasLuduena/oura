@@ -214,6 +214,7 @@ fn every_example_loads() {
 mod midnight {
     use super::*;
     use oura::daemon::run_daemon;
+    use oura::midnight::Network;
 
     fn start(config: ConfigRoot) -> Result<(), Error> {
         run_daemon(config).map(|daemon| daemon.teardown())
@@ -230,6 +231,7 @@ mod midnight {
     const JSON_RPC_UNDER_MIDNIGHT: &str = r#"
         [chain]
         name = "midnight"
+        type = "preprod"
 
         [source]
         type = "JsonRpc"
@@ -241,6 +243,139 @@ mod midnight {
         [sink]
         type = "Stdout"
         "#;
+
+    /// A Midnight pipeline whose `[chain]` block has these lines after
+    /// `name`.
+    fn midnight_chain(lines: &str) -> String {
+        format!(
+            r#"
+            [chain]
+            name = "midnight"
+            {lines}
+
+            [source]
+            type = "JsonRpc"
+            url = "ws://localhost:9944"
+
+            [intersect]
+            type = "Tip"
+
+            [sink]
+            type = "Stdout"
+            "#
+        )
+    }
+
+    #[test]
+    fn each_midnight_network_loads_by_its_type() {
+        let networks = [
+            (
+                "mainnet",
+                oura::framework::midnight::ChainConfig(Network::Mainnet),
+            ),
+            (
+                "preprod",
+                oura::framework::midnight::ChainConfig(Network::Preprod),
+            ),
+            (
+                "preview",
+                oura::framework::midnight::ChainConfig(Network::Preview),
+            ),
+        ];
+
+        for (name, network) in networks {
+            let config = load(&midnight_chain(&format!("type = \"{name}\"")));
+
+            assert_eq!(
+                config.chain.unwrap().midnight("a test").unwrap(),
+                &network,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_custom_midnight_network_loads_with_its_genesis_hash() {
+        let hash = "ab".repeat(32);
+        let config = load(&midnight_chain(&format!(
+            "type = \"custom\"\ngenesis_hash = \"0x{hash}\""
+        )));
+
+        assert_eq!(
+            config.chain.unwrap().midnight("a test").unwrap(),
+            &oura::framework::midnight::ChainConfig(Network::Custom([0xab; 32]))
+        );
+    }
+
+    #[test]
+    fn a_custom_midnight_network_without_a_good_genesis_hash_is_refused() {
+        let error = load_error(&midnight_chain("type = \"custom\""));
+        assert!(error.contains("genesis_hash"), "{error}");
+
+        let error = load_error(&midnight_chain(
+            "type = \"custom\"\ngenesis_hash = \"abcd\"",
+        ));
+        assert!(error.contains("genesis_hash"), "{error}");
+        assert!(error.contains("abcd"), "{error}");
+    }
+
+    #[test]
+    fn a_midnight_chain_without_a_type_is_refused_with_the_networks() {
+        let error = load_error(&midnight_chain(""));
+
+        assert!(error.contains("[chain] type"), "{error}");
+        for network in ["mainnet", "preprod", "preview", "custom"] {
+            assert!(error.contains(network), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_midnight_network_is_refused_with_the_networks() {
+        let error = load_error(&midnight_chain("type = \"testnet\""));
+
+        assert!(error.contains("testnet"), "{error}");
+        for network in ["mainnet", "preprod", "preview", "custom"] {
+            assert!(error.contains(network), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_midnight_type_that_is_not_a_name_is_refused_with_the_networks() {
+        let error = load_error(&midnight_chain("type = 5"));
+
+        assert!(error.contains("[chain] type"), "{error}");
+        assert!(error.contains('5'), "{error}");
+        for network in ["mainnet", "preprod", "preview", "custom"] {
+            assert!(error.contains(network), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_genesis_hash_under_a_built_in_midnight_network_is_refused() {
+        let error = load_error(&midnight_chain(&format!(
+            "type = \"mainnet\"\ngenesis_hash = \"{}\"",
+            "ab".repeat(32)
+        )));
+
+        assert!(error.contains("genesis_hash"), "{error}");
+        assert!(error.contains("type = \"custom\""), "{error}");
+    }
+
+    #[test]
+    fn an_unknown_key_under_midnight_is_refused_by_its_name() {
+        let hash = "ab".repeat(32);
+
+        for lines in [
+            format!("type = \"preview\"\ngenesis_hsh = \"{hash}\""),
+            format!("type = \"custom\"\ngenesis_hash = \"{hash}\"\ngenesis_hsh = \"{hash}\""),
+            format!("type = \"custom\"\ngenesis_hsh = \"{hash}\""),
+        ] {
+            let error = load_error(&midnight_chain(&lines));
+
+            assert!(error.contains("unknown key"), "{lines}: {error}");
+            assert!(error.contains("genesis_hsh"), "{lines}: {error}");
+        }
+    }
 
     #[test]
     fn a_midnight_point_prints_its_height() {
@@ -272,6 +407,7 @@ mod midnight {
             r#"
             [chain]
             name = "midnight"
+            type = "preprod"
 
             [source]
             type = "N2N"
@@ -314,7 +450,10 @@ mod midnight {
     /// A pipeline on `chain`, as written in `name`, with these `[[filters]]`.
     fn with_filters(chain: &str, filters: &str) -> String {
         let (network, source) = match chain {
-            "midnight" => ("", "type = \"JsonRpc\"\nurl = \"ws://localhost:9944\""),
+            "midnight" => (
+                "type = \"preprod\"",
+                "type = \"JsonRpc\"\nurl = \"ws://localhost:9944\"",
+            ),
             _ => (
                 "type = \"mainnet\"",
                 "type = \"N2N\"\npeers = [\"localhost:3001\"]",
@@ -498,6 +637,7 @@ mod midnight {
             r#"
             [chain]
             name = "midnight"
+            type = "preprod"
 
             [source]
             type = "JsonRpc"

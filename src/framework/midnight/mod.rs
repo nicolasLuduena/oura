@@ -1,8 +1,112 @@
-//! Midnight records: the data a Midnight pipeline carries
+//! Midnight: the settings and records of a Midnight pipeline
 
+use serde::{de, Deserialize, Deserializer};
 use serde_json::{json, Map, Value as JsonValue};
 
-use crate::midnight::Hash;
+use crate::midnight::{Hash, Network};
+
+/// The Midnight network a pipeline follows: the `[chain]` block under
+/// `name = "midnight"`.
+///
+/// `type` names the network, and has no default. The source checks that the
+/// node is on this network, so a pipeline that names the network it means
+/// catches a node of another one. `type = "custom"` is any other network,
+/// such as a private one, known by the hash of its genesis block, given in
+/// hex in `genesis_hash`. No other key is read, so a key `[chain]` does not
+/// use is refused rather than ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChainConfig(pub Network);
+
+/// The values `type` takes, as an error lists them.
+fn networks() -> String {
+    let known: Vec<_> = Network::KNOWN
+        .iter()
+        .map(|network| format!("\"{network}\""))
+        .collect();
+
+    format!("{} or \"{}\"", known.join(", "), Network::CUSTOM)
+}
+
+impl<'de> Deserialize<'de> for ChainConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let settings = Map::<String, JsonValue>::deserialize(deserializer)?;
+
+        let Some(name) = settings.get("type") else {
+            return Err(de::Error::custom(format!(
+                "[chain] name = \"midnight\" needs [chain] type, the Midnight network to \
+                 follow: {}",
+                networks()
+            )));
+        };
+
+        // The built-in network `type` names, or `None` for a custom one.
+        let known = match name.as_str() {
+            Some(Network::CUSTOM) => None,
+            other => match other.and_then(Network::known) {
+                Some(network) => Some(network),
+                None => {
+                    return Err(de::Error::custom(format!(
+                        "unknown Midnight network {name} in [chain] type, expected {}",
+                        networks()
+                    )))
+                }
+            },
+        };
+
+        for key in settings.keys() {
+            match (key.as_str(), known) {
+                ("type", _) | ("genesis_hash", None) => {}
+                ("genesis_hash", Some(network)) => {
+                    return Err(de::Error::custom(format!(
+                        "[chain] genesis_hash is only read with type = \"{}\": Midnight \
+                         {network}'s genesis block is built in",
+                        Network::CUSTOM
+                    )))
+                }
+                (key, _) => {
+                    return Err(de::Error::custom(format!(
+                        "unknown key `{key}` in [chain] under name = \"midnight\": it reads \
+                         type, and genesis_hash with type = \"{}\"",
+                        Network::CUSTOM
+                    )))
+                }
+            }
+        }
+
+        if let Some(network) = known {
+            return Ok(ChainConfig(network));
+        }
+
+        let genesis_hash = match settings.get("genesis_hash") {
+            Some(JsonValue::String(text)) => text,
+            None => {
+                return Err(de::Error::custom(format!(
+                    "[chain] type = \"{}\" needs [chain] genesis_hash, the hash of the \
+                     network's genesis block in hex",
+                    Network::CUSTOM
+                )))
+            }
+            Some(other) => {
+                return Err(de::Error::custom(format!(
+                    "{other} in [chain] genesis_hash is not a Midnight block hash: expected 32 \
+                     bytes in hex"
+                )))
+            }
+        };
+
+        let hash = crate::midnight::parse_hash(genesis_hash).ok_or_else(|| {
+            de::Error::custom(format!(
+                "`{genesis_hash}` in [chain] genesis_hash is not a Midnight block hash: expected \
+                 32 bytes in hex"
+            ))
+        })?;
+
+        Ok(ChainConfig(Network::Custom(hash)))
+    }
+}
 
 pub use crate::midnight::{Event, Phase};
 
