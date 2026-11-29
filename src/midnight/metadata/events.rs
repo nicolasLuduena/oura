@@ -254,7 +254,7 @@ mod tests {
             json!(events[0].fields),
             json!({
                 "dispatch_info": {
-                    "weight": { "ref_time": 181440000, "proof_size": 1493 },
+                    "weight": { "ref_time": "181440000", "proof_size": "1493" },
                     "class": "Mandatory",
                     "pays_fee": "Yes"
                 }

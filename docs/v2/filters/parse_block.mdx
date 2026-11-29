@@ -9,7 +9,8 @@ The `ParseBlock` filter reads the raw blocks of a [Midnight](https://midnight.ne
 into parsed blocks: the header fields; for each extrinsic the pallet and call it names, the
 call's arguments, and whether it is signed; and the block's [runtime events](#runtime-events).
 The [Data Dictionary](/oura/v2/reference/data_dictionary#decoded-values) says how the arguments
-and the events' fields are written.
+and the events' fields are written: among other things, integers of 64 bits or more are decimal
+text.
 Add it when you want to read Midnight blocks; leave it out when you want them raw.
 
 :::caution[Requires a custom build]
@@ -166,7 +167,7 @@ in block order, and the runtime events in the order the chain recorded them:
         "index": 0,
         "pallet": "Timestamp",
         "call": "set",
-        "args": { "now": 1794420840000 },
+        "args": { "now": "1794420840000" },
         "signed": false,
         "hex": "280501000b4016d1cba101"
       },
@@ -190,7 +191,7 @@ in block order, and the runtime events in the order the chain recorded them:
           "dispatch_info": {
             "class": "Mandatory",
             "pays_fee": "Yes",
-            "weight": { "proof_size": 1493, "ref_time": 181440000 }
+            "weight": { "proof_size": "1493", "ref_time": "181440000" }
           }
         },
         "topics": []

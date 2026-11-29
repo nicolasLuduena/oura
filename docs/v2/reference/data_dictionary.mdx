@@ -138,7 +138,10 @@ are under `"0"`:
 Inside them, each value is written this way:
 
 - bytes, as a list or a fixed array of bytes, are hex;
-- integers of up to 64 bits are numbers, wider ones are text in decimal;
+- integers of up to 32 bits are numbers; 64-bit and wider ones, such as a `u64` amount or
+  timestamp, are text in decimal, since a JSON reader such as JavaScript's `JSON.parse` rounds
+  integers past 2^53. A compact integer goes by the width of its type. Oura's own fields, such as
+  `header.height` or `header.runtime_version`, stay numbers;
 - an optional value is `null` or the value;
 - an enum value without fields is its name, such as `"Mandatory"`; one with fields is an object
   with the name as its only key;
