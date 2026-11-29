@@ -1,0 +1,20 @@
+---
+title: Noop filter
+sidebar:
+  label: Noop
+  order: 13
+---
+
+The `Noop` filter passes every event through unchanged. It does nothing to the records, so it
+is only useful as a placeholder: to keep a `[[filters]]` entry in place while you try a pipeline
+without the filter it stands for, or as the smallest filter to start from when writing a new
+one. It loads under every chain.
+
+## Configuration
+
+```toml title="daemon.toml"
+[[filters]]
+type = "Noop"
+```
+
+This filter takes no additional options.

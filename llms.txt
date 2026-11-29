@@ -14,7 +14,7 @@ The `main` branch and these docs cover v2. Optional integrations may need a buil
 ## Pipeline stages
 
 - [Sources](https://docs.txpipe.io/oura/v2/sources): N2N, N2C, UTxO RPC, Hydra, S3, Mithril, and Midnight JSON-RPC for the Midnight chain
-- [Filters](https://docs.txpipe.io/oura/v2/filters): SplitBlock, ParseCbor, Select, LegacyV1, IntoJson, RollbackBuffer, WorkStats, WasmPlugin, and, for the Midnight chain, ParseBlock, its own SplitBlock, ParseTransaction and its own Select
+- [Filters](https://docs.txpipe.io/oura/v2/filters): on every chain Noop, IntoJson, RollbackBuffer, WorkStats and WasmPlugin; on Cardano SplitBlock, ParseCbor, Select and LegacyV1; on the Midnight chain ParseBlock, its own SplitBlock, ParseTransaction and its own Select
 - [Sinks](https://docs.txpipe.io/oura/v2/sinks): files, stdout, Kafka, RabbitMQ, Redis, ZeroMQ, Elasticsearch, SQL, webhooks and cloud services
 
 ## Reference
