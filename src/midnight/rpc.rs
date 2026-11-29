@@ -14,7 +14,7 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-use super::block::hex_hash;
+use super::block::{hash, hex_hash};
 use super::{Block, Error, Hash, Header};
 
 /// How long the WebSocket handshake may take.
@@ -82,6 +82,18 @@ impl Client {
         }
     }
 
+    /// The hash of the block at `height` on the node's chain, or `None` when
+    /// the node has no block there yet.
+    pub async fn block_hash(&mut self, height: u64) -> Result<Option<Hash>, Error> {
+        let answer = self.call("chain_getBlockHash", json!([height])).await?;
+
+        if answer.is_null() {
+            return Ok(None);
+        }
+
+        hash(&answer).map(Some)
+    }
+
     /// The block with the given hash.
     ///
     /// The header is verified: it must hash to `hash`. The extrinsics are
@@ -104,6 +116,28 @@ impl Client {
                 "asked for block {}, got one that hashes to {}",
                 hex::encode(hash),
                 hex::encode(block.hash())
+            )));
+        }
+
+        Ok(block)
+    }
+
+    /// The block at `height` on the node's chain.
+    ///
+    /// Its header is verified as [`Client::block`] does, and must carry
+    /// `height`.
+    pub async fn block_at(&mut self, height: u64) -> Result<Block, Error> {
+        let hash = self
+            .block_hash(height)
+            .await?
+            .ok_or_else(|| Error::Shape(format!("the node has no block at height {height}")))?;
+
+        let block = self.block(&hash).await?;
+
+        if block.header.number != height {
+            return Err(Error::Shape(format!(
+                "asked for the block at height {height}, got one at height {}",
+                block.header.number
             )));
         }
 

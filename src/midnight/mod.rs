@@ -13,7 +13,7 @@
 mod block;
 mod rpc;
 
-pub use block::{Block, Hash, Header};
+pub use block::{parse_hash, Block, BlockRef, Hash, Header};
 pub use rpc::Client;
 
 #[derive(Debug, thiserror::Error)]
