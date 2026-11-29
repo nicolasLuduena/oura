@@ -181,7 +181,10 @@ impl Worker {
         for ((point, block), next) in points.into_iter().zip(blocks).zip(run) {
             stage
                 .output
-                .send(ChainEvent::Apply(point.clone(), Record::CborBlock(block)).into())
+                .send(
+                    ChainEvent::Apply(point.clone(), cardano::Record::CborBlock(block).into())
+                        .into(),
+                )
                 .await
                 .or_panic()?;
 

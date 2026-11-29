@@ -39,7 +39,7 @@ gasket::impl_splitter!(|_worker: Worker, stage: Stage, unit: ChainEvent| => {
     let mut buffer = Vec::new();
 
     match unit {
-        ChainEvent::Apply(point, Record::CborBlock(cbor)) => {
+        ChainEvent::Apply(point, Record::Cardano(cardano::Record::CborBlock(cbor))) => {
             let mut writer = EventWriter::new(
                 point.clone(),
                 &stage.output,

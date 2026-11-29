@@ -5,7 +5,8 @@ use pallas::ledger::traverse as trv;
 use tracing::error;
 use unicode_truncate::UnicodeTruncateStr;
 
-use crate::{framework::legacy_v1::*, framework::*};
+use crate::framework::cardano::legacy_v1::{self, *};
+use crate::framework::*;
 
 pub struct LogLine {
     prefix: &'static str,
@@ -35,12 +36,12 @@ impl LogLine {
         adahandle_policy: &Option<String>,
     ) -> LogLine {
         match source {
-            Record::OuraV1Event(evt) => LogLine::handle_legacy_v1(
+            Record::Cardano(cardano::Record::OuraV1Event(evt)) => LogLine::handle_legacy_v1(
                 evt,
                 max_width,
                 adahandle_policy.as_deref().unwrap_or_default(),
             ),
-            Record::CborBlock(cbor) => {
+            Record::Cardano(cardano::Record::CborBlock(cbor)) => {
                 let mut log = LogLine::new("BLOCK", Color::Magenta);
                 log.max_width = max_width;
 
@@ -57,7 +58,7 @@ impl LogLine {
 
                 log
             }
-            Record::CborTx(cbor) => {
+            Record::Cardano(cardano::Record::CborTx(cbor)) => {
                 let mut log = LogLine::new("TX", Color::DarkBlue);
                 log.max_width = max_width;
 
@@ -71,7 +72,7 @@ impl LogLine {
 
                 log
             }
-            Record::ParsedBlock(block) => {
+            Record::Cardano(cardano::Record::ParsedBlock(block)) => {
                 let mut log = LogLine::new("BLOCK", Color::Magenta);
                 log.max_width = max_width;
 
@@ -84,7 +85,7 @@ impl LogLine {
 
                 log
             }
-            Record::ParsedTx(tx) => {
+            Record::Cardano(cardano::Record::ParsedTx(tx)) => {
                 let mut log = LogLine::new("TX", Color::DarkBlue);
 
                 log.max_width = max_width;

@@ -110,7 +110,10 @@ impl Worker {
 
                 debug!(slot, %hash, "chain sync roll forward");
 
-                let evt = ChainEvent::Apply(point.clone(), Record::CborBlock(cbor.to_vec()));
+                let evt = ChainEvent::Apply(
+                    point.clone(),
+                    cardano::Record::CborBlock(cbor.to_vec()).into(),
+                );
 
                 stage.output.send(evt.into()).await.or_panic()?;
 

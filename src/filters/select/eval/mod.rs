@@ -6,6 +6,7 @@ use pallas::interop::utxorpc::spec::cardano::{
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+use crate::framework::cardano::{ParsedBlock, ParsedTx};
 use crate::framework::*;
 
 mod address;
@@ -653,8 +654,8 @@ fn eval_block(block: &ParsedBlock, predicate: &Predicate) -> MatchOutcome {
 
 pub fn eval(record: &Record, predicate: &Predicate) -> MatchOutcome {
     match record {
-        Record::ParsedTx(x) => eval_tx(x, predicate),
-        Record::ParsedBlock(x) => eval_block(x, predicate),
+        Record::Cardano(cardano::Record::ParsedTx(x)) => eval_tx(x, predicate),
+        Record::Cardano(cardano::Record::ParsedBlock(x)) => eval_block(x, predicate),
         _ => {
             warn!("The select filter is valid only with ParsedTx & ParsedBlock records");
             MatchOutcome::Uncertain

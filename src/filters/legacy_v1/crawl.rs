@@ -2,7 +2,7 @@ use gasket::framework::{AsWorkError, WorkerError};
 use pallas::ledger::primitives::babbage::DatumOption;
 use pallas::ledger::traverse::{MultiEraBlock, MultiEraInput, MultiEraOutput, MultiEraTx};
 
-use crate::framework::legacy_v1::*;
+use crate::framework::cardano::legacy_v1::*;
 use crate::framework::Error as OuraError;
 use crate::framework::Point;
 
