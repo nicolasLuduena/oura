@@ -3,7 +3,8 @@
 //! Midnight is a Substrate chain. A node serves its blocks over a JSON-RPC API
 //! on a WebSocket. This module knows that API, the shape of a block, and how
 //! to read a block's extrinsics and runtime events with the runtime
-//! metadata, and nothing about Oura's pipeline: no stages, chain events or
+//! metadata, how to read a Midnight transaction with the Midnight ledger
+//! (`ledger`), and nothing about Oura's pipeline: no stages, chain events or
 //! records. The pipeline side lives in `sources::json_rpc`,
 //! `filters::midnight` and `framework::midnight`.
 //!
@@ -15,6 +16,7 @@
 
 mod block;
 mod bounds;
+pub mod ledger;
 mod metadata;
 mod network;
 mod rpc;

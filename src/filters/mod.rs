@@ -38,6 +38,9 @@ pub enum Bootstrapper {
     /// Midnight's `SplitBlock`. Cardano's is [`Bootstrapper::SplitBlock`].
     #[cfg(feature = "midnight")]
     MidnightSplitBlock(midnight::split_block::Stage),
+
+    #[cfg(feature = "midnight")]
+    ParseTransaction(midnight::parse_transaction::Stage),
 }
 
 impl Bootstrapper {
@@ -60,6 +63,9 @@ impl Bootstrapper {
 
             #[cfg(feature = "midnight")]
             Bootstrapper::MidnightSplitBlock(p) => &mut p.input,
+
+            #[cfg(feature = "midnight")]
+            Bootstrapper::ParseTransaction(p) => &mut p.input,
         }
     }
 
@@ -82,6 +88,9 @@ impl Bootstrapper {
 
             #[cfg(feature = "midnight")]
             Bootstrapper::MidnightSplitBlock(p) => &mut p.output,
+
+            #[cfg(feature = "midnight")]
+            Bootstrapper::ParseTransaction(p) => &mut p.output,
         }
     }
 
@@ -104,6 +113,9 @@ impl Bootstrapper {
 
             #[cfg(feature = "midnight")]
             Bootstrapper::MidnightSplitBlock(x) => gasket::runtime::spawn_stage(x, policy),
+
+            #[cfg(feature = "midnight")]
+            Bootstrapper::ParseTransaction(x) => gasket::runtime::spawn_stage(x, policy),
         }
     }
 }

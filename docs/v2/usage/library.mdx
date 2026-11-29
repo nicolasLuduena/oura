@@ -108,11 +108,16 @@ The Midnight kinds live in `oura::framework::midnight`:
 | `midnight::Record::RawBlock` | a block as the chain stores it, with the runtime version that built it and its runtime events as SCALE bytes |
 | `midnight::Record::Metadata` | the runtime metadata of one runtime version, which raw blocks are read with |
 | `midnight::Record::ParsedBlock` | a block read with that metadata: its header fields, each extrinsic's call and its runtime events |
+| `midnight::Record::RawTransaction` | a Midnight transaction as its block holds it, from `SplitBlock` |
+| `midnight::Record::Transaction` | a Midnight transaction read with the Midnight ledger, from `ParseTransaction` |
 
 In a parsed block, each `midnight::Extrinsic` has its `call` as a `Result`: the
 `midnight::Call` it makes, or, for an extrinsic the metadata could not read, why not. The
 block's `events` is a `Result` too: its `midnight::Event`s, each with its `midnight::Phase`, or
-why they could not be read.
+why they could not be read. A transaction's `details` is a `Result` too: a
+`midnight::ledger::Transaction`, the same for every ledger version, or why the transaction could
+not be read. To read a transaction's bytes yourself, outside a pipeline, call
+`oura::midnight::ledger::read`.
 
 A stage that reads Cardano data matches on the kind it needs:
 

@@ -11,12 +11,14 @@ use super::{into_json, noop, rollback_buffer, work_stats, Bootstrapper};
 use super::wasm_plugin;
 
 pub mod parse_block;
+pub mod parse_transaction;
 pub mod split_block;
 
 /// One of Midnight's own filters.
 pub enum Config {
     ParseBlock(parse_block::Config),
     SplitBlock(split_block::Config),
+    ParseTransaction(parse_transaction::Config),
 }
 
 impl Config {
@@ -25,6 +27,7 @@ impl Config {
         match self {
             Config::ParseBlock(_) => "ParseBlock",
             Config::SplitBlock(_) => "SplitBlock",
+            Config::ParseTransaction(_) => "ParseTransaction",
         }
     }
 
@@ -32,6 +35,7 @@ impl Config {
         match self {
             Config::ParseBlock(c) => Ok(Bootstrapper::ParseBlock(c.bootstrapper(ctx)?)),
             Config::SplitBlock(c) => Ok(Bootstrapper::MidnightSplitBlock(c.bootstrapper(ctx)?)),
+            Config::ParseTransaction(c) => Ok(Bootstrapper::ParseTransaction(c.bootstrapper(ctx)?)),
         }
     }
 }
@@ -55,6 +59,7 @@ pub enum Listed {
 
     ParseBlock(parse_block::Config),
     SplitBlock(split_block::Config),
+    ParseTransaction(parse_transaction::Config),
 }
 
 impl From<Listed> for super::Config {
@@ -72,6 +77,7 @@ impl From<Listed> for super::Config {
 
             Listed::ParseBlock(c) => Any::Midnight(Config::ParseBlock(c)),
             Listed::SplitBlock(c) => Any::Midnight(Config::SplitBlock(c)),
+            Listed::ParseTransaction(c) => Any::Midnight(Config::ParseTransaction(c)),
         }
     }
 }

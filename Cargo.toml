@@ -20,8 +20,10 @@ zeromq = ["zmq"]
 u5c = ["utxorpc", "futures"]
 mithril = ["mithril-client"]
 hydra = ["tungstenite", "tokio-tungstenite", "futures-util", "bytes"]
-# Follow a Midnight node over its JSON-RPC API, on ws:// or wss://, and read its
-# blocks with the runtime metadata
+# Follow a Midnight node over its JSON-RPC API, on ws:// or wss://, read its
+# blocks with the runtime metadata, and read its transactions with the Midnight
+# ledger. Built and tested on Linux only: CI checks every other feature on
+# Windows and macOS.
 midnight = [
     "tokio-tungstenite",
     "tokio-tungstenite/rustls-tls-webpki-roots",
@@ -30,6 +32,17 @@ midnight = [
     "scale-info",
     "scale-value",
     "parity-scale-codec",
+    "dep:midnight-base-crypto",
+    "dep:midnight-coin-structure",
+    "dep:midnight-ledger-v9",
+    "dep:midnight-onchain-runtime",
+    "dep:midnight-onchain-state",
+    "dep:midnight-onchain-vm",
+    "dep:midnight-serialize",
+    "dep:midnight-storage",
+    "dep:midnight-storage-core",
+    "dep:midnight-transient-crypto",
+    "dep:midnight-zswap",
 ]
 # kafka's only TLS backend is openssl-sys; pull vendored OpenSSL alongside it so
 # `--features kafka` (and `--all-features`) build on targets without a system
@@ -125,6 +138,24 @@ frame-metadata = { version = "23.0.1", optional = true }
 scale-info = { version = "2.11.6", optional = true }
 scale-value = { version = "0.18.2", optional = true, default-features = false }
 parity-scale-codec = { version = "3.7.5", optional = true }
+# The Midnight ledger, to read the transactions inside Midnight blocks. A
+# transaction's bytes are the serialization of these crates' types, so every
+# crate that defines a type a transaction is written with is pinned to the
+# exact version the Midnight node builds Ledger 9 with: another version may read
+# the same bytes differently, or not at all. Oura uses some of them only
+# through midnight-ledger-v9, and lists them here to pin them, with no features
+# of their own. They need Rust 1.95 (through midnight-storage's sysinfo).
+midnight-base-crypto = { version = "=1.1.1", optional = true, default-features = false }
+midnight-coin-structure = { version = "=3.0.1", optional = true }
+midnight-ledger-v9 = { version = "=1.0.1", optional = true, default-features = false }
+midnight-onchain-runtime = { version = "=4.0.1", optional = true, default-features = false }
+midnight-onchain-state = { version = "=4.0.1", optional = true, default-features = false }
+midnight-onchain-vm = { version = "=4.0.1", optional = true, default-features = false }
+midnight-serialize = { version = "=1.2.1", optional = true }
+midnight-storage = { version = "=3.0.0", optional = true }
+midnight-storage-core = { version = "=1.2.3", optional = true, default-features = false }
+midnight-transient-crypto = { version = "=3.0.1", optional = true }
+midnight-zswap = { version = "=9.0.1", optional = true, default-features = false }
 
 [dev-dependencies]
 goldenfile = "1.7.3"

@@ -171,7 +171,115 @@ gives the block's height and hash.
 | `hex` | the transaction as the block holds it: the `midnight_tx` argument of a `Midnight.send_mn_transaction` extrinsic. It starts with the text `midnight:transaction[` and names the ledger version it is in |
 
 The record does not carry the block's runtime events, so a transaction alone does not say
-whether it was applied.
+whether it was applied. The [`ParseTransaction`](/oura/v2/filters/midnight_parse_transaction)
+filter reads it into a [transaction](#transaction).
+
+### Transaction
+
+Made by Midnight's [`ParseTransaction`](/oura/v2/filters/midnight_parse_transaction) filter from
+a raw transaction: what the transaction does, as its bytes say. Its point is its block's point.
+It says what the transaction asks for, not whether the chain applied it. Amounts are decimal
+text, since they can pass 2^53; counts, segment numbers and times are numbers.
+
+```json
+{
+  "extrinsic": 3,
+  "block_time": 1794420840000,
+  "hash": "48ed7dc287694fc23c78ab54ecbbb21a6ccc837275ab9395ebbfe1f0aa300a45",
+  "ledger_version": 9,
+  "kind": "standard",
+  "ttl": 1794422618,
+  "contract_actions": [
+    { "segment": 59864, "parts": ["guaranteed"], "kind": "call", "contract": "68fd36c0f59c3850185ffcf631e885a963f1931093b5497c9b01c0134843b7b7", "entry_point": "submitNative" }
+  ],
+  "unshielded_inputs": [],
+  "unshielded_outputs": [],
+  "shielded_offers": [],
+  "dust_actions": { "spends": 1, "fee_offered_by_spends": "994745061203658", "registrations": 0, "fee_allowed_from_registrations": "0" },
+  "claim": null,
+  "hex": "6d69646e696768743a7472616e73616374696f6e5b7631325d…"
+}
+```
+
+| field | what it is |
+|---|---|
+| `extrinsic` | as in the [raw transaction](#raw-transaction) |
+| `block_time` | as in the [raw transaction](#raw-transaction) |
+| `hash` | the transaction's hash: the one the chain's `Midnight.TxApplied` runtime event gives, and explorers show |
+| `ledger_version` | the Midnight ledger version the transaction is written in, such as `9` |
+| `kind` | `"standard"`, or `"claim_rewards"` for a claim of unshielded rewards, which has no intents, contract actions, coins or Dust spends |
+| `ttl` | when the transaction expires, in seconds since the Unix epoch (`block_time` is in milliseconds): the earliest time to live of its intents. The chain does not take it in a block after then. `null` for a claim |
+| `contract_actions` | the contract actions of its intents, in segment order, each intent's in the order they run (see below) |
+| `unshielded_inputs` | the unshielded coins it spends, in segment order, each intent's guaranteed ones first (see below) |
+| `unshielded_outputs` | the unshielded coins it creates, in the same order (see below) |
+| `shielded_offers` | how many shielded coins it touches, per shielded offer: the guaranteed offer first, then the fallible ones in segment order (see below). Shielded coins are encrypted for their owners, so only their counts are given |
+| `dust_actions` | what its Dust actions say about paying its fees (see below) |
+| `claim` | for a claim: `kind` (`"reward"` for block rewards, `"cardano_bridge"` for Night sent from Cardano), `owner` (the address of who claims) and `value` (the amount claimed, in the smallest unit of Night). `null` for a standard transaction |
+| `hex` | the transaction's bytes, as in the [raw transaction](#raw-transaction) |
+| `error` | only in a transaction the filter could not read: why. All the fields above but `extrinsic`, `block_time` and `hex` are then `null` |
+
+A standard transaction is made of intents, each under a segment number of its own, other than
+0. Each intent has a guaranteed part and a fallible part. The chain applies the guaranteed parts
+of all intents first, together, and the transaction fails if one fails; then each intent's
+fallible part, in segment order, and a fallible part that fails takes back only its own effects.
+So the items below say where they are:
+
+- `segment`: the segment number of the intent the item is in;
+- `part`: `"guaranteed"` or `"fallible"`, the part it runs in.
+
+A contract action:
+
+| field | what it is |
+|---|---|
+| `segment` | the segment of its intent |
+| `parts` | the parts it runs in: a call runs a transcript in each part it has one for, so `["guaranteed"]`, `["fallible"]`, both, or none; a deployment or maintenance update is `["fallible"]` |
+| `kind` | `"call"`, `"deploy"` for a new contract, or `"maintain"` for a change to a contract's verifier keys or maintenance authority |
+| `contract` | the address of the contract called, deployed or maintained: 32 bytes |
+| `entry_point` | the name of the entry point a call calls, such as `"submitNative"`. `null` for a deployment or maintenance update, and for a name that is not text |
+
+An unshielded input, a coin the transaction spends:
+
+| field | what it is |
+|---|---|
+| `segment`, `part` | where it is |
+| `owner` | the address of the coin's owner, 32 bytes: the hash of the key that signs the spend |
+| `token_type` | the coin's token type, 32 bytes |
+| `value` | the coin's value, in the smallest unit of its token, as decimal text |
+| `intent_hash` | the hash of the intent that created the coin |
+| `output_no` | the coin's place among the outputs of that intent |
+
+An unshielded output, a coin the transaction creates:
+
+| field | what it is |
+|---|---|
+| `segment`, `part` | where it is |
+| `owner` | the address the coin goes to, 32 bytes |
+| `token_type` | the coin's token type, 32 bytes |
+| `value` | the coin's value, in the smallest unit of its token, as decimal text |
+
+A shielded offer:
+
+| field | what it is |
+|---|---|
+| `segment` | `0` for the guaranteed offer, which belongs to no intent; the segment it runs in for a fallible one |
+| `part` | `"guaranteed"` or `"fallible"` |
+| `inputs` | how many shielded coins it spends |
+| `outputs` | how many shielded coins it creates |
+| `transients` | how many shielded coins it creates and spends at once |
+
+The Dust actions, with amounts in SPECK, the smallest unit of Dust, as decimal text:
+
+| field | what it is |
+|---|---|
+| `spends` | how many Dust spends it makes |
+| `fee_offered_by_spends` | the Dust its Dust spends offer for the fees: the sum of their `v_fee` |
+| `registrations` | how many Dust registrations it makes |
+| `fee_allowed_from_registrations` | the most Dust its Dust registrations allow the chain to take for the fees, from the Dust their Night has generated: the sum of their `allow_fee_payment` |
+
+The chain takes the fee from what the Dust spends offer first, then from each registration in
+turn, up to what it allows and the Dust its Night has generated. The fee actually charged
+depends on the chain's fee prices at the block, which are in the chain's state and not in the
+transaction, so the record does not give it.
 
 ## Available Events (Legacy V1 Filter)
 

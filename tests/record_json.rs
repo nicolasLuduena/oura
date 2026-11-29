@@ -118,7 +118,9 @@ fn generic_json_json() {
 #[cfg(feature = "midnight")]
 mod midnight_records {
     use super::*;
-    use common::midnight::{parse_block, point, preprod_metadata, PREPROD, PREPROD_VERSION};
+    use common::midnight::{
+        parse_block, point, preprod_metadata, split_block, PREPROD, PREPROD_VERSION,
+    };
     use common::run_stage_on;
     use oura::framework::midnight::RuntimeMetadata;
 
@@ -193,11 +195,54 @@ mod midnight_records {
             other => panic!("expected an applied block, got {other:?}"),
         };
 
-        let split_block =
-            filters::Config::Midnight(filters::midnight::Config::SplitBlock(Default::default()));
-        let txs = run_stage_on(PREPROD, split_block, vec![parsed[0].clone(), undo], Some(2)).await;
+        let txs = run_stage_on(
+            PREPROD,
+            split_block(),
+            vec![parsed[0].clone(), undo],
+            Some(2),
+        )
+        .await;
 
         assert_eq!(txs.len(), 2);
         assert_golden_on(Chain::Midnight, "midnight_raw_transaction.jsonl", txs);
+    }
+
+    /// Block 3379902's one Midnight transaction, read, then the same
+    /// transaction with its last byte cut off, which cannot be read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn midnight_transaction_json() {
+        let events = vec![
+            metadata(preprod_metadata()),
+            ChainEvent::Apply(point(3379902), raw_block(3379902).into()),
+        ];
+
+        let parsed = run_stage_on(PREPROD, parse_block(), events, Some(1)).await;
+
+        let raw = run_stage_on(PREPROD, split_block(), parsed, Some(1)).await;
+
+        let cut = match raw[0].clone() {
+            ChainEvent::Apply(
+                point,
+                Record::Midnight(midnight::Record::RawTransaction(mut tx)),
+            ) => {
+                tx.bytes.pop();
+                ChainEvent::Apply(point, midnight::Record::RawTransaction(tx).into())
+            }
+            other => panic!("expected a raw Midnight transaction, got {other:?}"),
+        };
+
+        let parse_transaction = filters::Config::Midnight(
+            filters::midnight::Config::ParseTransaction(Default::default()),
+        );
+        let txs = run_stage_on(
+            PREPROD,
+            parse_transaction,
+            vec![raw[0].clone(), cut],
+            Some(2),
+        )
+        .await;
+
+        assert_eq!(txs.len(), 2);
+        assert_golden_on(Chain::Midnight, "midnight_transaction.jsonl", txs);
     }
 }
