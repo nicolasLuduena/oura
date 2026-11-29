@@ -108,6 +108,14 @@ memory. Once it is close to the head, it follows the node's new heads.
 From there it sends every block in order. When the node announces a block several blocks past
 the last one sent, the source fetches the blocks in between first.
 
+Only the newest head the node announced counts. The node announces each new best block, so the
+heads that pile up while the source is busy, during a catch-up or while a slow sink holds it
+back, are replaced by the newest one, and the source reaches the blocks before it through its
+parents. A head of a fork the node has left since is never followed once a newer head has come.
+When the node no longer has the block of the head the source takes, as a pruning node does not
+keep the blocks of a fork it left, the source skips that head with a warning and waits for the
+next one.
+
 If the node is not up yet, or the connection drops, the source connects again, as often as the
 [`[retries]` policy](/oura/v2/advanced/retry_policy) allows. After a dropped connection it
 carries on from the last block it sent, so the blocks made while it was away are sent too.
@@ -229,8 +237,10 @@ When the node gives an answer the source cannot use, the source asks again on th
 connection, as often as the [`[retries]` policy](/oura/v2/advanced/retry_policy) allows, and
 then stops the pipeline with the error. Such answers are a block that fails one of the checks
 above, a block, its runtime events or metadata the node cannot give although it knows the
-block's hash (a pruned node, for instance), and a request the node rejects. Asking again starts from the last block sent, so no block is
-skipped or sent twice.
+block's hash (a pruned node, for instance), and a request the node rejects. Asking again starts
+from the last block sent, so no block is skipped or sent twice. Only the block of a head the
+node announced is not asked for again: the node may have left that head's fork, and its next
+head leads on.
 
 ## Output
 

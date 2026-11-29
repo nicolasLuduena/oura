@@ -2,13 +2,18 @@
 //!
 //! Requests and the new-head subscription share the connection. There is one
 //! caller, which sends a request and waits for its answer, so the client
-//! needs no background task: notifications that arrive while it waits for an
-//! answer are kept until the caller asks for the next head.
+//! needs no background task: a head announced while it waits for an answer is
+//! kept until the caller asks for the next head.
+//!
+//! Only the newest head announced is kept. The node announces each new best
+//! block, so a newer head replaces an older one, even of another fork the
+//! node has left since. The caller reaches the blocks in between through the
+//! newest head's parents, so heads that pile up while it is busy, such as
+//! during a long catch-up, cost nothing.
 
-use std::collections::VecDeque;
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -39,8 +44,8 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub struct Client {
     socket: Socket,
     next_id: u64,
-    /// New heads announced by the node and not yet taken, oldest first.
-    heads: VecDeque<Header>,
+    /// The newest head announced by the node and not yet taken.
+    head: Option<Header>,
 }
 
 fn lost(reason: impl std::fmt::Display) -> Error {
@@ -59,7 +64,7 @@ impl Client {
         Ok(Self {
             socket,
             next_id: 1,
-            heads: VecDeque::new(),
+            head: None,
         })
     }
 
@@ -71,10 +76,11 @@ impl Client {
         Ok(())
     }
 
-    /// The next head the node announced, waiting for one if there is none.
+    /// The newest head the node announced and the caller has not taken,
+    /// waiting for one if there is none.
     pub async fn next_head(&mut self) -> Result<Header, Error> {
         loop {
-            if let Some(head) = self.heads.pop_front() {
+            if let Some(head) = self.newest_head()? {
                 return Ok(head);
             }
 
@@ -84,6 +90,17 @@ impl Client {
 
             self.note(&message)?;
         }
+    }
+
+    /// The newest head the node announced and the caller has not taken,
+    /// without waiting: what the node has already sent is read first, so
+    /// that a head still on its way does not hide a newer one behind it.
+    pub fn newest_head(&mut self) -> Result<Option<Header>, Error> {
+        while let Some(message) = self.receive().now_or_never().transpose()? {
+            self.note(&message)?;
+        }
+
+        Ok(self.head.take())
     }
 
     /// The hash of the block at `height` on the node's chain, or `None` when
@@ -104,13 +121,19 @@ impl Client {
     /// trusted from the node; they are not checked against the header's
     /// extrinsics root.
     pub async fn block(&mut self, hash: &Hash) -> Result<Block, Error> {
+        self.block_if_kept(hash)
+            .await?
+            .ok_or_else(|| Error::Shape(format!("the node has no block {}", hex::encode(hash))))
+    }
+
+    /// The block with the given hash, as [`Client::block`] gives it, or
+    /// `None` when the node does not have it: a node that prunes keeps no
+    /// block of a fork it left.
+    pub async fn block_if_kept(&mut self, hash: &Hash) -> Result<Option<Block>, Error> {
         let answer = self.call("chain_getBlock", json!([hex_hash(hash)])).await?;
 
         if answer.is_null() {
-            return Err(Error::Shape(format!(
-                "the node has no block {}",
-                hex::encode(hash)
-            )));
+            return Ok(None);
         }
 
         let block = Block::from_json(&answer)?;
@@ -123,7 +146,7 @@ impl Client {
             )));
         }
 
-        Ok(block)
+        Ok(Some(block))
     }
 
     /// The block at `height` on the node's chain.
@@ -291,7 +314,8 @@ impl Client {
         }
     }
 
-    /// Keep a new head the node announced. Other notifications are not ours.
+    /// Keep a new head the node announced, in place of any older one not
+    /// taken. Other notifications are not ours.
     fn note(&mut self, message: &Value) -> Result<(), Error> {
         if message.get("method").and_then(Value::as_str) != Some(NEW_HEAD) {
             return Ok(());
@@ -301,7 +325,7 @@ impl Client {
             .pointer("/params/result")
             .ok_or_else(|| Error::Shape("a new head without a header".into()))?;
 
-        self.heads.push_back(Header::from_json(header)?);
+        self.head = Some(Header::from_json(header)?);
 
         Ok(())
     }
