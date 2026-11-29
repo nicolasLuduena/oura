@@ -5,6 +5,11 @@ name = "midnight"
 type = "JsonRpc"
 url = "ws://127.0.0.1:9944"
 
+# Start at the node's newest block. To start at the genesis block instead, use
+# type = "Origin". To start right after a given block, give its height and hash:
+#
+# type = "Point"
+# value = [3379900, "643c732bf76f363ea2268357de53f36e547d08c8ee775f6ae30c9551e47c42d6"]
 [intersect]
 type = "Tip"
 

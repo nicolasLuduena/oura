@@ -15,6 +15,13 @@ use super::Error;
 /// A block hash.
 pub type Hash = [u8; 32];
 
+/// A block named by its height and hash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockRef {
+    pub height: u64,
+    pub hash: Hash,
+}
+
 /// A block header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Header {
@@ -65,6 +72,20 @@ impl Header {
     pub fn hash(&self) -> Hash {
         *Hasher::<256>::hash(&self.encode())
     }
+
+    /// The block this header belongs to, by height and hash.
+    pub fn block_ref(&self) -> BlockRef {
+        BlockRef {
+            height: self.number,
+            hash: self.hash(),
+        }
+    }
+
+    /// Whether this header's block is the child of `parent`: it names
+    /// `parent`'s hash as its parent, and it is one block higher.
+    pub fn follows(&self, parent: &BlockRef) -> bool {
+        self.parent_hash == parent.hash && parent.height.checked_add(1) == Some(self.number)
+    }
 }
 
 /// A block: its header and its extrinsics.
@@ -112,6 +133,14 @@ impl Block {
     }
 }
 
+/// A block hash written in hex, with or without `0x` in front, or `None`
+/// when the text is not 32 bytes in hex.
+pub fn parse_hash(text: &str) -> Option<Hash> {
+    let hex = text.strip_prefix("0x").unwrap_or(text);
+
+    hex::decode(hex).ok()?.try_into().ok()
+}
+
 /// A block hash as the node's JSON writes it: hex after `0x`.
 pub(super) fn hex_hash(hash: &Hash) -> String {
     format!("0x{}", hex::encode(hash))
@@ -136,10 +165,12 @@ fn bytes(value: &Value) -> Result<Vec<u8>, Error> {
         .map_err(|error| shape(format!("invalid hex: {error}")))
 }
 
-fn hash(value: &Value) -> Result<Hash, Error> {
-    bytes(value)?
-        .try_into()
-        .map_err(|_| shape(format!("a hash is not 32 bytes: {value}")))
+/// A hash in the node's JSON.
+pub(super) fn hash(value: &Value) -> Result<Hash, Error> {
+    value
+        .as_str()
+        .and_then(parse_hash)
+        .ok_or_else(|| shape(format!("expected a hash, 32 bytes in hex, got {value}")))
 }
 
 /// A block number, which the node renders as hex text.
@@ -190,6 +221,19 @@ mod tests {
             compacted(100000000000000),
             [0x0b, 0x00, 0x40, 0x7a, 0x10, 0xf3, 0x5a]
         );
+    }
+
+    #[test]
+    fn hashes_are_read_from_hex_with_or_without_0x() {
+        let hex = "643c732bf76f363ea2268357de53f36e547d08c8ee775f6ae30c9551e47c42d6";
+        let hash: Hash = hex::decode(hex).unwrap().try_into().unwrap();
+
+        assert_eq!(parse_hash(hex), Some(hash));
+        assert_eq!(parse_hash(&format!("0x{hex}")), Some(hash));
+
+        assert_eq!(parse_hash("abcd"), None, "too short");
+        assert_eq!(parse_hash(&"zz".repeat(32)), None, "not hex");
+        assert_eq!(parse_hash(&format!("0x0x{hex}")), None, "0x twice");
     }
 
     #[test]

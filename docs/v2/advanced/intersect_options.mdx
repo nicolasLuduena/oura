@@ -18,6 +18,10 @@ In daemon mode, Oura supports four ways to find its starting point:
 - `Breadcrumbs`: start from a set of points `[[slot, hash], [slot, hash], …]` (useful for
   recovering across possible rollbacks).
 
+On a Midnight chain, a point's number is the block height instead of a slot. See
+[Midnight JSON-RPC](/oura/v2/sources/json_rpc#where-it-starts) for how that source reads each
+strategy.
+
 :::note
 To stop reading at a given point — rather than start — use the
 [Work Stats filter](/oura/v2/filters/work_stats); see [finalize options](/oura/v2/advanced/finalize_options).
