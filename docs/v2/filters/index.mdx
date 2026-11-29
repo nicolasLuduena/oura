@@ -35,6 +35,7 @@ keep only the ones you care about.
 | [Work Stats](/oura/v2/filters/work_stats) | tracks progress and can stop the pipeline at a target | this is how [finalization](/oura/v2/advanced/finalize_options) works in v2 |
 | [Wasm](/oura/v2/filters/wasm) | runs your own plugin compiled to WebAssembly | for custom logic in any WASM language |
 | [Midnight Parse Block](/oura/v2/filters/parse_block) | reads raw Midnight blocks into header fields, extrinsics and runtime events | Midnight only; needs the `midnight` feature |
+| [Midnight Split Block](/oura/v2/filters/midnight_split_block) | breaks a parsed Midnight block into one event per Midnight transaction | Midnight's `SplitBlock`; needs `ParseBlock` before it and the `midnight` feature |
 
 :::tip
 The shape of the `record` each filter produces is documented in the

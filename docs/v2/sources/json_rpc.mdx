@@ -140,6 +140,10 @@ again as often as the [`[retries]` policy](/oura/v2/advanced/retry_policy) allow
 The cursor saves its position every `flush_interval` seconds, so after a restart the source may
 send again the blocks that came after the last save.
 
+With Midnight's [`SplitBlock`](/oura/v2/filters/midnight_split_block#with-a-cursor), only blocks
+that hold a transaction move the cursor, so a restart can resume far behind the head and needs an
+archive node.
+
 ### Catching up
 
 When the start is far behind the node's head, the source reads the blocks in between forward by
@@ -310,10 +314,12 @@ block to go back to.
 The [Data Dictionary](/oura/v2/reference/data_dictionary#midnight-records) describes each
 record. To read the blocks, add the [`ParseBlock`](/oura/v2/filters/parse_block) filter.
 
-The Cardano filters (`SplitBlock`, `ParseCbor`, `Select`, `LegacyV1`) cannot read a Midnight
-block, so under `name = "midnight"` a file that names one does not load. Use
-[`ParseBlock`](/oura/v2/filters/parse_block), the filters that do not look inside a record
-(`Noop`, `IntoJson`, `RollbackBuffer`, `WorkStats` and `WasmPlugin`), and any sink.
+The Cardano filters (`ParseCbor`, `Select`, `LegacyV1`) cannot read a Midnight block, so under
+`name = "midnight"` a file that names one does not load. Use
+[`ParseBlock`](/oura/v2/filters/parse_block), Midnight's own
+[`SplitBlock`](/oura/v2/filters/midnight_split_block), which `type = "SplitBlock"` names under
+`name = "midnight"`, the filters that do not look inside a record (`Noop`, `IntoJson`,
+`RollbackBuffer`, `WorkStats` and `WasmPlugin`), and any sink.
 
 For the filters that do not look inside a record, the metadata record is an `apply` event like
 any other. `RollbackBuffer` holds it with the block before, which keeps it ahead of the block

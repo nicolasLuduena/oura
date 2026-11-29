@@ -1,6 +1,8 @@
 //! The `[chain]` block of `daemon.toml`: which chain a pipeline follows,
 //! which stages may run on it, and what the chain calls a point's number.
 
+mod common;
+
 use std::io::Write;
 
 use oura::daemon::ConfigRoot;
@@ -524,9 +526,9 @@ mod midnight {
         start(config).unwrap();
     }
 
-    /// Each Cardano filter, as a `[[filters]]` entry that loads under Cardano.
-    const CARDANO_FILTERS: [(&str, &str); 4] = [
-        ("SplitBlock", "[[filters]]\ntype = \"SplitBlock\""),
+    /// Each Cardano filter, as a `[[filters]]` entry that loads under Cardano,
+    /// but for `SplitBlock`, which Midnight has too.
+    const CARDANO_FILTERS: [(&str, &str); 3] = [
         ("ParseCbor", "[[filters]]\ntype = \"ParseCbor\""),
         ("LegacyV1", "[[filters]]\ntype = \"LegacyV1\""),
         (
@@ -569,6 +571,60 @@ mod midnight {
                 oura::filters::midnight::Config::ParseBlock(_)
             )]
         ));
+    }
+
+    /// The filter the only `[[filters]]` entry of `toml` builds into, on the
+    /// chain `toml` names.
+    fn built_filter(toml: &str) -> oura::filters::Bootstrapper {
+        let mut config = load(toml);
+        let filter = config.filters.take().unwrap().into_iter().next().unwrap();
+
+        let context = common::context(config.chain.unwrap(), IntersectConfig::Tip);
+
+        match filter.bootstrapper(&context) {
+            Ok(filter) => filter,
+            Err(error) => panic!("the filter does not build: {error:?}"),
+        }
+    }
+
+    #[test]
+    fn split_block_builds_each_chain_s_own_filter() {
+        let split_block = "[[filters]]\ntype = \"SplitBlock\"";
+
+        let cardano = load(&with_filters("cardano", split_block));
+        assert!(matches!(
+            cardano.filters.unwrap().as_slice(),
+            [oura::filters::Config::SplitBlock(_)]
+        ));
+        assert!(matches!(
+            built_filter(&with_filters("cardano", split_block)),
+            oura::filters::Bootstrapper::SplitBlock(_)
+        ));
+
+        let midnight = load(&with_filters("midnight", split_block));
+        assert!(matches!(
+            midnight.filters.unwrap().as_slice(),
+            [oura::filters::Config::Midnight(
+                oura::filters::midnight::Config::SplitBlock(_)
+            )]
+        ));
+        assert!(matches!(
+            built_filter(&with_filters("midnight", split_block)),
+            oura::filters::Bootstrapper::MidnightSplitBlock(_)
+        ));
+    }
+
+    #[test]
+    fn midnight_s_split_block_set_in_code_under_cardano_fails_at_start() {
+        let mut config = load(&with_filters("cardano", ""));
+        config.filters = Some(vec![oura::filters::Config::Midnight(
+            oura::filters::midnight::Config::SplitBlock(Default::default()),
+        )]);
+
+        let message = start_error(config);
+
+        assert!(message.contains("SplitBlock"), "{message}");
+        assert!(message.contains("cardano"), "{message}");
     }
 
     #[test]

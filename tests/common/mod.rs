@@ -133,6 +133,7 @@ pub async fn run_stage_live(
 /// metadata of the runtime that built them.
 #[cfg(feature = "midnight")]
 pub mod midnight {
+    use oura::filters;
     use oura::framework::midnight::{RawBlock, RuntimeMetadata};
     use oura::framework::*;
     use oura::midnight::Network;
@@ -144,6 +145,11 @@ pub mod midnight {
     /// The chain settings of Midnight preprod, the network of the fixture
     /// blocks.
     pub const PREPROD: ChainConfig = ChainConfig::Midnight(midnight::ChainConfig(Network::Preprod));
+
+    /// The settings of Midnight's `ParseBlock` filter.
+    pub fn parse_block() -> filters::Config {
+        filters::Config::Midnight(filters::midnight::Config::ParseBlock(Default::default()))
+    }
 
     /// Bytes from hex, with or without `0x`.
     pub fn unhex(text: &str) -> Vec<u8> {
