@@ -30,7 +30,9 @@ impl LogLine {
         }
     }
 
+    #[cfg_attr(not(feature = "midnight"), allow(unused_variables))]
     pub fn handle(
+        point: &Point,
         source: &Record,
         max_width: Option<usize>,
         adahandle_policy: &Option<String>,
@@ -95,7 +97,24 @@ impl LogLine {
                 log
             }
             #[cfg(feature = "midnight")]
-            Record::Midnight(midnight::Record::RawBlock(block)) => {
+            Record::Midnight(record) => LogLine::handle_midnight(point, record, max_width),
+            Record::GenericJson(_json) => {
+                todo!("GenericJson not implemented yet")
+            }
+        }
+    }
+
+    /// The line of a Midnight record at `point`: the height of its block,
+    /// and what it holds, with any control character escaped, as text in
+    /// it can come from the node.
+    #[cfg(feature = "midnight")]
+    fn handle_midnight(
+        point: &Point,
+        source: &midnight::Record,
+        max_width: Option<usize>,
+    ) -> LogLine {
+        let mut log = match source {
+            midnight::Record::RawBlock(block) => {
                 let mut log = LogLine::new("BLOCK", Color::Magenta);
                 log.max_width = max_width;
                 log.content = format!(
@@ -106,8 +125,7 @@ impl LogLine {
 
                 log
             }
-            #[cfg(feature = "midnight")]
-            Record::Midnight(midnight::Record::Metadata(metadata)) => {
+            midnight::Record::Metadata(metadata) => {
                 let mut log = LogLine::new("METADATA", Color::DarkMagenta);
                 log.max_width = max_width;
                 log.content = format!(
@@ -118,8 +136,7 @@ impl LogLine {
 
                 log
             }
-            #[cfg(feature = "midnight")]
-            Record::Midnight(midnight::Record::ParsedBlock(block)) => {
+            midnight::Record::ParsedBlock(block) => {
                 let mut log = LogLine::new("BLOCK", Color::Magenta);
                 log.max_width = max_width;
                 log.content = format!(
@@ -130,8 +147,7 @@ impl LogLine {
 
                 log
             }
-            #[cfg(feature = "midnight")]
-            Record::Midnight(midnight::Record::RawTransaction(tx)) => {
+            midnight::Record::RawTransaction(tx) => {
                 let mut log = LogLine::new("TX", Color::DarkBlue);
                 log.max_width = max_width;
                 log.content = format!(
@@ -142,8 +158,7 @@ impl LogLine {
 
                 log
             }
-            #[cfg(feature = "midnight")]
-            Record::Midnight(midnight::Record::Transaction(tx)) => {
+            midnight::Record::Transaction(tx) => {
                 let mut log = LogLine::new("TX", Color::DarkBlue);
                 log.max_width = max_width;
                 log.content = match &tx.details {
@@ -161,8 +176,7 @@ impl LogLine {
 
                 log
             }
-            #[cfg(feature = "midnight")]
-            Record::Midnight(midnight::Record::ContractEvent(record)) => {
+            midnight::Record::ContractEvent(record) => {
                 let event = record.event();
                 let action = record.action();
                 let mut log = LogLine::new("EVENT", Color::DarkCyan);
@@ -187,10 +201,16 @@ impl LogLine {
 
                 log
             }
-            Record::GenericJson(_json) => {
-                todo!("GenericJson not implemented yet")
-            }
-        }
+        };
+
+        log.block_num = match (source, point) {
+            (midnight::Record::ParsedBlock(block), _) => Some(block.header.height),
+            (_, Point::Specific(height, _)) => Some(*height),
+            (_, Point::Origin) => None,
+        };
+        log.content = escape_control(&log.content);
+
+        log
     }
 
     pub fn reset(chain: Chain, point: Point) -> LogLine {
@@ -529,6 +549,18 @@ impl LogLine {
     }
 }
 
+/// `text`, with each control character, such as the escape that starts a
+/// terminal's escape sequences, written as its escape, as in `\u{1b}`.
+#[cfg(feature = "midnight")]
+fn escape_control(text: &str) -> String {
+    text.chars()
+        .map(|c| match c.is_control() {
+            true => c.escape_unicode().to_string(),
+            false => c.to_string(),
+        })
+        .collect()
+}
+
 impl Display for LogLine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         format!(
@@ -572,5 +604,185 @@ impl Display for LogLine {
 
         f.write_str("\n")?;
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "midnight"))]
+mod midnight_tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::framework::midnight::{
+        ledger, Block, Header, RawBlock, RawTransaction, RuntimeMetadata, Transaction,
+    };
+
+    const HEIGHT: u64 = 3379902;
+
+    fn point() -> Point {
+        Point::Specific(HEIGHT, vec![7; 32])
+    }
+
+    fn line(record: midnight::Record) -> LogLine {
+        LogLine::handle(&point(), &record.into(), None, &None)
+    }
+
+    /// A transaction whose one call, to `entry_point`, logs one event.
+    fn details(entry_point: &str) -> Arc<ledger::Transaction> {
+        Arc::new(ledger::Transaction {
+            hash: [9; 32],
+            ledger_version: 9,
+            kind: ledger::Kind::Standard,
+            ttl: None,
+            contract_actions: vec![ledger::ContractAction {
+                segment: 1,
+                parts: vec![ledger::Part::Guaranteed],
+                kind: ledger::ActionKind::Call,
+                contract: [5; 32],
+                entry_point: Some(entry_point.into()),
+                unreadable_logs: Some(0),
+            }],
+            unshielded_inputs: vec![],
+            unshielded_outputs: vec![],
+            shielded_offers: vec![],
+            dust_actions: Default::default(),
+            contract_events: ledger::ContractEvents::Read(vec![ledger::ContractEvent {
+                action: 0,
+                part: ledger::Part::Guaranteed,
+                version: 1,
+                event_type: ledger::EventType::Misc,
+                data: b"Transfer".to_vec(),
+            }]),
+        })
+    }
+
+    fn transaction(details: Result<Arc<ledger::Transaction>, String>) -> Transaction {
+        Transaction {
+            extrinsic: 2,
+            block_time: Some(1000),
+            details,
+            bytes: vec![1, 2, 3],
+        }
+    }
+
+    /// One record of each Midnight kind, at the block of height `HEIGHT`.
+    fn records() -> Vec<midnight::Record> {
+        let read = transaction(Ok(details("go")));
+        let event = read.contract_events().remove(0);
+
+        vec![
+            midnight::Record::Metadata(RuntimeMetadata {
+                runtime_version: 1,
+                bytes: vec![1],
+            }),
+            midnight::Record::RawBlock(RawBlock {
+                runtime_version: 1,
+                bytes: vec![1],
+                events: vec![],
+            }),
+            midnight::Record::ParsedBlock(Block {
+                header: Header {
+                    height: HEIGHT,
+                    hash: [1; 32],
+                    parent_hash: [2; 32],
+                    state_root: [3; 32],
+                    extrinsics_root: [4; 32],
+                    runtime_version: 1,
+                },
+                extrinsics: vec![],
+                events: Ok(vec![]),
+            }),
+            midnight::Record::RawTransaction(RawTransaction {
+                extrinsic: 2,
+                block_time: Some(1000),
+                bytes: vec![1, 2, 3],
+            }),
+            midnight::Record::Transaction(read),
+            midnight::Record::Transaction(transaction(Err("it is cut short".into()))),
+            midnight::Record::ContractEvent(event),
+        ]
+    }
+
+    #[test]
+    fn each_midnight_record_shows_the_height_of_its_block() {
+        for record in records() {
+            let kind = format!("{record:?}");
+            let log = line(record);
+
+            assert_eq!(log.block_num, Some(HEIGHT), "{kind}");
+            let shown = log.to_string();
+            assert!(shown.contains(&format!("BLOCK:{HEIGHT}")), "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_midnight_record_at_the_origin_shows_no_height() {
+        let record = midnight::Record::RawTransaction(RawTransaction {
+            extrinsic: 2,
+            block_time: None,
+            bytes: vec![],
+        });
+
+        let log = LogLine::handle(&Point::Origin, &record.into(), None, &None);
+
+        assert_eq!(log.block_num, None);
+    }
+
+    #[test]
+    fn control_characters_from_the_node_are_shown_escaped() {
+        // A transaction of a ledger version Oura does not read says why
+        // with the tag its bytes start with, as the node sent them.
+        let error = "Oura does not read this ledger version: \
+                     midnight:transaction[\x1b[2J\x1b[31mv99\x07\r\n]";
+        let unread = line(midnight::Record::Transaction(transaction(
+            Err(error.into()),
+        )));
+
+        assert!(
+            !unread.content.chars().any(char::is_control),
+            "{:?}",
+            unread.content
+        );
+        assert!(
+            unread
+                .content
+                .contains(r"transaction[\u{1b}[2J\u{1b}[31mv99\u{7}\u{d}\u{a}]"),
+            "{}",
+            unread.content
+        );
+
+        // A record built by hand can hold any entry point.
+        let read = transaction(Ok(details("go\x1b[2J")));
+        let event = line(midnight::Record::ContractEvent(
+            read.contract_events().remove(0),
+        ));
+
+        assert!(
+            !event.content.chars().any(char::is_control),
+            "{:?}",
+            event.content
+        );
+        assert!(
+            event.content.contains(r"entry point go\u{1b}[2J"),
+            "{}",
+            event.content
+        );
+    }
+
+    #[test]
+    fn a_contract_event_shows_its_type_name_call_and_transaction() {
+        let read = transaction(Ok(details("go")));
+        let log = line(midnight::Record::ContractEvent(
+            read.contract_events().remove(0),
+        ));
+
+        assert_eq!(log.prefix, "EVENT");
+        assert_eq!(
+            log.content,
+            format!(
+                "misc, name Transfer, contract: {}, entry point go, transaction: {}",
+                hex::encode([5; 32]),
+                hex::encode([9; 32])
+            )
+        );
     }
 }

@@ -64,11 +64,11 @@ impl gasket::framework::Worker<Stage> for Worker {
         let point = unit.point().clone();
 
         let line = match unit {
-            ChainEvent::Apply(_, record) => {
-                LogLine::handle(record, width, &stage.config.adahandle_policy)
+            ChainEvent::Apply(point, record) => {
+                LogLine::handle(point, record, width, &stage.config.adahandle_policy)
             }
-            ChainEvent::Undo(_, record) => {
-                LogLine::handle(record, width, &stage.config.adahandle_policy)
+            ChainEvent::Undo(point, record) => {
+                LogLine::handle(point, record, width, &stage.config.adahandle_policy)
             }
             ChainEvent::Reset(point) => LogLine::reset(stage.chain, point.clone()),
         };
