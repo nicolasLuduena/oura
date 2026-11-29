@@ -273,7 +273,8 @@ pub struct Worker {
     client: Client,
 
     /// A head the source has not reached yet, because it was too far ahead
-    /// to reach in one step. It is taken again before any new head.
+    /// to reach in one step. It is taken again unless the node has announced
+    /// a newer head since, which leads on from it.
     unreached: Option<Header>,
 
     /// A start block older than the highest one, found at start because the
@@ -332,13 +333,41 @@ impl Worker {
     /// the node's head or at the genesis block.
     async fn send_first(&mut self, head: &Header, stage: &mut Stage) -> Result<(), WorkerError> {
         let first = match stage.start {
-            Position::Origin => self.client.block_at(0).await,
-            _ => self.client.block(&head.hash()).await,
+            Position::Origin => self.client.block_at(0).await.map_err(read_failed)?,
+            _ => match self.head_block(head).await? {
+                Some(block) => block,
+                None => return Ok(()),
+            },
         };
 
-        stage
-            .send(&mut self.client, first.map_err(read_failed)?)
+        stage.send(&mut self.client, first).await
+    }
+
+    /// The block of `head`, a head the node announced, or `None` when the
+    /// node no longer has it.
+    ///
+    /// The node may have left the head's fork since it announced it, and a
+    /// node that prunes keeps no block of a fork it left. Such a head leads
+    /// nowhere, so it is skipped with a warning, and the node's next head
+    /// leads on. A block the source needs to go on, such as one it reads by
+    /// height while catching up, is asked for again instead.
+    async fn head_block(&mut self, head: &Header) -> Result<Option<Block>, WorkerError> {
+        let block = self
+            .client
+            .block_if_kept(&head.hash())
             .await
+            .map_err(read_failed)?;
+
+        if block.is_none() {
+            warn!(
+                height = head.number,
+                hash = hex::encode(head.hash()),
+                "the Midnight node no longer has the block of a head it announced, as when it \
+                 left that head's fork; skipping it"
+            );
+        }
+
+        Ok(block)
     }
 }
 
@@ -479,16 +508,23 @@ impl gasket::framework::Worker<Stage> for Worker {
     }
 
     async fn schedule(&mut self, _: &mut Stage) -> Result<WorkSchedule<Header>, WorkerError> {
+        let on_error = |error: NodeError| {
+            warn!(%error, "cannot read a new head from the Midnight node");
+            on_node_error(error)
+        };
+
+        // Only the newest head the node announced counts: the blocks before
+        // it are reached through its parents, or by height when it is far.
+        if let Some(head) = self.client.newest_head().map_err(on_error)? {
+            self.unreached = None;
+            return Ok(WorkSchedule::Unit(head));
+        }
+
         if let Some(head) = self.unreached.take() {
             return Ok(WorkSchedule::Unit(head));
         }
 
-        let head = self
-            .client
-            .next_head()
-            .await
-            .inspect_err(|error| warn!(%error, "cannot read a new head from the Midnight node"))
-            .map_err(on_node_error)?;
+        let head = self.client.next_head().await.map_err(on_error)?;
 
         Ok(WorkSchedule::Unit(head))
     }
@@ -537,7 +573,9 @@ impl gasket::framework::Worker<Stage> for Worker {
             return Ok(());
         }
 
-        let block = self.client.block(&head.hash()).await.map_err(read_failed)?;
+        let Some(block) = self.head_block(head).await? else {
+            return Ok(());
+        };
 
         let Found { after, blocks } = self.rejoin(&stage.trail, block).await?;
 

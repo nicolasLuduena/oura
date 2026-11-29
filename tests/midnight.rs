@@ -253,17 +253,24 @@ struct Session {
     /// After answering this many `chain_getBlock` requests, the node closes
     /// the connection. `None` keeps it open.
     hang_up_after: Option<usize>,
-    /// After answering this many `chain_getBlock` requests, the node
+    /// After answering so many `chain_getBlock` requests, the node
     /// announces these heads too, as new blocks it made meanwhile.
-    later: Option<(usize, Vec<Value>)>,
+    later: Vec<(usize, Vec<Value>)>,
+    /// Heads the node announces one at a time, each once the source has
+    /// asked nothing for [`IDLE`]: once it has dealt with the heads before.
+    when_idle: Vec<Value>,
 }
+
+/// How long the source must ask nothing for the node to take it as idle.
+const IDLE: Duration = Duration::from_millis(100);
 
 impl Session {
     fn open(heads: Vec<Value>) -> Self {
         Self {
             heads,
             hang_up_after: None,
-            later: None,
+            later: vec![],
+            when_idle: vec![],
         }
     }
 
@@ -274,11 +281,14 @@ impl Session {
         }
     }
 
-    fn then_after(self, blocks: usize, heads: Vec<Value>) -> Self {
-        Self {
-            later: Some((blocks, heads)),
-            ..self
-        }
+    fn then_after(mut self, blocks: usize, heads: Vec<Value>) -> Self {
+        self.later.push((blocks, heads));
+        self
+    }
+
+    fn then_when_idle(mut self, heads: Vec<Value>) -> Self {
+        self.when_idle.extend(heads);
+        self
     }
 }
 
@@ -339,12 +349,30 @@ fn serve(listener: TcpListener, blocks: Vec<Value>, sessions: Vec<Session>) -> R
     let log = requests.clone();
 
     tokio::spawn(async move {
-        for session in sessions {
+        for mut session in sessions {
             let (stream, _) = listener.accept().await.unwrap();
             let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
             let mut blocks_answered = 0;
+            let mut subscribed = false;
 
-            while let Some(Ok(Message::Text(text))) = socket.next().await {
+            loop {
+                let next = if subscribed && !session.when_idle.is_empty() {
+                    match tokio::time::timeout(IDLE, socket.next()).await {
+                        Ok(next) => next,
+                        Err(_) => {
+                            let head = session.when_idle.remove(0);
+                            socket.send(new_head(&head)).await.ok();
+                            continue;
+                        }
+                    }
+                } else {
+                    socket.next().await
+                };
+
+                let Some(Ok(Message::Text(text))) = next else {
+                    break;
+                };
+
                 let request: Value = serde_json::from_str(&text).unwrap();
                 log.0.lock().unwrap().push(request.clone());
 
@@ -386,6 +414,8 @@ fn serve(listener: TcpListener, blocks: Vec<Value>, sessions: Vec<Session>) -> R
                 }
 
                 if request["method"] == "chain_subscribeNewHeads" {
+                    subscribed = true;
+
                     for head in &session.heads {
                         socket.send(new_head(head)).await.ok();
                     }
@@ -394,9 +424,9 @@ fn serve(listener: TcpListener, blocks: Vec<Value>, sessions: Vec<Session>) -> R
                 if request["method"] == "chain_getBlock" {
                     blocks_answered += 1;
 
-                    if let Some((_, heads)) = session
+                    for (_, heads) in session
                         .later
-                        .as_ref()
+                        .iter()
                         .filter(|(after, _)| *after == blocks_answered)
                     {
                         for head in heads {
@@ -640,7 +670,8 @@ fn point_at(height: u64) -> Point {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn each_new_head_arrives_as_a_raw_block_in_block_order() {
-    let session = Session::open(heads(&[3379899, 3379900, 3379901, 3379902, 3379903]));
+    let session = Session::open(heads(&[3379899]))
+        .then_when_idle(heads(&[3379900, 3379901, 3379902, 3379903]));
     let url = node(vec![], vec![session]).await;
 
     let events = follow(url, 5).await;
@@ -650,7 +681,7 @@ async fn each_new_head_arrives_as_a_raw_block_in_block_order() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn blocks_between_two_heads_are_filled_in_from_their_parents() {
-    let session = Session::open(heads(&[3379899, 3379903]));
+    let session = Session::open(heads(&[3379899])).then_when_idle(heads(&[3379903]));
     let url = node(vec![], vec![session]).await;
 
     let events = follow(url, 5).await;
@@ -660,7 +691,8 @@ async fn blocks_between_two_heads_are_filled_in_from_their_parents() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_head_that_is_not_past_the_last_block_is_skipped() {
-    let session = Session::open(heads(&[3379900, 3379899, 3379900, 3379901, 3379902]));
+    let session = Session::open(heads(&[3379900]))
+        .then_when_idle(heads(&[3379899, 3379900, 3379901, 3379902]));
     let url = node(vec![], vec![session]).await;
 
     let events = follow(url, 3).await;
@@ -726,7 +758,7 @@ async fn a_low_head_in_a_gap_of_the_saved_points_is_picked_up_once_its_fork_grow
     // no block at height 4 to compare the fork's first block with, so it
     // skips that head. The fork's block at height 6 is past the last block
     // sent, and leads back to the saved point at height 2.
-    let session = Session::open(vec![fork[0].clone(), fork[2].clone()]);
+    let session = Session::open(vec![fork[0].clone()]).then_when_idle(vec![fork[2].clone()]);
     let (url, requests) =
         node_with_requests([chain.clone(), fork.clone()].concat(), vec![session]).await;
 
@@ -758,10 +790,8 @@ async fn a_fork_below_every_block_remembered_stops_the_source() {
     let fork_901 = forked(3379901, fork_900["hash"].as_str().unwrap());
 
     // Started at the head, the source remembers only the block it sent.
-    let mut announced = heads(&[3379899]);
-    announced.push(fork_901.clone());
-
-    let url = node(vec![fork_900, fork_901], vec![Session::open(announced)]).await;
+    let session = Session::open(heads(&[3379899])).then_when_idle(vec![fork_901.clone()]);
+    let url = node(vec![fork_900, fork_901], vec![session]).await;
 
     let (mut output, tether) = start(url, 0);
     let events = take(&mut output, 1).await;
@@ -901,7 +931,7 @@ async fn a_fork_deeper_than_the_rollback_buffer_reaches_the_sink_as_a_reset() {
 async fn after_a_dropped_connection_the_blocks_missed_are_filled_in() {
     // The node drops the connection once it has given the second block.
     let sessions = vec![
-        Session::hanging_up_after(2, heads(&[3379899, 3379900])),
+        Session::hanging_up_after(2, heads(&[3379899])).then_when_idle(heads(&[3379900])),
         Session::open(heads(&[3379903])),
     ];
     let (url, requests) = node_with_requests(vec![], sessions).await;
@@ -1323,7 +1353,7 @@ fn parent_point(height: u64) -> Point {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_metadata_arrives_before_the_first_block_at_the_point_of_its_parent() {
-    let session = Session::open(heads(&[3379899, 3379900]));
+    let session = Session::open(heads(&[3379899])).then_when_idle(heads(&[3379900]));
     let url = node(vec![], vec![session]).await;
 
     let events = follow_all(url, IntersectConfig::Tip, vec![], 3).await;
@@ -1351,7 +1381,7 @@ async fn the_metadata_arrives_before_the_first_block_at_the_point_of_its_parent(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_metadata_is_fetched_once_for_blocks_of_one_runtime_version() {
-    let session = Session::open(heads(&[3379899, 3379903]));
+    let session = Session::open(heads(&[3379899])).then_when_idle(heads(&[3379903]));
     let (url, requests) = node_with_requests(vec![], vec![session]).await;
 
     let events = follow_all(url, IntersectConfig::Tip, vec![], 6).await;
@@ -1616,7 +1646,7 @@ fn events_carried(events: &[ChainEvent]) -> Vec<(u64, Vec<u8>)> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn each_raw_block_carries_its_runtime_events_as_the_node_gives_them() {
-    let session = Session::open(heads(&[3379899, 3379903]));
+    let session = Session::open(heads(&[3379899])).then_when_idle(heads(&[3379903]));
     let (url, requests) = node_with_requests(vec![], vec![session]).await;
 
     let events = follow(url, 5).await;
@@ -1684,4 +1714,57 @@ async fn runtime_events_asked_for_again_are_sent_once_and_in_order() {
     tether.dismiss_stage().ok();
 
     assert_eq!(positions(&events), positions_of(&chain));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn heads_announced_during_a_catch_up_are_followed_from_the_newest_only() {
+    let chain = made_up_chain(120);
+
+    // While the source catches up to block 70, the node announces a block of
+    // a fork it then leaves, and then each block from 71 to 119. A node that
+    // keeps every block still serves the dead fork's block by its hash.
+    let dead = fork_after(&chain[54], 60);
+    let mut announced = vec![dead[5].clone()];
+    announced.extend_from_slice(&chain[71..]);
+
+    let session = Session::open(vec![chain[70].clone()]).then_after(10, announced);
+    let (url, requests) =
+        node_with_requests([chain.clone(), dead.clone()].concat(), vec![session]).await;
+
+    let events = follow_from(url, IntersectConfig::Origin, vec![], 120).await;
+
+    // The newest head leads on: no reset, and each block is read once.
+    assert_eq!(moves(&events), applies(&chain));
+    assert_eq!(requests.count_method("chain_getBlock"), chain.len());
+
+    for block in &dead {
+        assert_eq!(requests.count("chain_getBlock", &block["hash"]), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_head_whose_block_the_node_no_longer_has_is_skipped() {
+    let chain = made_up_chain(60);
+
+    // The node announces the head of a fork during the catch-up, then leaves
+    // the fork and prunes its blocks, so it has no block for that head. Once
+    // asked for it, it announces the head of the chain it went on with.
+    let mut abandoned = fork_after(&chain[57], 59);
+    for block in &mut abandoned {
+        block["unavailable"] = json!(1000);
+    }
+
+    let session = Session::open(vec![chain[55].clone()])
+        .then_after(10, vec![abandoned[1].clone()])
+        .then_after(52, vec![chain[59].clone()]);
+    let url = node([chain.clone(), abandoned].concat(), vec![session]).await;
+
+    // No retries: a step that failed would stop the source.
+    let (mut output, tether) = start_from(url, IntersectConfig::Origin, vec![], 0);
+    let events = take(&mut output, 60).await;
+
+    assert_eq!(moves(&events), applies(&chain));
+    assert_eq!(tether.end_cause(), None, "the source stopped");
+
+    tether.dismiss_stage().ok();
 }
