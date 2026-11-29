@@ -2,14 +2,16 @@
 //!
 //! Midnight is a Substrate chain. A node serves its blocks over a JSON-RPC API
 //! on a WebSocket. This module knows that API, the shape of a block, and how
-//! to read a block's extrinsics with the runtime metadata, and nothing about
-//! Oura's pipeline: no stages, events or records. The pipeline side lives in
-//! `sources::json_rpc`, `filters::midnight` and `framework::midnight`.
+//! to read a block's extrinsics and runtime events with the runtime
+//! metadata, and nothing about Oura's pipeline: no stages, chain events or
+//! records. The pipeline side lives in `sources::json_rpc`,
+//! `filters::midnight` and `framework::midnight`.
 //!
 //! What is checked: each block's header is rebuilt from the node's answer and
 //! must hash to the block hash asked for, so the header, and with it the
 //! chain of parents, is verified. The extrinsics are not checked against the
-//! header's extrinsics root: they are trusted from the node.
+//! header's extrinsics root, nor the runtime events against its state root:
+//! they are trusted from the node.
 
 mod block;
 mod bounds;
@@ -18,7 +20,7 @@ mod rpc;
 mod trail;
 
 pub use block::{parse_hash, Block, BlockRef, Hash, Header};
-pub use metadata::{Call, Extrinsic, Metadata};
+pub use metadata::{Call, Event, Extrinsic, Metadata, Phase};
 pub use rpc::Client;
 pub use trail::{
     find_start, rejoin, Found, Place, Rejoin, RejoinError, StartOnNode, Step, TooDeep, Trail,

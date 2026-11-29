@@ -13,7 +13,9 @@ mod common;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::midnight::{preprod_block, preprod_blocks, preprod_metadata, PREPROD_VERSION};
+use common::midnight::{
+    preprod_block, preprod_blocks, preprod_events, preprod_metadata, PREPROD_VERSION,
+};
 use common::{context, policy};
 use futures_util::{SinkExt, StreamExt};
 use gasket::messaging::tokio::connect_ports;
@@ -31,6 +33,21 @@ fn metadata_of(version: u32) -> Vec<u8> {
         PREPROD_VERSION => preprod_metadata(),
         other => format!("the metadata of runtime version {other}").into_bytes(),
     }
+}
+
+/// The storage key of `System.Events`, where a block's state holds its
+/// runtime events: twox128("System") then twox128("Events").
+const EVENTS_KEY: &str = "0x26aa394eea5630e07c48ae0c9558cef780d41e5e16056765bc8461851072c9d7";
+
+/// An error answer to `request`.
+fn error_answer(request: &Value, code: i64, message: &str) -> Message {
+    let error = json!({
+        "jsonrpc": "2.0",
+        "id": request["id"],
+        "error": { "code": code, "message": message }
+    });
+
+    Message::text(error.to_string())
 }
 
 /// How long to wait for each block from the source.
@@ -176,6 +193,21 @@ fn answer(blocks: &[Value], request: &Value, answered: usize) -> Message {
             .iter()
             .find(|block| block["hash"] == request["params"][0])
             .map_or(Value::Null, |block| block["chain_getBlock"].clone()),
+        // A block without `events` holds none in its state, as made-up
+        // blocks do: the node gives null for the storage key.
+        "state_getStorage" => {
+            if request["params"][0] != EVENTS_KEY {
+                return error_answer(request, -32602, "a storage key the node does not serve");
+            }
+
+            match blocks
+                .iter()
+                .find(|block| block["hash"] == request["params"][1])
+            {
+                Some(block) => block.get("events").cloned().unwrap_or_default(),
+                None => return error_answer(request, 4003, "Unknown block"),
+            }
+        }
         "chain_getBlockHash" => {
             let at_height = || {
                 blocks
@@ -193,15 +225,7 @@ fn answer(blocks: &[Value], request: &Value, answered: usize) -> Message {
                 .or_else(|| at_height().next())
                 .map_or(Value::Null, |block| block["hash"].clone())
         }
-        _ => {
-            let error = json!({
-                "jsonrpc": "2.0",
-                "id": request["id"],
-                "error": { "code": -32601, "message": "Method not found" }
-            });
-
-            return Message::text(error.to_string());
-        }
+        _ => return error_answer(request, -32601, "Method not found"),
     };
 
     let answer = json!({ "jsonrpc": "2.0", "id": request["id"], "result": result });
@@ -285,6 +309,18 @@ impl Requests {
             .collect()
     }
 
+    /// How many times the node was asked for the runtime events of the
+    /// block with `hash`.
+    fn count_events(&self, hash: &Value) -> usize {
+        let requests = self.0.lock().unwrap();
+
+        requests
+            .iter()
+            .filter(|request| request["method"] == "state_getStorage")
+            .filter(|request| request["params"] == json!([EVENTS_KEY, hash]))
+            .count()
+    }
+
     /// How many times the node was asked `method`.
     fn count_method(&self, method: &str) -> usize {
         let requests = self.0.lock().unwrap();
@@ -323,9 +359,25 @@ fn serve(listener: TcpListener, blocks: Vec<Value>, sessions: Vec<Session>) -> R
                         log.count("chain_getBlock", &request["params"][0]) as u64 <= times
                     });
 
+                // A block marked `events_unavailable` has its events refused,
+                // as by a node that pruned its state, for the first that many
+                // `state_getStorage` requests.
+                let events_unavailable = blocks
+                    .iter()
+                    .filter(|_| request["method"] == "state_getStorage")
+                    .find(|block| block["hash"] == request["params"][1])
+                    .and_then(|block| block["events_unavailable"].as_u64())
+                    .is_some_and(|times| log.count_events(&request["params"][1]) as u64 <= times);
+
                 if unavailable {
                     let null = json!({ "jsonrpc": "2.0", "id": request["id"], "result": null });
                     socket.send(Message::text(null.to_string())).await.ok();
+                } else if events_unavailable {
+                    let message = format!("State already discarded for {}", request["params"][1]);
+                    socket
+                        .send(error_answer(&request, 4003, &message))
+                        .await
+                        .ok();
                 } else {
                     // The block requests answered before this one.
                     let asked = log.count_method("chain_getBlock");
@@ -1547,4 +1599,89 @@ async fn metadata_of_another_version_than_the_header_names_stops_the_source() {
     assert_eq!(trace(&events), ["metadata 1 at origin", "block 0 v1"]);
     assert_eq!(end, Some(gasket::runtime::EndCause::Errored));
     assert!(!sends_more(&mut output).await, "block 1 was sent");
+}
+
+/// The runtime events each raw block carries, by height.
+fn events_carried(events: &[ChainEvent]) -> Vec<(u64, Vec<u8>)> {
+    events
+        .iter()
+        .map(|event| match event {
+            ChainEvent::Apply(point, Record::Midnight(midnight::Record::RawBlock(block))) => {
+                (point.index(), block.events.clone())
+            }
+            other => panic!("expected a raw Midnight block, got {other:?}"),
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_raw_block_carries_its_runtime_events_as_the_node_gives_them() {
+    let session = Session::open(heads(&[3379899, 3379903]));
+    let (url, requests) = node_with_requests(vec![], vec![session]).await;
+
+    let events = follow(url, 5).await;
+
+    let expected: Vec<_> = (3379899..=3379903)
+        .map(|height| (height, preprod_events(height)))
+        .collect();
+
+    assert_eq!(events_carried(&events), expected);
+
+    // Each block's events are read from its own state, once.
+    for height in 3379899..=3379903 {
+        let hash = preprod_block(height)["hash"].clone();
+        assert_eq!(requests.count_events(&hash), 1, "height {height}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_block_whose_state_holds_no_events_carries_an_empty_list() {
+    // Made-up blocks have no events, so the node gives null for them.
+    let chain = made_up_chain(3);
+    let session = Session::open(vec![chain[2].clone()]);
+    let url = node(chain.clone(), vec![session]).await;
+
+    let events = follow_from(url, IntersectConfig::Origin, vec![], 3).await;
+
+    assert_eq!(
+        events_carried(&events),
+        [(0, vec![0x00]), (1, vec![0x00]), (2, vec![0x00])]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn runtime_events_the_node_cannot_give_stop_the_source_once_retries_run_out() {
+    // A pruned node: it has the block at height 60, but has thrown away the
+    // state its events are in.
+    let mut chain = made_up_chain(200);
+    chain[60]["events_unavailable"] = json!(1000);
+
+    let sessions = reconnecting(20, vec![chain[199].clone()]);
+    let (url, requests) = node_with_requests(chain.clone(), sessions).await;
+
+    let (mut output, tether) = start_from(url, IntersectConfig::Origin, vec![], 3);
+    let events = take(&mut output, 60).await;
+    let end = end_of(&tether).await;
+
+    assert_eq!(positions(&events), positions_of(&chain[..60]));
+    assert_eq!(end, Some(gasket::runtime::EndCause::Errored));
+    assert!(!sends_more(&mut output).await, "a block past 59 was sent");
+    assert_eq!(requests.count_events(&chain[60]["hash"]), 4);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn runtime_events_asked_for_again_are_sent_once_and_in_order() {
+    // The node cannot give the events of the block at height 60 the first
+    // two times it is asked, then gives them.
+    let mut chain = made_up_chain(200);
+    chain[60]["events_unavailable"] = json!(2);
+
+    let session = Session::open(vec![chain[199].clone()]);
+    let url = node(chain.clone(), vec![session]).await;
+
+    let (mut output, tether) = start_from(url, IntersectConfig::Origin, vec![], 3);
+    let events = take(&mut output, 200).await;
+    tether.dismiss_stage().ok();
+
+    assert_eq!(positions(&events), positions_of(&chain));
 }

@@ -103,12 +103,14 @@ The Midnight kinds live in `oura::framework::midnight`:
 
 | kind | what it holds |
 |---|---|
-| `midnight::Record::RawBlock` | a block as the chain stores it, with the runtime version that built it |
+| `midnight::Record::RawBlock` | a block as the chain stores it, with the runtime version that built it and its runtime events as SCALE bytes |
 | `midnight::Record::Metadata` | the runtime metadata of one runtime version, which raw blocks are read with |
-| `midnight::Record::ParsedBlock` | a block read with that metadata: its header fields and each extrinsic's call |
+| `midnight::Record::ParsedBlock` | a block read with that metadata: its header fields, each extrinsic's call and its runtime events |
 
 In a parsed block, each `midnight::Extrinsic` has its `call` as a `Result`: the
-`midnight::Call` it makes, or, for an extrinsic the metadata could not read, why not.
+`midnight::Call` it makes, or, for an extrinsic the metadata could not read, why not. The
+block's `events` is a `Result` too: its `midnight::Event`s, each with its `midnight::Phase`, or
+why they could not be read.
 
 A stage that reads Cardano data matches on the kind it needs:
 
