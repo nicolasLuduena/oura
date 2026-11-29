@@ -42,6 +42,11 @@ impl Stage {
                 .plugin
                 .call("map_json", extism::convert::Json(x))
                 .unwrap(),
+
+            // plugins have no entry point for Midnight records yet, so they
+            // pass through untouched
+            #[cfg(feature = "midnight")]
+            x @ Record::Midnight(_) => return Ok(vec![x]),
         };
 
         let output = match output {

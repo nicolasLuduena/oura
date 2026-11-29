@@ -38,7 +38,8 @@ extra_header_2 = "123"
 Every request says what happened in two headers:
 
 - `x-oura-chainsync-action`: `apply`, `undo` or `reset`.
-- `x-oura-chainsync-point`: `slot,hash`, or `origin`.
+- `x-oura-chainsync-point`: `slot,hash`, or `origin`. On a Midnight chain the number is the
+  block height.
 
 `apply` and `undo` requests carry the event's record as the body. An `undo` means that record
 is no longer on the chain. A `reset` carries the point to go back to:
@@ -46,6 +47,8 @@ is no longer on the chain. A `reset` carries the point to go back to:
 ```json
 { "event": "reset", "point": { "slot": 42, "hash": "abcd" } }
 ```
+
+The point's number is under `slot` on Cardano and under `height` on Midnight.
 
 A consumer that keeps state should discard anything after that point. A reset to the start of
 the chain has `"point": "origin"`.

@@ -27,7 +27,7 @@ Internally, every unit that flows through an Oura v2 pipeline is a `ChainEvent` 
   - `apply`: a block/tx was applied to the chain.
   - `undo`: a block/tx was rolled back.
   - `reset`: the pipeline reset to the given `point` (carries no `record`).
-- `point`: the chain position, with `slot` (number) and `hash` (hex string). The chain origin is represented as a null/empty point.
+- `point`: the chain position, with `slot` (number) and `hash` (hex string). The chain origin is represented as a null/empty point. On a Midnight chain the number is the block `height` instead of `slot`.
 - `record`: the payload. Its shape depends on which filters ran before the sink (see below).
 
 The `record` is one of the following variants, determined by the source and the filters in the pipeline:
@@ -40,6 +40,7 @@ The `record` is one of the following variants, determined by the source and the 
 | Parsed tx    | [ParseCbor](/oura/v2/filters/parse_cbor)     | a [UTxORPC](https://utxorpc.org/cardano) `Tx`.                        |
 | Generic JSON | [Into JSON](/oura/v2/filters/into_json)      | an arbitrary JSON value.                                             |
 | Legacy v1    | [LegacyV1](/oura/v2/filters/legacy_v1)       | a v1-style event (see [Legacy V1 events](/oura/v2/reference/legacy_v1_events)). |
+| Midnight raw block | [Midnight JSON-RPC](/oura/v2/sources/json_rpc) | `{ "hex": "<block-hex>" }` — the SCALE-encoded Midnight block. |
 
 ## Available Events (ParseCbor Filter)
 

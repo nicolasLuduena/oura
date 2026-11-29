@@ -29,7 +29,7 @@ Running from the repository root would scatter relative output and state (`./out
 examples.
 
 Most examples run on the default binary as-is. Only a few target an integration that isn't
-bundled — the `kafka` and `zeromq` sinks, the `mithril` source, and the `WasmPlugin` filter —
+bundled — the `kafka` and `zeromq` sinks, the `mithril` and Midnight sources, and the `WasmPlugin` filter —
 and those need a build with the matching cargo feature. See
 [Install from source](/oura/v2/installation/from_source) for the feature flags, or use a Docker
 image that bundles them.
@@ -49,6 +49,7 @@ before running.
 | [`hydra`](https://github.com/txpipe/oura/tree/main/examples/hydra) | Hydra head source over a WebSocket → Stdout |
 | [`mithril`](https://github.com/txpipe/oura/tree/main/examples/mithril) | Mithril snapshot bootstrap with a `Breadcrumbs` intersect |
 | [`dolos_source`](https://github.com/txpipe/oura/tree/main/examples/dolos_source) | UTxO RPC (U5C) source against a Dolos/Demeter endpoint |
+| [`midnight`](https://github.com/txpipe/oura/tree/main/examples/midnight) | Midnight JSON-RPC source following a Midnight node from its tip → Stdout |
 
 ## Filters & pipelines
 

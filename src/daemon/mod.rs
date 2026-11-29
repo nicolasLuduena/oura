@@ -9,7 +9,13 @@ pub struct MetricsConfig {
     pub address: Option<String>,
 }
 
+/// A whole `daemon.toml`.
+///
+/// `[chain]` is read first, and the `type` of `[source]` is looked up in the
+/// sources of that chain. A name the chain does not have stops the file from
+/// loading.
 #[derive(Deserialize)]
+#[serde(try_from = "FileConfigRoot")]
 pub struct ConfigRoot {
     pub source: sources::Config,
     pub filters: Option<Vec<filters::Config>>,
@@ -19,6 +25,55 @@ pub struct ConfigRoot {
     pub retries: Option<gasket::retries::Policy>,
     pub cursor: Option<cursor::Config>,
     pub metrics: Option<MetricsConfig>,
+}
+
+/// `daemon.toml` as written, before `[source]` is looked up in its chain.
+#[derive(Deserialize)]
+struct FileConfigRoot {
+    source: config::Value,
+    filters: Option<Vec<filters::Config>>,
+    sink: sinks::Config,
+    intersect: IntersectConfig,
+    chain: Option<ChainConfig>,
+    retries: Option<gasket::retries::Policy>,
+    cursor: Option<cursor::Config>,
+    metrics: Option<MetricsConfig>,
+}
+
+impl TryFrom<FileConfigRoot> for ConfigRoot {
+    type Error = String;
+
+    fn try_from(file: FileConfigRoot) -> Result<Self, Self::Error> {
+        let chain = file
+            .chain
+            .as_ref()
+            .map_or(Chain::Cardano, ChainConfig::chain);
+
+        Ok(ConfigRoot {
+            source: read_source(chain, file.source)?,
+            filters: file.filters,
+            sink: file.sink,
+            intersect: file.intersect,
+            chain: file.chain,
+            retries: file.retries,
+            cursor: file.cursor,
+            metrics: file.metrics,
+        })
+    }
+}
+
+/// Reads `[source]` from the sources of `chain`.
+fn read_source(chain: Chain, source: config::Value) -> Result<sources::Config, String> {
+    let read = match chain {
+        Chain::Cardano => source.try_deserialize::<sources::Config>(),
+
+        #[cfg(feature = "midnight")]
+        Chain::Midnight => source
+            .try_deserialize::<sources::midnight::Config>()
+            .map(sources::Config::Midnight),
+    };
+
+    read.map_err(|error| format!("[source] on the {chain} chain: {error}"))
 }
 
 impl ConfigRoot {

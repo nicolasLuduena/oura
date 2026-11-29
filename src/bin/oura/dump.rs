@@ -2,7 +2,7 @@ use clap::{Parser, ValueEnum};
 use oura::{
     daemon::{run_daemon, ConfigRoot},
     filters,
-    framework::{ChainConfig, Error, IntersectConfig},
+    framework::{cardano, ChainConfig, Error, IntersectConfig},
     sinks, sources,
 };
 use tracing::{info, Level};
@@ -123,10 +123,10 @@ enum Chain {
 impl From<Chain> for ChainConfig {
     fn from(value: Chain) -> Self {
         match value {
-            Chain::Mainnet => ChainConfig::Mainnet,
-            Chain::Testnet => ChainConfig::Testnet,
-            Chain::PreProd => ChainConfig::PreProd,
-            Chain::Preview => ChainConfig::Preview,
+            Chain::Mainnet => ChainConfig::Cardano(cardano::ChainConfig::Mainnet),
+            Chain::Testnet => ChainConfig::Cardano(cardano::ChainConfig::Testnet),
+            Chain::PreProd => ChainConfig::Cardano(cardano::ChainConfig::PreProd),
+            Chain::Preview => ChainConfig::Cardano(cardano::ChainConfig::Preview),
         }
     }
 }

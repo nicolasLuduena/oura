@@ -29,11 +29,34 @@ The [`examples/lib`](https://github.com/txpipe/oura/tree/main/examples/lib) proj
 complete custom pipeline — a custom filter plus a custom sink that persists events into SQLite
 — along with the dependencies it uses. Its README covers the `sqlx-cli` setup.
 
+## Chains and sources
+
+A pipeline follows one chain, set by `Context::chain`: `ChainConfig::Cardano(..)` with a
+Cardano network, or `ChainConfig::Midnight` with the `midnight` feature. The Cardano sources
+are the variants of `sources::Config`, such as `sources::Config::N2N(..)`. Another chain's
+sources sit under that chain's variant:
+
+```rust
+use oura::sources;
+
+let source = sources::Config::Midnight(sources::midnight::Config::JsonRpc(
+    sources::json_rpc::Config {
+        url: "ws://127.0.0.1:9944".to_string(),
+    },
+));
+```
+
+A source set in code for a chain other than the context's refuses to start. When Oura reads
+a `daemon.toml`, `daemon::ConfigRoot` reads `[chain]` first and looks the source's `type` up
+among that chain's sources. Deserializing a `sources::Config` on its own reads a Cardano
+source.
+
 ## Positions in the chain
 
 Every event carries a `Point` from `oura::framework`. A point is either `Point::Origin`, the
 start of the chain, or `Point::Specific(number, id)`, a block named by its number and its id
-bytes. On Cardano the number is the slot and the id is the block hash.
+bytes. On Cardano the number is the slot and the id is the block hash. On Midnight the number
+is the block height and the id is the block hash.
 
 Read a point with `index()` and `id()`. They return `0` and an empty slice for the origin.
 

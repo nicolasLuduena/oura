@@ -40,7 +40,8 @@ reset_template = "DELETE FROM events WHERE slot > {{point.slot}}"
 Each template is rendered with the following context:
 
 - `point`: the chain point. For a specific point, an object with `slot` (number) and `hash`
-  (hex string); for the chain origin, `null`.
+  (hex string); for the chain origin, `null`. On a Midnight chain the number's key is
+  `height` instead of `slot`, so templates use `{{point.height}}`.
 - `record`: the event payload. `null` for `reset` events. For other events its shape depends
   on the filters before it (raw CBOR hex, a parsed transaction, a legacy v1 event, …) — see
   the [Data Dictionary](/oura/v2/reference/data_dictionary).

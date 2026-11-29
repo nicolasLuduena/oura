@@ -70,7 +70,7 @@ impl gasket::framework::Worker<Stage> for Worker {
             ChainEvent::Undo(_, record) => {
                 LogLine::handle(record, width, &stage.config.adahandle_policy)
             }
-            ChainEvent::Reset(point) => LogLine::reset(point.clone()),
+            ChainEvent::Reset(point) => LogLine::reset(stage.chain, point.clone()),
         };
 
         self.throttle.wait_turn();
@@ -87,6 +87,7 @@ impl gasket::framework::Worker<Stage> for Worker {
 #[stage(name = "filter", unit = "ChainEvent", worker = "Worker")]
 pub struct Stage {
     config: Config,
+    chain: Chain,
 
     pub cursor: SinkCursorPort,
     pub input: MapperInputPort,
@@ -106,9 +107,10 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn bootstrapper(self, _: &Context) -> Result<Stage, Error> {
+    pub fn bootstrapper(self, ctx: &Context) -> Result<Stage, Error> {
         let stage = Stage {
             config: self,
+            chain: ctx.chain.chain(),
             ops_count: Default::default(),
             latest_block: Default::default(),
             input: Default::default(),

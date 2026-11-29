@@ -9,6 +9,7 @@ use super::common::web::{build_headers_map, APP_USER_AGENT};
 fn build_request(
     client: &reqwest::Client,
     url: &str,
+    chain: Chain,
     unit: &ChainEvent,
 ) -> Result<reqwest::Request, reqwest::Error> {
     let point = unit.point();
@@ -25,13 +26,7 @@ fn build_request(
             "reset",
             serde_json::json!({
                 "event": "reset",
-                "point": match point {
-                    Point::Origin => serde_json::Value::from("origin"),
-                    point => serde_json::json!({
-                        "slot": point.index(),
-                        "hash": hex::encode(point.id()),
-                    }),
-                },
+                "point": chain.point_json(point),
             }),
         ),
     };
@@ -79,7 +74,8 @@ impl gasket::framework::Worker<Stage> for Worker {
     async fn execute(&mut self, unit: &ChainEvent, stage: &mut Stage) -> Result<(), WorkerError> {
         let point = unit.point().clone();
 
-        let request = build_request(&self.client, &stage.config.url, unit).or_panic()?;
+        let request =
+            build_request(&self.client, &stage.config.url, stage.chain, unit).or_panic()?;
 
         self.client
             .execute(request)
@@ -100,6 +96,7 @@ impl gasket::framework::Worker<Stage> for Worker {
 #[stage(name = "sink-webhook", unit = "ChainEvent", worker = "Worker")]
 pub struct Stage {
     config: Config,
+    chain: Chain,
 
     pub input: MapperInputPort,
     pub cursor: SinkCursorPort,
@@ -127,9 +124,10 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn bootstrapper(self, _ctx: &Context) -> Result<Stage, Error> {
+    pub fn bootstrapper(self, ctx: &Context) -> Result<Stage, Error> {
         let stage = Stage {
             config: self,
+            chain: ctx.chain.chain(),
             ops_count: Default::default(),
             latest_block: Default::default(),
             input: Default::default(),
@@ -149,8 +147,13 @@ mod tests {
     }
 
     fn request_for(unit: ChainEvent) -> (String, String, serde_json::Value) {
-        let request =
-            build_request(&reqwest::Client::new(), "http://localhost/hook", &unit).unwrap();
+        let request = build_request(
+            &reqwest::Client::new(),
+            "http://localhost/hook",
+            Chain::Cardano,
+            &unit,
+        )
+        .unwrap();
         let header = |name: &str| request.headers()[name].to_str().unwrap().to_owned();
         let body = request.body().unwrap().as_bytes().unwrap();
 

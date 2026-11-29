@@ -1,0 +1,363 @@
+//! The `[chain]` block of `daemon.toml`: which chain a pipeline follows,
+//! which stages may run on it, and what the chain calls a point's number.
+
+use std::io::Write;
+
+use oura::daemon::ConfigRoot;
+use oura::framework::*;
+use oura::sources;
+
+/// Loads a `daemon.toml` with the given text, or gives the loading error.
+fn try_load(toml: &str) -> Result<ConfigRoot, String> {
+    let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
+    file.write_all(toml.as_bytes()).unwrap();
+
+    ConfigRoot::new(&Some(file.path().to_path_buf())).map_err(|error| error.to_string())
+}
+
+/// Loads a `daemon.toml` with the given text.
+fn load(toml: &str) -> ConfigRoot {
+    try_load(toml).unwrap()
+}
+
+/// The error `ConfigRoot::new` gives for a file that should not load.
+fn load_error(toml: &str) -> String {
+    match try_load(toml) {
+        Err(error) => error,
+        Ok(_) => panic!("the file should not load"),
+    }
+}
+
+#[test]
+fn a_chain_without_a_name_is_cardano() {
+    let config = load(
+        r#"
+        [source]
+        type = "N2N"
+        peers = ["localhost:3001"]
+
+        [intersect]
+        type = "Tip"
+
+        [chain]
+        type = "preprod"
+
+        [sink]
+        type = "Stdout"
+        "#,
+    );
+
+    let chain = config.chain.unwrap();
+
+    assert_eq!(chain.chain(), Chain::Cardano);
+    assert!(matches!(
+        chain,
+        ChainConfig::Cardano(cardano::ChainConfig::PreProd)
+    ));
+    assert!(matches!(config.source, sources::Config::N2N(_)));
+}
+
+#[test]
+fn a_missing_chain_block_is_cardano_mainnet() {
+    assert!(matches!(
+        ChainConfig::default(),
+        ChainConfig::Cardano(cardano::ChainConfig::Mainnet)
+    ));
+}
+
+#[test]
+fn a_chain_named_cardano_keeps_its_network() {
+    let config = load(
+        r#"
+        [source]
+        type = "N2N"
+        peers = ["localhost:3001"]
+
+        [intersect]
+        type = "Tip"
+
+        [chain]
+        name = "cardano"
+        type = "preview"
+
+        [sink]
+        type = "Stdout"
+        "#,
+    );
+
+    assert!(matches!(
+        config.chain.unwrap(),
+        ChainConfig::Cardano(cardano::ChainConfig::Preview)
+    ));
+}
+
+#[test]
+fn an_unknown_source_names_the_chain_and_its_sources() {
+    let error = load_error(
+        r#"
+        [source]
+        type = "Bogus"
+
+        [intersect]
+        type = "Tip"
+
+        [sink]
+        type = "Stdout"
+        "#,
+    );
+
+    assert!(error.contains("cardano"), "{error}");
+    assert!(error.contains("Bogus"), "{error}");
+    assert!(error.contains("N2N"), "{error}");
+}
+
+#[test]
+fn a_cardano_point_prints_its_slot() {
+    let point = Point::Specific(42, vec![0xab, 0xcd]);
+
+    assert_eq!(
+        Chain::Cardano.point_json(&point),
+        serde_json::json!({ "slot": 42, "hash": "abcd" })
+    );
+}
+
+#[test]
+fn the_origin_prints_as_origin_on_any_chain() {
+    assert_eq!(
+        ChainEvent::Reset(Point::Origin).into_json(Chain::Cardano),
+        serde_json::json!({ "event": "reset", "point": "origin" })
+    );
+}
+
+#[test]
+fn an_unknown_chain_name_is_refused() {
+    let error = load_error(
+        r#"
+        [chain]
+        name = "bitcoin"
+
+        [source]
+        type = "N2N"
+        peers = ["localhost:3001"]
+
+        [intersect]
+        type = "Tip"
+
+        [sink]
+        type = "Stdout"
+        "#,
+    );
+
+    assert!(error.contains("bitcoin"), "{error}");
+}
+
+#[cfg(not(feature = "midnight"))]
+#[test]
+fn midnight_needs_the_midnight_feature() {
+    let error = load_error(
+        r#"
+        [chain]
+        name = "midnight"
+
+        [source]
+        type = "N2N"
+        peers = ["localhost:3001"]
+
+        [intersect]
+        type = "Tip"
+
+        [sink]
+        type = "Stdout"
+        "#,
+    );
+
+    assert!(error.contains("`midnight` feature"), "{error}");
+}
+
+/// Every example's `daemon.toml` loads. It needs every feature the examples
+/// use, so it runs with `--all-features`.
+#[cfg(all(
+    feature = "aws",
+    feature = "elasticsearch",
+    feature = "gcp",
+    feature = "hydra",
+    feature = "kafka",
+    feature = "midnight",
+    feature = "mithril",
+    feature = "rabbitmq",
+    feature = "redis",
+    feature = "sql",
+    feature = "u5c",
+    feature = "wasm",
+    feature = "zeromq",
+))]
+#[test]
+fn every_example_loads() {
+    let mut loaded = 0;
+
+    for entry in std::fs::read_dir("examples").unwrap() {
+        let path = entry.unwrap().path().join("daemon.toml");
+
+        if path.exists() {
+            if let Err(error) = ConfigRoot::new(&Some(path.clone())) {
+                panic!("{} does not load: {error}", path.display());
+            }
+
+            loaded += 1;
+        }
+    }
+
+    assert!(loaded > 20, "found only {loaded} examples");
+}
+
+#[cfg(feature = "midnight")]
+mod midnight {
+    use super::*;
+    use oura::daemon::run_daemon;
+
+    fn start(config: ConfigRoot) -> Result<(), Error> {
+        run_daemon(config).map(|daemon| daemon.teardown())
+    }
+
+    fn start_error(config: ConfigRoot) -> String {
+        match start(config) {
+            Err(Error::Config(message)) => message,
+            Err(other) => panic!("expected a config error, got {other:?}"),
+            Ok(()) => panic!("expected a config error, but the pipeline started"),
+        }
+    }
+
+    const JSON_RPC_UNDER_MIDNIGHT: &str = r#"
+        [chain]
+        name = "midnight"
+
+        [source]
+        type = "JsonRpc"
+        url = "ws://localhost:9944"
+
+        [intersect]
+        type = "Tip"
+
+        [sink]
+        type = "Stdout"
+        "#;
+
+    #[test]
+    fn a_midnight_point_prints_its_height() {
+        let point = Point::Specific(3379899, vec![0x81, 0xe8]);
+
+        assert_eq!(
+            ChainEvent::Reset(point).into_json(Chain::Midnight),
+            serde_json::json!({
+                "event": "reset",
+                "point": { "height": 3379899, "hash": "81e8" }
+            })
+        );
+    }
+
+    #[test]
+    fn a_chain_named_midnight_loads_with_the_json_rpc_source() {
+        let config = load(JSON_RPC_UNDER_MIDNIGHT);
+
+        assert_eq!(config.chain.unwrap().chain(), Chain::Midnight);
+        assert!(matches!(
+            config.source,
+            sources::Config::Midnight(sources::midnight::Config::JsonRpc(_))
+        ));
+    }
+
+    #[test]
+    fn a_cardano_source_under_midnight_is_refused_when_the_file_loads() {
+        let error = load_error(
+            r#"
+            [chain]
+            name = "midnight"
+
+            [source]
+            type = "N2N"
+            peers = ["localhost:3001"]
+
+            [intersect]
+            type = "Tip"
+
+            [sink]
+            type = "Stdout"
+            "#,
+        );
+
+        assert!(error.contains("midnight"), "{error}");
+        assert!(error.contains("N2N"), "{error}");
+        assert!(error.contains("JsonRpc"), "{error}");
+    }
+
+    #[test]
+    fn the_json_rpc_source_under_cardano_is_refused_when_the_file_loads() {
+        let error = load_error(
+            r#"
+            [source]
+            type = "JsonRpc"
+            url = "ws://localhost:9944"
+
+            [intersect]
+            type = "Tip"
+
+            [sink]
+            type = "Stdout"
+            "#,
+        );
+
+        assert!(error.contains("cardano"), "{error}");
+        assert!(error.contains("JsonRpc"), "{error}");
+        assert!(error.contains("N2N"), "{error}");
+    }
+
+    #[test]
+    fn a_source_set_in_code_for_another_chain_fails_at_start() {
+        let mut config = load(JSON_RPC_UNDER_MIDNIGHT);
+        config.chain = None;
+
+        let message = start_error(config);
+
+        assert!(message.contains("JsonRpc"), "{message}");
+        assert!(message.contains("cardano"), "{message}");
+    }
+
+    #[test]
+    fn a_filter_that_needs_cardano_settings_fails_at_start_under_midnight() {
+        let mut config = load(JSON_RPC_UNDER_MIDNIGHT);
+        config.filters = Some(vec![oura::filters::Config::LegacyV1(Default::default())]);
+
+        let message = start_error(config);
+
+        assert!(message.contains("LegacyV1"), "{message}");
+        assert!(message.contains("midnight"), "{message}");
+    }
+
+    #[cfg(feature = "elasticsearch")]
+    #[test]
+    fn the_elasticsearch_sink_fails_at_start_under_midnight() {
+        let config = load(
+            r#"
+            [chain]
+            name = "midnight"
+
+            [source]
+            type = "JsonRpc"
+            url = "ws://localhost:9944"
+
+            [intersect]
+            type = "Tip"
+
+            [sink]
+            type = "ElasticSearch"
+            url = "http://localhost:9200"
+            index = "oura"
+            "#,
+        );
+
+        let message = start_error(config);
+
+        assert!(message.contains("ElasticSearch"), "{message}");
+        assert!(message.contains("midnight"), "{message}");
+    }
+}

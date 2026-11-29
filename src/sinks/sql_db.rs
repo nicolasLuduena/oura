@@ -8,14 +8,11 @@ pub struct Worker {
     db: sqlx::Pool<sqlx::Any>,
 }
 
-fn hbs_data(point: Point, record: Option<Record>) -> serde_json::Value {
+fn hbs_data(chain: Chain, point: Point, record: Option<Record>) -> serde_json::Value {
     serde_json::json!({
         "point": match &point {
             Point::Origin => serde_json::Value::Null,
-            point => serde_json::json!({
-                "slot": point.index(),
-                "hash": hex::encode(point.id()),
-            }),
+            point => chain.point_json(point),
         },
         "record": serde_json::Value::from(record),
     })
@@ -44,15 +41,15 @@ impl gasket::framework::Worker<Stage> for Worker {
 
         let template = match unit {
             ChainEvent::Apply(p, r) => {
-                let data = hbs_data(p.clone(), Some(r.clone()));
+                let data = hbs_data(stage.chain, p.clone(), Some(r.clone()));
                 stage.templates.render("apply", &data)
             }
             ChainEvent::Undo(p, r) => {
-                let data = hbs_data(p.clone(), Some(r.clone()));
+                let data = hbs_data(stage.chain, p.clone(), Some(r.clone()));
                 stage.templates.render("undo", &data)
             }
             ChainEvent::Reset(p) => {
-                let data = hbs_data(p.clone(), None);
+                let data = hbs_data(stage.chain, p.clone(), None);
                 stage.templates.render("reset", &data)
             }
         };
@@ -74,6 +71,7 @@ impl gasket::framework::Worker<Stage> for Worker {
 #[stage(name = "sql", unit = "ChainEvent", worker = "Worker")]
 pub struct Stage {
     config: Config,
+    chain: Chain,
     templates: handlebars::Handlebars<'static>,
 
     pub input: MapperInputPort,
@@ -96,7 +94,7 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn bootstrapper(self, _ctx: &Context) -> Result<Stage, Error> {
+    pub fn bootstrapper(self, ctx: &Context) -> Result<Stage, Error> {
         sqlx::any::install_default_drivers();
 
         let mut templates = handlebars::Handlebars::new();
@@ -115,6 +113,7 @@ impl Config {
 
         let stage = Stage {
             config: self,
+            chain: ctx.chain.chain(),
             templates,
             ops_count: Default::default(),
             latest_block: Default::default(),

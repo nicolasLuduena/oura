@@ -3,7 +3,6 @@ use std::io::Write;
 
 use gasket::framework::*;
 use serde::Deserialize;
-use serde_json::Value as JsonValue;
 
 use crate::framework::*;
 
@@ -29,7 +28,7 @@ impl gasket::framework::Worker<Stage> for Worker {
 
     async fn execute(&mut self, unit: &ChainEvent, stage: &mut Stage) -> Result<(), WorkerError> {
         let point = unit.point();
-        let json = JsonValue::from(unit.clone());
+        let json = unit.clone().into_json(stage.chain);
 
         self.stdout
             .write_all(json.to_string().as_bytes())
@@ -48,6 +47,8 @@ impl gasket::framework::Worker<Stage> for Worker {
 #[derive(Stage)]
 #[stage(name = "sink-stdout", unit = "ChainEvent", worker = "Worker")]
 pub struct Stage {
+    chain: Chain,
+
     pub input: MapperInputPort,
     pub cursor: SinkCursorPort,
 
@@ -62,8 +63,9 @@ pub struct Stage {
 pub struct Config;
 
 impl Config {
-    pub fn bootstrapper(self, _: &Context) -> Result<Stage, Error> {
+    pub fn bootstrapper(self, ctx: &Context) -> Result<Stage, Error> {
         let stage = Stage {
+            chain: ctx.chain.chain(),
             ops_count: Default::default(),
             latest_block: Default::default(),
             input: Default::default(),
