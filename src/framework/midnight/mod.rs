@@ -1,5 +1,7 @@
 //! Midnight: the settings and records of a Midnight pipeline
 
+use std::sync::Arc;
+
 use serde::{de, Deserialize, Deserializer};
 use serde_json::{json, Map, Value as JsonValue};
 
@@ -133,6 +135,10 @@ pub enum Record {
     /// A Midnight transaction read with the Midnight ledger. The
     /// `ParseTransaction` filter makes these from raw transactions.
     Transaction(Transaction),
+
+    /// An event a contract call of a Midnight transaction logged. The
+    /// `ParseTransaction` filter sends these right after their transaction.
+    ContractEvent(ContractEvent),
 }
 
 /// A Midnight transaction read with the Midnight ledger: what it does, as
@@ -146,10 +152,77 @@ pub struct Transaction {
     pub block_time: Option<u64>,
     /// What the transaction does, or why it could not be read. A transaction
     /// that cannot be read comes with its bytes and why, so that it does not
-    /// stop the pipeline.
-    pub details: Result<ledger::Transaction, String>,
+    /// stop the pipeline. It is shared with the transaction's
+    /// [`ContractEvent`] records, which read their call from it.
+    pub details: Result<Arc<ledger::Transaction>, String>,
     /// The transaction as its block holds it.
     pub bytes: Vec<u8>,
+}
+
+impl Transaction {
+    /// A record for each event the transaction's contract calls log, in
+    /// order. A transaction that could not be read has none, and neither has
+    /// one whose events were not read. Each record shares the transaction's
+    /// details, so it copies none of them.
+    pub fn contract_events(&self) -> Vec<ContractEvent> {
+        let Ok(details) = &self.details else {
+            return vec![];
+        };
+
+        (0..details.contract_events.events().len())
+            .map(|index| ContractEvent {
+                extrinsic: self.extrinsic,
+                block_time: self.block_time,
+                transaction: details.clone(),
+                index,
+            })
+            .collect()
+    }
+}
+
+/// An event a contract call of a Midnight transaction logged, read off the
+/// call's transcript: see [`ledger::ContractEvent`]. The event's point is
+/// the point of its block.
+///
+/// It is made from its transaction, by [`Transaction::contract_events`], and
+/// shares it: the contract, entry point and segment of the call that logged
+/// it are read from the transaction's contract action, not copied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContractEvent {
+    /// The `index` of the extrinsic of the block that carries the
+    /// transaction.
+    pub extrinsic: u32,
+    /// When the block was made, as [`RawTransaction::block_time`] says.
+    pub block_time: Option<u64>,
+    transaction: Arc<ledger::Transaction>,
+    index: usize,
+}
+
+impl ContractEvent {
+    /// The transaction whose call logged the event.
+    pub fn transaction(&self) -> &ledger::Transaction {
+        &self.transaction
+    }
+
+    /// The event's place among the transaction's contract events, from 0.
+    pub fn index(&self) -> usize {
+        self.index
+    }
+
+    /// The event.
+    pub fn event(&self) -> &ledger::ContractEvent {
+        // Made by `Transaction::contract_events`, from the events of the
+        // transaction it shares, which does not change.
+        &self.transaction.contract_events.events()[self.index]
+    }
+
+    /// The call that logged the event, or `None` when the transaction has
+    /// no contract action at the event's `action`, which only a transaction
+    /// built by hand can lack.
+    pub fn action(&self) -> Option<&ledger::ContractAction> {
+        let position = usize::try_from(self.event().action).ok()?;
+        self.transaction.contract_actions.get(position)
+    }
 }
 
 /// A Midnight transaction as its block holds it: the bytes of the
@@ -368,6 +441,7 @@ impl From<ledger::ContractAction> for JsonValue {
             "kind": kind,
             "contract": hex::encode(action.contract),
             "entry_point": action.entry_point,
+            "unreadable_log_count": action.unreadable_logs,
         })
     }
 }
@@ -443,6 +517,16 @@ fn dust_actions_json(dust: &ledger::DustActions) -> JsonValue {
     })
 }
 
+/// How many contract events a transaction has: `null` when they were not
+/// read for what they would cost, and 0 for a Ledger 8 transaction.
+fn contract_event_count(events: &ledger::ContractEvents) -> JsonValue {
+    match events {
+        ledger::ContractEvents::Read(events) => events.len().into(),
+        ledger::ContractEvents::Untyped => 0.into(),
+        ledger::ContractEvents::Refused(_) => JsonValue::Null,
+    }
+}
+
 fn list<T: Clone + Into<JsonValue>>(items: &[T]) -> JsonValue {
     items.iter().cloned().map(Into::into).collect()
 }
@@ -450,12 +534,16 @@ fn list<T: Clone + Into<JsonValue>>(items: &[T]) -> JsonValue {
 /// The fields of a transaction the ledger reads, each with how to write it.
 /// A transaction the ledger could not read has `null` for each.
 #[allow(clippy::type_complexity)]
-const DETAILS: [(&str, fn(&ledger::Transaction) -> JsonValue); 10] = [
+const DETAILS: [(&str, fn(&ledger::Transaction) -> JsonValue); 12] = [
     ("hash", |tx| hex::encode(tx.hash).into()),
     ("ledger_version", |tx| tx.ledger_version.into()),
     ("kind", |tx| kind_name(&tx.kind).into()),
     ("ttl", |tx| tx.ttl.into()),
     ("contract_actions", |tx| list(&tx.contract_actions)),
+    ("contract_event_count", |tx| {
+        contract_event_count(&tx.contract_events)
+    }),
+    ("unreadable_log_count", |tx| tx.unreadable_logs().into()),
     ("unshielded_inputs", |tx| list(&tx.unshielded_inputs)),
     ("unshielded_outputs", |tx| list(&tx.unshielded_outputs)),
     ("shielded_offers", |tx| list(&tx.shielded_offers)),
@@ -465,6 +553,9 @@ const DETAILS: [(&str, fn(&ledger::Transaction) -> JsonValue); 10] = [
 
 /// A transaction that could not be read has `null` for every field the
 /// ledger reads, and says why under `error`. One that could has no `error`.
+/// One whose contract events were not read says why under
+/// `contract_events_error`, as a parsed block says why its events are
+/// missing; one whose events were read has no `contract_events_error`.
 impl From<Transaction> for JsonValue {
     fn from(tx: Transaction) -> Self {
         let mut json = Map::new();
@@ -473,7 +564,11 @@ impl From<Transaction> for JsonValue {
 
         match tx.details {
             Ok(details) => {
-                json.extend(DETAILS.map(|(field, write)| (field.to_string(), write(&details))))
+                json.extend(DETAILS.map(|(field, write)| (field.to_string(), write(&details))));
+
+                if let ledger::ContractEvents::Refused(why) = &details.contract_events {
+                    json.insert("contract_events_error".into(), why.clone().into());
+                }
             }
             Err(error) => {
                 json.extend(DETAILS.map(|(field, _)| (field.to_string(), JsonValue::Null)));
@@ -484,6 +579,32 @@ impl From<Transaction> for JsonValue {
         json.insert("hex".into(), hex::encode(tx.bytes).into());
 
         JsonValue::Object(json)
+    }
+}
+
+/// An event's contract, entry point and segment are its call's. `name` is
+/// the name a `misc` event gives itself, or `null`; `data` is the event's
+/// data in hex, as the ledger keeps it.
+impl From<ContractEvent> for JsonValue {
+    fn from(record: ContractEvent) -> Self {
+        let event = record.event();
+        let action = record.action();
+
+        json!({
+            "extrinsic": record.extrinsic,
+            "block_time": record.block_time,
+            "transaction_hash": hex::encode(record.transaction().hash),
+            "index": record.index(),
+            "contract_action": event.action,
+            "segment": action.map(|action| action.segment),
+            "part": part_name(event.part),
+            "contract": action.map(|action| hex::encode(action.contract)),
+            "entry_point": action.and_then(|action| action.entry_point.as_deref()),
+            "event_type": event.event_type.name(),
+            "version": event.version,
+            "name": event.name(),
+            "data": hex::encode(&event.data),
+        })
     }
 }
 
@@ -506,6 +627,7 @@ impl From<Record> for JsonValue {
                 "hex": hex::encode(x.bytes),
             }),
             Record::Transaction(x) => x.into(),
+            Record::ContractEvent(x) => x.into(),
         }
     }
 }

@@ -19,6 +19,9 @@ use midnight_transient_crypto_v8 as transient_crypto;
 use midnight_zswap_v8 as zswap;
 
 use ledger::structure::UtxoOutput;
+use onchain_runtime::ops::Op;
+use onchain_runtime::state::StateValue;
+use oura::midnight::ledger::ContractEvents;
 use storage::arena::{Sp, TopoSortedNode, TopoSortedNodes};
 use storage::merkle_patricia_trie::Node;
 use storage::storable::SizeAnn;
@@ -51,6 +54,10 @@ const REAL_ITEMS: usize = 4;
 
 /// What the real transaction's one Dust spend offers for the fees.
 const REAL_FEE: u128 = 300000000000001;
+
+/// What the reader counts of the `log` operations that gave no event, for a
+/// call that logs nothing: nothing, as Ledger 8 logs are not read.
+const LOGS_OF_NONE: Option<u32> = None;
 
 /// The real Ledger 8 transaction's bytes.
 fn real_bytes() -> Vec<u8> {
@@ -383,4 +390,42 @@ fn a_transaction_just_under_the_most_storage_nodes_is_decoded_and_one_just_over_
     // The reader refuses the one just over before they decode it.
     let read = read_bytes(&over);
     assert!(refused(&read, TOO_MANY_NODES), "{:?}", read.map(|_| ()));
+}
+
+#[test]
+fn a_ledger_8_call_that_logs_gives_no_event_and_no_count_of_its_logs() {
+    // What a Ledger 9 call logs as an event, in both parts, and a `log` of
+    // nothing pushed.
+    let item = || {
+        let data: Vec<u8> = b"Logged".to_vec();
+        StateValue::Array(vec![cell(1u32), cell(10u8), cell(data)].into())
+    };
+
+    let tx = read(with_calls(vec![call_running(
+        Some(emit(item())),
+        Some([emit(item()), vec![Op::Log]].concat()),
+    )]))
+    .unwrap();
+
+    assert_eq!(tx.contract_events, ContractEvents::Untyped);
+    assert_eq!(tx.unreadable_logs(), None);
+    assert_eq!(tx.contract_actions[0].unreadable_logs, None);
+}
+
+#[test]
+fn transcripts_repeated_past_the_operation_budget_are_refused_by_their_storage_nodes() {
+    // 257 copies of one call, whose transcript runs 4,096 operations, in a
+    // few kilobytes, as the ledger shares what repeats. Ledger 8 logs are
+    // not read, so the operations are not counted, but written out in full
+    // they are more storage nodes than the reader lets the Ledger 8 crates
+    // decode.
+    let program = vec![Op::Noop { n: 0 }; 4096];
+    let calls = repeated(call_running(Some(program), None), 257);
+    let bytes = standard_bytes(with_intent(|intent| intent.actions = calls.clone()));
+    assert!(bytes.len() < 64 * 1024, "{} bytes", bytes.len());
+
+    let (read, took) = timed_read(&bytes);
+
+    assert!(refused(&read, TOO_MANY_NODES), "{:?}", read.map(|_| ()));
+    assert!(took < Duration::from_secs(2), "took {took:?}");
 }

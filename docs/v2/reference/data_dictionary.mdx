@@ -44,6 +44,8 @@ The `record` is one of the following variants, determined by the source and the 
 | Midnight metadata | [Midnight JSON-RPC](/oura/v2/sources/json_rpc) | `{ "runtime_version": <number>, "metadata": "<metadata-hex>" }` — the runtime metadata raw blocks are read with. |
 | Midnight parsed block | [Midnight ParseBlock](/oura/v2/filters/parse_block) | `{ "header": { … }, "extrinsics": [ … ], "events": [ … ] }` — see [Midnight records](#midnight-records). |
 | Midnight raw transaction | [Midnight SplitBlock](/oura/v2/filters/midnight_split_block) | `{ "extrinsic": <number>, "block_time": <number or null>, "hex": "<transaction-hex>" }` — one Midnight transaction, as its block holds it. |
+| Midnight transaction | [Midnight ParseTransaction](/oura/v2/filters/midnight_parse_transaction) | `{ "hash": "<hex>", "contract_actions": [ … ], … }` — one Midnight transaction, read with the Midnight ledger; see [Midnight records](#transaction). |
+| Midnight contract event | [Midnight ParseTransaction](/oura/v2/filters/midnight_parse_transaction) | `{ "contract": "<hex>", "entry_point": "<name>", "event_type": "<type>", "data": "<hex>", … }` — one event a contract emitted, after its transaction; see [Midnight records](#contract-event). |
 
 ## Available Events (ParseCbor Filter)
 
@@ -190,8 +192,10 @@ text, since they can pass 2^53; counts, segment numbers and times are numbers.
   "kind": "standard",
   "ttl": 1794422618,
   "contract_actions": [
-    { "segment": 59864, "parts": ["guaranteed"], "kind": "call", "contract": "68fd36c0f59c3850185ffcf631e885a963f1931093b5497c9b01c0134843b7b7", "entry_point": "submitNative" }
+    { "segment": 59864, "parts": ["guaranteed"], "kind": "call", "contract": "68fd36c0f59c3850185ffcf631e885a963f1931093b5497c9b01c0134843b7b7", "entry_point": "submitNative", "unreadable_log_count": 0 }
   ],
+  "contract_event_count": 1,
+  "unreadable_log_count": 0,
   "unshielded_inputs": [],
   "unshielded_outputs": [],
   "shielded_offers": [],
@@ -206,17 +210,20 @@ text, since they can pass 2^53; counts, segment numbers and times are numbers.
 | `extrinsic` | as in the [raw transaction](#raw-transaction) |
 | `block_time` | as in the [raw transaction](#raw-transaction) |
 | `hash` | the transaction's hash: the one the chain's `Midnight.TxApplied` runtime event gives, and explorers show |
-| `ledger_version` | the Midnight ledger version the transaction is written in: `9`, or `8` for a transaction from before the network's fork to Ledger 9. Every field below means the same for both, and none is left out for Ledger 8 |
+| `ledger_version` | the Midnight ledger version the transaction is written in: `9`, or `8` for a transaction from before the network's fork to Ledger 9. Every field below means the same for both. Contract events as typed records begin with Ledger 9, and Ledger 8 logs are not read, so a Ledger 8 transaction has none, and no `unreadable_log_count` |
 | `kind` | `"standard"`, or `"claim_rewards"` for a claim of unshielded rewards, which has no intents, contract actions, coins or Dust spends |
 | `ttl` | when the transaction expires, in seconds since the Unix epoch (`block_time` is in milliseconds): the earliest time to live of its intents. The chain does not take it in a block after then. `null` for a claim |
 | `contract_actions` | the contract actions of its intents, in segment order, each intent's in the order they run (see below) |
+| `contract_event_count` | how many [contract events](#contract-event) its contract calls emit: the contract event records that follow it. `0` for a Ledger 8 transaction; `null` when its events were not read, as `contract_events_error` says |
+| `unreadable_log_count` | how many `log` operations of its contract calls gave no contract event record: their value could not be read without running the contract, or their event's data is not one run of bytes. The sum of its contract actions' `unreadable_log_count`. Above 0, the chain holds events of it that did not come out. `null` for a Ledger 8 transaction, whose logs are not read, and when its events were not read |
+| `contract_events_error` | only in a transaction whose contract events were not read, as reading them would cost too much: why. No contract event records follow it. See [ParseTransaction](/oura/v2/filters/midnight_parse_transaction#what-it-does) |
 | `unshielded_inputs` | the unshielded coins it spends, in segment order, each intent's guaranteed ones first (see below) |
 | `unshielded_outputs` | the unshielded coins it creates, in the same order (see below) |
 | `shielded_offers` | how many shielded coins it touches, per shielded offer: the guaranteed offer first, then the fallible ones in segment order (see below). Shielded coins are encrypted for their owners, so only their counts are given |
 | `dust_actions` | what its Dust actions say about paying its fees (see below) |
 | `claim` | for a claim: `kind` (`"reward"` for block rewards, `"cardano_bridge"` for Night sent from Cardano), `owner` (the address of who claims) and `value` (the amount claimed, in the smallest unit of Night). `null` for a standard transaction |
 | `hex` | the transaction's bytes, as in the [raw transaction](#raw-transaction) |
-| `error` | only in a transaction the filter could not read: why. All the fields above but `extrinsic`, `block_time` and `hex` are then `null` |
+| `error` | only in a transaction the filter could not read: why. All the fields above but `extrinsic`, `block_time` and `hex` are then `null`, and it has no `contract_events_error` |
 
 A standard transaction is made of intents, each under a segment number of its own, other than
 0. Each intent has a guaranteed part and a fallible part. The chain applies the guaranteed parts
@@ -236,6 +243,7 @@ A contract action:
 | `kind` | `"call"`, `"deploy"` for a new contract, or `"maintain"` for a change to a contract's verifier keys or maintenance authority |
 | `contract` | the address of the contract called, deployed or maintained: 32 bytes |
 | `entry_point` | the name of the entry point a call calls, such as `"submitNative"`. `null` for a deployment or maintenance update, and for a name that is not text |
+| `unreadable_log_count` | how many `log` operations of a call's transcripts gave no contract event record (see [contract events](#contract-event)); `0` for a deployment or maintenance update. `null` when the transaction's `unreadable_log_count` is |
 
 An unshielded input, a coin the transaction spends:
 
@@ -280,6 +288,65 @@ The chain takes the fee from what the Dust spends offer first, then from each re
 turn, up to what it allows and the Dust its Night has generated. The fee actually charged
 depends on the chain's fee prices at the block, which are in the chain's state and not in the
 transaction, so the record does not give it.
+
+### Contract event
+
+Made by Midnight's [`ParseTransaction`](/oura/v2/filters/midnight_parse_transaction) filter, one
+for each event a transaction's contract calls emit, right after the transaction, in the order
+the chain runs them. Its point is its block's point. It carries what a reader needs without the
+transaction: the contract, the entry point, the event and the transaction's hash.
+
+A Midnight node does not keep these events. The filter reads each off the public transcript of
+the contract call, where the contract's `emit` writes the logged value right before its `log`.
+The contract is not run and no chain state is used: the ledger's VM only decodes the value the
+transcript holds. A `log` whose value is not written there cannot be read without running the
+contract, and is counted in the transaction's `unreadable_log_count` instead. See
+[Contract events](/oura/v2/filters/midnight_parse_transaction#contract-events) for how they are
+read, and what that cannot tell.
+
+An event says what a call emitted, not that it took effect: an event of a part of a transaction
+that failed did not happen. Contract events as typed records begin with Ledger 9.
+
+```json
+{
+  "extrinsic": 3,
+  "block_time": 1794420840000,
+  "transaction_hash": "48ed7dc287694fc23c78ab54ecbbb21a6ccc837275ab9395ebbfe1f0aa300a45",
+  "index": 0,
+  "contract_action": 1,
+  "segment": 59864,
+  "part": "guaranteed",
+  "contract": "798e602d58ca65bae159464f43091bd790b3ef23f10abb49d962bc0efeb00c5e",
+  "entry_point": "signBidirectional",
+  "event_type": "misc",
+  "version": 1,
+  "name": "SignBidirectionalEvent",
+  "data": "5369676e4269646972656374696f6e616c4576656e7400000000000000000000014d0e72…"
+}
+```
+
+| field | what it is |
+|---|---|
+| `extrinsic` | as in the [transaction](#transaction) |
+| `block_time` | as in the [transaction](#transaction) |
+| `transaction_hash` | the `hash` of the transaction whose call emitted it |
+| `index` | its place among the transaction's contract events, from 0 |
+| `contract_action` | the place, among the transaction's `contract_actions`, from 0, of the call that emitted it |
+| `segment` | the segment of the call's intent, as in the [contract action](#transaction) |
+| `part` | `"guaranteed"` or `"fallible"`: the part whose transcript emitted it |
+| `contract` | the address of the contract that emitted it: 32 bytes, as in the contract action |
+| `entry_point` | the entry point called, as in the contract action |
+| `event_type` | `"shielded_spend"`, `"shielded_receive"`, `"shielded_mint"`, `"shielded_burn"`, `"unshielded_spend"`, `"unshielded_receive"`, `"unshielded_mint"`, `"unshielded_burn"`, `"paused"`, `"unpaused"` or `"misc"`: the ledger's numbering of event types. Only `"misc"` has been seen on chain so far |
+| `version` | the version of the event's layout, as the contract emitted it. `0` for a logged value that is not laid out as an event, which the ledger takes as a `"misc"` event whose data is the whole value |
+| `name` | for a `"misc"` event of version 1, the name the contract gives it, such as `"SignBidirectionalEvent"`: the first 32 bytes of its data as text, without their trailing zero bytes. `null` for any other event, and for a name that is not text |
+| `data` | the event's data, as the ledger keeps it, in hex: one run of bytes, without its trailing zero bytes |
+
+The data is given as it is, for every type. The ledger numbers the event types, and its VM
+decides what is an event of which type, but neither the ledger nor any published definition
+found says how each type's data is laid out, so the filter does not split it into fields: only
+the contract knows its layout. The one thing read from it is the name of a `misc` event of
+version 1, and that layout is taken from the one real event seen on chain, whose first 32 bytes
+are a readable name, not from a specification.
 
 ## Available Events (Legacy V1 Filter)
 

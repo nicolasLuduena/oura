@@ -110,13 +110,18 @@ The Midnight kinds live in `oura::framework::midnight`:
 | `midnight::Record::ParsedBlock` | a block read with that metadata: its header fields, each extrinsic's call and its runtime events |
 | `midnight::Record::RawTransaction` | a Midnight transaction as its block holds it, from `SplitBlock` |
 | `midnight::Record::Transaction` | a Midnight transaction read with the Midnight ledger, from `ParseTransaction` |
+| `midnight::Record::ContractEvent` | an event a contract call of a Midnight transaction emitted, from `ParseTransaction`, right after its transaction |
 
 In a parsed block, each `midnight::Extrinsic` has its `call` as a `Result`: the
 `midnight::Call` it makes, or, for an extrinsic the metadata could not read, why not. The
 block's `events` is a `Result` too: its `midnight::Event`s, each with its `midnight::Phase`, or
 why they could not be read. A transaction's `details` is a `Result` too: a
-`midnight::ledger::Transaction`, the same for every ledger version, or why the transaction could
-not be read. To read a transaction's bytes yourself, outside a pipeline, call
+`midnight::ledger::Transaction` in an `Arc`, the same for every ledger version, or why the
+transaction could not be read. Its `contract_events` say what its calls log: the
+`midnight::ledger::ContractEvent`s read, which `ParseTransaction` sends as contract event
+records, or why they were not. A contract event record shares its transaction's `Arc`: its
+`event()` is the event, and its `action()` the call that logged it, with the contract and entry
+point. To read a transaction's bytes yourself, outside a pipeline, call
 `oura::midnight::ledger::read`.
 
 A stage that reads Cardano data matches on the kind it needs:

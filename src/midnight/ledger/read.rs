@@ -7,9 +7,12 @@
 //! which this file takes from `super`. The versions' types have the same
 //! names and shape, but are different Rust types, so the same code reads
 //! both. A ledger version whose types differ in shape gets a module of its
-//! own instead.
+//! own instead. What a contract call logs is the one thing the versions
+//! read differently, so each module says in its `LOGGED` how to read what a
+//! `log` logs, or `None` for a version whose logs are not read.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::io;
 
 use midnight_base_crypto::hash::PersistentHashWriter;
@@ -18,18 +21,25 @@ use midnight_serialize::{tagged_deserialize, tagged_serialize, Tagged};
 use super::coin_structure::coin::UserAddress;
 use super::ledger::structure::{
     ClaimKind as LedgerClaimKind, ClaimRewardsTransaction, ContractAction as LedgerAction,
-    ContractDeploy, ProofMarker, StandardTransaction, Transaction as LedgerTransaction,
-    UnshieldedOffer,
+    ContractCall, ContractDeploy, ProofMarker, StandardTransaction,
+    Transaction as LedgerTransaction, UnshieldedOffer,
 };
+use super::onchain_runtime::ops::Op;
+use super::onchain_runtime::result_mode::ResultModeVerify;
+use super::onchain_runtime::state::{AlignedValueChecked, StateValue};
+use super::storage::arena::{ArenaHash, Sp};
+use super::storage::db::DB;
+use super::storage::storage::Array;
 use super::storage::DefaultDB;
 use super::transient_crypto::commitment::PureGeneratorPedersen;
 use super::transient_crypto::proofs::Proof;
 use super::zswap::Offer as LedgerShieldedOffer;
-use super::{Signature, LEDGER_VERSION};
+use super::{Signature, LEDGER_VERSION, LOGGED};
+use crate::midnight::ledger::events::{Log, Logged};
 use crate::midnight::ledger::{
-    entry_point_name, ActionKind, Claim, ClaimKind, ContractAction, DustActions, Kind, Part,
-    ShieldedOffer, Transaction, UnshieldedInput, UnshieldedOutput, MAX_HASHED_BYTES, MAX_ITEMS,
-    MAX_TRANSACTION_SIZE,
+    entry_point_name, ActionKind, Claim, ClaimKind, ContractAction, ContractEvent, ContractEvents,
+    DustActions, Kind, Part, ShieldedOffer, Transaction, UnshieldedInput, UnshieldedOutput,
+    MAX_HASHED_BYTES, MAX_ITEMS, MAX_LOGGED_BYTES, MAX_TRANSACTION_SIZE, MAX_TRANSCRIPT_OPS,
 };
 
 /// A transaction as the chain carries it: signed, proven and bound.
@@ -37,6 +47,11 @@ type Full = LedgerTransaction<Signature, ProofMarker, PureGeneratorPedersen, Def
 type Standard = StandardTransaction<Signature, ProofMarker, PureGeneratorPedersen, DefaultDB>;
 type Offer = UnshieldedOffer<Signature, DefaultDB>;
 type CoinOffer = LedgerShieldedOffer<Proof, DefaultDB>;
+type Call = Sp<ContractCall<ProofMarker, DefaultDB>, DefaultDB>;
+type Operation = Op<ResultModeVerify, DefaultDB>;
+type Program = Array<Operation, DefaultDB>;
+type Value = StateValue<DefaultDB, AlignedValueChecked>;
+type Key = ArenaHash<<DefaultDB as DB>::Hasher>;
 
 /// The tag of a transaction of this ledger version, without `midnight:` in
 /// front and the `:` after.
@@ -151,6 +166,7 @@ fn claim_transaction(
         unshielded_outputs: vec![],
         shielded_offers: vec![],
         dust_actions: DustActions::default(),
+        contract_events: contract_events(&mut Actions::default()),
     }
 }
 
@@ -234,6 +250,8 @@ fn standard_transaction(hash: [u8; 32], standard: &Standard) -> Result<Transacti
     fallible.sort_by_key(|offer| offer.segment);
     shielded_offers.extend(fallible);
 
+    let contract_events = contract_events(&mut actions);
+
     Ok(Transaction {
         hash,
         ledger_version: LEDGER_VERSION,
@@ -244,6 +262,7 @@ fn standard_transaction(hash: [u8; 32], standard: &Standard) -> Result<Transacti
         unshielded_outputs,
         shielded_offers,
         dust_actions,
+        contract_events,
     })
 }
 
@@ -291,6 +310,8 @@ fn unshielded(
 /// The contract actions of a transaction, as they are read.
 struct Actions {
     read: Vec<ContractAction>,
+    /// The calls among them, each with its position in `read`.
+    calls: Vec<(usize, Call)>,
     /// How many more bytes of entry point names the record may copy. Within
     /// [`MAX_ITEMS`] calls, one long name repeated could still make a large
     /// record, and the names of a transaction's distinct calls fit in it.
@@ -304,6 +325,7 @@ impl Default for Actions {
     fn default() -> Self {
         Self {
             read: vec![],
+            calls: vec![],
             name_bytes_left: MAX_TRANSACTION_SIZE,
             hash_bytes_left: MAX_HASHED_BYTES,
         }
@@ -329,10 +351,12 @@ impl Actions {
                             )
                         })?;
 
+                let [guaranteed, fallible] = transcripts(call);
                 let parts = [
-                    (Part::Guaranteed, call.guaranteed_transcript.is_some()),
-                    (Part::Fallible, call.fallible_transcript.is_some()),
+                    (Part::Guaranteed, guaranteed.is_some()),
+                    (Part::Fallible, fallible.is_some()),
                 ];
+                self.calls.push((self.read.len(), call.clone()));
 
                 ContractAction {
                     segment,
@@ -343,6 +367,7 @@ impl Actions {
                     kind: ActionKind::Call,
                     contract: call.address.0 .0,
                     entry_point: entry_point_name(name),
+                    unreadable_logs: Some(0),
                 }
             }
             LedgerAction::Deploy(deploy) => ContractAction {
@@ -351,6 +376,7 @@ impl Actions {
                 kind: ActionKind::Deploy,
                 contract: self.address(deploy)?,
                 entry_point: None,
+                unreadable_logs: Some(0),
             },
             LedgerAction::Maintain(update) => ContractAction {
                 segment,
@@ -358,6 +384,7 @@ impl Actions {
                 kind: ActionKind::Maintain,
                 contract: update.address.0 .0,
                 entry_point: None,
+                unreadable_logs: Some(0),
             },
         };
 
@@ -382,6 +409,172 @@ impl Actions {
 
         Ok(hasher.hasher.finalize().0)
     }
+}
+
+/// The transcripts `call` runs: in its guaranteed part, and in its
+/// fallible part.
+fn transcripts(call: &Call) -> [Option<&Program>; 2] {
+    [&call.guaranteed_transcript, &call.fallible_transcript]
+        .map(|transcript| transcript.as_ref().map(|transcript| &transcript.program))
+}
+
+/// What the calls of `actions` log, as [`LOGGED`] reads it. Each `log`
+/// that gives no event is counted on its call. Events that are not read
+/// leave every call's count `None`.
+fn contract_events(actions: &mut Actions) -> ContractEvents {
+    let Some(logged) = LOGGED else {
+        actions
+            .read
+            .iter_mut()
+            .for_each(|action| action.unreadable_logs = None);
+        return ContractEvents::Untyped;
+    };
+
+    match read_events(actions, logged) {
+        Ok((events, counts)) => {
+            for (position, count) in counts {
+                actions.read[position].unreadable_logs = Some(count);
+            }
+            ContractEvents::Read(events)
+        }
+        Err(why) => {
+            actions
+                .read
+                .iter_mut()
+                .for_each(|action| action.unreadable_logs = None);
+            ContractEvents::Refused(why)
+        }
+    }
+}
+
+/// The events the calls of `actions` log, in the order the chain runs them:
+/// the guaranteed parts' first, then the fallible parts', each in the order
+/// of the calls, with the number of `log` operations of each call, by its
+/// position, that gave no event. Or why they are not read: the transcripts
+/// hold more than [`MAX_TRANSCRIPT_OPS`] operations, counted from their
+/// lengths before any is walked, log more than [`MAX_LOGGED_BYTES`], or
+/// their events name entry points of more than [`MAX_TRANSACTION_SIZE`] in
+/// all.
+///
+/// A value logged many times over is held once in the transaction, as one
+/// `push` operation, so it is read once. An event names its call, not the
+/// call's entry point, so it holds no copy of the name; but each event's
+/// record is written with it, so the names the events would be written
+/// with are bounded too.
+#[allow(clippy::type_complexity)]
+fn read_events(
+    actions: &Actions,
+    logged: fn(&Value) -> Log,
+) -> Result<(Vec<ContractEvent>, BTreeMap<usize, u32>), String> {
+    let ops = actions
+        .calls
+        .iter()
+        .flat_map(|(_, call)| transcripts(call))
+        .flatten()
+        .fold(0usize, |ops, program| ops.saturating_add(program.len()));
+
+    if ops > MAX_TRANSCRIPT_OPS {
+        return Err(format!(
+            "its contract calls' transcripts hold {ops} operations, more than the \
+             {MAX_TRANSCRIPT_OPS} Oura reads"
+        ));
+    }
+
+    let mut events = vec![];
+    let mut counts: BTreeMap<usize, u32> = BTreeMap::new();
+    let mut bytes_left = MAX_LOGGED_BYTES;
+    let mut named_left = MAX_TRANSACTION_SIZE;
+    let mut read: BTreeMap<Key, Log> = BTreeMap::new();
+
+    for (at, part) in [Part::Guaranteed, Part::Fallible].into_iter().enumerate() {
+        for (position, call) in &actions.calls {
+            let Some(program) = transcripts(call)[at] else {
+                continue;
+            };
+            let action = u32::try_from(*position).map_err(|_| "too many contract actions")?;
+            let named = actions.read[*position]
+                .entry_point
+                .as_ref()
+                .map_or(0, String::len);
+            let count = counts.entry(*position).or_default();
+
+            for pushed in logs(program) {
+                let Some((key, value)) = pushed else {
+                    *count = count.saturating_add(1);
+                    continue;
+                };
+
+                let log = read.entry(key).or_insert_with(|| logged(&value));
+
+                bytes_left = bytes_left.checked_sub(log.size).ok_or_else(|| {
+                    format!(
+                        "the values its contract calls log take more than the \
+                         {MAX_LOGGED_BYTES} bytes Oura reads"
+                    )
+                })?;
+
+                match &log.logged {
+                    Logged::Event {
+                        version,
+                        event_type,
+                        data,
+                    } => {
+                        named_left = named_left.checked_sub(named).ok_or_else(|| {
+                            format!(
+                                "its events name entry points of more than \
+                                 {MAX_TRANSACTION_SIZE} bytes in all"
+                            )
+                        })?;
+
+                        events.push(ContractEvent {
+                            action,
+                            part,
+                            version: *version,
+                            event_type: *event_type,
+                            data: data.clone(),
+                        });
+                    }
+                    Logged::NotBytes => *count = count.saturating_add(1),
+                    Logged::Nothing => {}
+                }
+            }
+        }
+    }
+
+    Ok((events, counts))
+}
+
+/// Each `log` of `program`, in order: the value it logs, with the key of
+/// the `push` that pushes it, or `None` when its value cannot be read
+/// without running the program.
+///
+/// A `log` logs the value on top of the VM's stack. The value can be read
+/// when the operation right before the `log` pushes it, and surely runs: no
+/// `branch` or `jmp` before it may skip it, or land on the `log` without it.
+/// A `branch` or `jmp` skips the operations after it, as many as it says,
+/// so an operation surely runs when none before it reaches past it.
+fn logs(program: &Program) -> impl Iterator<Item = Option<(Key, Value)>> + '_ {
+    // The furthest operation a `branch` or `jmp` met so far may skip.
+    let mut reach: Option<u64> = None;
+    let mut pushed = None;
+
+    program.iter().enumerate().filter_map(move |(at, op)| {
+        let at = at as u64;
+        let log = matches!(*op, Op::Log).then(|| pushed.take());
+
+        if let Op::Branch { skip } | Op::Jmp { skip } = *op {
+            let end = at + u64::from(skip);
+            reach = Some(reach.map_or(end, |reach| reach.max(end)));
+        }
+
+        let surely_runs = reach.is_none_or(|reach| at > reach);
+        pushed = match &*op {
+            Op::Push { value, .. } if surely_runs => Some((op.hash(), value.clone())),
+            _ => None,
+        };
+
+        log
+    })
 }
 
 /// Hashes what is written to it, up to the bytes `left`, and fails past

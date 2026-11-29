@@ -1,6 +1,8 @@
 //! Ledger 8 transactions, read with the Ledger 8 crates. Their tag is
 //! `transaction[v9](signature[v1],proof,pedersen-schnorr[v1])`. A network
-//! wrote them until its Ledger 9 fork.
+//! wrote them until its Ledger 9 fork. Contract events as typed records came
+//! with Ledger 9, and the Ledger 8 ledger keeps what a call logs as a value
+//! of no event type, which the reader does not read: see [`LOGGED`].
 //!
 //! The Ledger 8 crates keep what they decode in the same store as the
 //! Ledger 9 crates: both versions of `midnight-storage` are built on the one
@@ -22,17 +24,24 @@
 
 use midnight_coin_structure_v8 as coin_structure;
 use midnight_ledger_v8 as ledger;
+use midnight_onchain_runtime_v8 as onchain_runtime;
 use midnight_serialize::Deserializable;
 use midnight_storage_v8 as storage;
 use midnight_transient_crypto_v8 as transient_crypto;
 use midnight_zswap_v8 as zswap;
 
+use onchain_runtime::state::{AlignedValueChecked, StateValue};
 use storage::arena::TopoSortedNodes;
+use storage::DefaultDB;
 
+use super::events::Log;
 use super::Transaction;
 
 /// The signature of a Ledger 8 transaction: Schnorr only.
 type Signature = midnight_base_crypto::schnorr::Signature;
+
+/// A value a transcript pushes.
+type Pushed = StateValue<DefaultDB, AlignedValueChecked>;
 
 /// The ledger version this module reads.
 const LEDGER_VERSION: u32 = 8;
@@ -66,6 +75,14 @@ pub(super) fn read(bytes: &[u8]) -> Result<Transaction, String> {
     within_written_out_size(bytes)?;
     read::read(bytes)
 }
+
+/// What a `log` logs, in this ledger version: nothing the reader reads.
+///
+/// The Ledger 8 ledger keeps each value a call logs as it is. Contract
+/// events, with a version, a type and a layout for each type, came with
+/// Ledger 9, so the reader gives a Ledger 8 transaction no events, and no
+/// count of the `log` operations that gave none.
+const LOGGED: Option<fn(&Pushed) -> Log> = None;
 
 /// Whether the graph of storage nodes that `bytes` holds after its tag has
 /// at most [`MAX_WRITTEN_OUT_NODES`] nodes written out in full. The node list

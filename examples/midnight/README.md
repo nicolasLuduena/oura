@@ -59,6 +59,15 @@ one it cannot read, such as one of another ledger version, goes on with its `hex
 under `error`. The record says what the
 transaction asks for, not whether the chain applied it.
 
+After each transaction, `ParseTransaction` sends a contract event record for each event the
+transaction's contracts emit, in the order the chain runs them: the `contract`, the
+`entry_point`, the `event_type` (such as `misc`) and its `name`, its `data` in hex, and the
+`transaction_hash` it belongs to. The node keeps no such events: the filter reads each off the
+transaction, where the contract writes the value it emits, without running the contract. A
+logged value the transaction does not hold that way is counted in the transaction's
+`unreadable_log_count`, not guessed. Contract events as typed records begin with Ledger 9, and
+an event says what a call emitted, not that its part of the transaction took effect.
+
 ```mermaid
 flowchart LR
   src[JsonRpc source] --> parse[ParseBlock filter] --> split[SplitBlock filter] --> tx[ParseTransaction filter] --> sink[Stdout sink]
