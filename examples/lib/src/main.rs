@@ -77,7 +77,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let policy = Policy::default();
 
-    let daemon = Daemon(vec![
+    let daemon = Daemon::new(vec![
         source.spawn(policy.clone()),
         filter_parse.spawn(policy.clone()),
         filter_split.spawn(policy.clone()),
@@ -89,8 +89,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     daemon.block();
 
     info!("oura is stopping");
-
-    daemon.teardown();
 
     Ok(())
 }
