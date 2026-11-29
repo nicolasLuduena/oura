@@ -14,7 +14,7 @@ targets = ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-
 # Path that installers should place binaries in
 install-path = "CARGO_HOME"
 # The preferred Rust toolchain to use in CI (rustup toolchain syntax)
-rust-toolchain-version = "1.89"
+rust-toolchain-version = "1.95"
 # Whether to install an updater program
 install-updater = false
 # Don't run the release dry-run on pull requests; only fire on version tags.
