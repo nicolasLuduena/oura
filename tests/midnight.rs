@@ -5,6 +5,10 @@
 //! `tests/midnight/`, plus any blocks a test makes up: blocks of another
 //! fork, or a whole made-up chain from a genesis block. A test can make the
 //! node change fork while the source follows it.
+//!
+//! The last tests run a whole pipeline against the node: a `daemon.toml`
+//! read as `oura daemon` reads it, and the source, filters, sink and cursor
+//! it names, wired as the daemon wires them.
 
 #![cfg(feature = "midnight")]
 
@@ -2038,4 +2042,230 @@ async fn a_head_whose_block_the_node_no_longer_has_is_skipped() {
     assert_eq!(tether.end_cause(), None, "the source stopped");
 
     tether.dismiss_stage().ok();
+}
+
+// A whole pipeline: a `daemon.toml`, read as the daemon reads it, then the
+// source, the filters, the sink and the cursor, wired as `oura daemon` wires
+// them, against the node above.
+
+/// Block 3379902 of another fork: the fixture block's extrinsics and runtime
+/// events, under a header with another state root, so another hash. Its
+/// transaction is the same, as when a fork takes in the transactions of the
+/// blocks it replaces.
+fn block_3379902_again() -> Value {
+    let mut block = preprod_block(3379902);
+    let header = &mut block["chain_getBlock"]["block"]["header"];
+    header["stateRoot"] = json!(format!("0x{}", "33".repeat(32)));
+    let parent = header["parentHash"].as_str().unwrap().to_owned();
+
+    with_parent(block, &parent)
+}
+
+/// The JSON a sink writes for a record of block 3379902, read from its golden
+/// file in `tests/record_json/`: the first line's `record`.
+fn golden_record(file: &str) -> Value {
+    let path = format!("{}/tests/record_json/{file}", env!("CARGO_MANIFEST_DIR"));
+    let text = std::fs::read_to_string(path).unwrap();
+    let first: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+
+    first["record"].clone()
+}
+
+/// What a pipeline left behind: each line its sink wrote, as JSON, and the
+/// points its cursor file saved, newest first.
+struct Ran {
+    out: Vec<Value>,
+    cursor: Vec<(u64, String)>,
+    /// The fork's block 3379902, which the pipeline ended on.
+    again: Value,
+}
+
+/// Runs the daemon on a `daemon.toml` with `extra` after its filters, against
+/// a node that serves the fixture blocks from 3379901, then changes fork:
+/// the new fork leaves after 3379901, takes back 3379902 and 3379903, and
+/// holds block 3379902 again, then two made-up blocks. It waits until the
+/// sink has written `lines` lines and the cursor has saved a point.
+async fn run_pipeline(extra: &str, lines: usize) -> Ran {
+    let again = block_3379902_again();
+    let mut fork = vec![again.clone()];
+    fork.extend(fork_after(&again, 3379904));
+
+    // The node announces the fork's head once the source has dealt with
+    // 3379903.
+    let session =
+        Session::open(heads(&[3379903])).then_when_idle(vec![fork.last().unwrap().clone()]);
+    let (node, requests) = node_with_requests(fork.clone(), vec![session]).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.jsonl");
+    let cursor = dir.path().join("cursor.json");
+
+    let toml = format!(
+        r#"
+[chain]
+name = "midnight"
+type = "preprod"
+
+[source]
+type = "JsonRpc"
+url = "{url}"
+
+[intersect]
+type = "Point"
+value = [3379900, "{start}"]
+
+[[filters]]
+type = "RollbackBuffer"
+min_depth = 2
+
+[[filters]]
+type = "ParseBlock"
+
+[[filters]]
+type = "SplitBlock"
+
+[[filters]]
+type = "ParseTransaction"
+{extra}
+[sink]
+type = "FileRotate"
+output_path = "{out}"
+output_format = "JSONL"
+max_total_files = 1
+max_bytes_per_file = 5_000_000
+
+[cursor]
+type = "File"
+path = "{cursor}"
+flush_interval = 1
+"#,
+        url = node.url,
+        start = hash_at(3379900),
+        out = out.display(),
+        cursor = cursor.display(),
+    );
+    let file = dir.path().join("daemon.toml");
+    std::fs::write(&file, toml).unwrap();
+
+    let config = oura::daemon::ConfigRoot::new(&Some(file)).unwrap();
+    let daemon = oura::daemon::run_daemon(config).unwrap();
+
+    let read_out = || -> Vec<Value> {
+        std::fs::read_to_string(&out)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    let read_cursor = || -> Option<Vec<(u64, String)>> {
+        let text = std::fs::read_to_string(&cursor).ok()?;
+        serde_json::from_str(&text)
+            .ok()
+            .filter(|saved: &Vec<_>| !saved.is_empty())
+    };
+
+    // The sink writes each line before the cursor learns of it, so once the
+    // lines are there and the cursor has saved, the cursor names one of
+    // them.
+    let started = std::time::Instant::now();
+    let cursor = loop {
+        if read_out().len() >= lines {
+            if let Some(saved) = read_cursor() {
+                break saved;
+            }
+        }
+
+        assert_eq!(daemon.stop_reason(), None, "the pipeline stopped");
+        assert!(
+            started.elapsed() < WAIT,
+            "after {WAIT:?}, the sink wrote {:?} and the cursor saved {:?}",
+            read_out(),
+            read_cursor()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let out = read_out();
+
+    // The source read the first fork to its end, then the new one.
+    assert_eq!(
+        requests.count("chain_getBlock", &preprod_block(3379903)["hash"]),
+        1
+    );
+    assert_eq!(
+        requests.count("chain_getBlock", &fork.last().unwrap()["hash"]),
+        1
+    );
+
+    tokio::task::spawn_blocking(move || daemon.teardown())
+        .await
+        .unwrap();
+
+    Ran { out, cursor, again }
+}
+
+/// An `apply` of `record` at the fork's block 3379902, as the sink writes it.
+fn applied_at(again: &Value, record: Value) -> Value {
+    json!({
+        "event": "apply",
+        "point": {
+            "height": 3379902,
+            "hash": again["hash"].as_str().unwrap().trim_start_matches("0x"),
+        },
+        "record": record,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_whole_pipeline_sends_the_transaction_and_its_event_once_through_a_fork() {
+    let ran = run_pipeline("", 2).await;
+
+    // Block 3379902's transaction, then its contract event, each once, and
+    // nothing else: no block, raw transaction or metadata, and no reset.
+    // The fork took back 2 blocks, which the buffer of depth 2 still held,
+    // so it is absorbed: the sink gets the final chain's block 3379902 only.
+    let transaction = golden_record("midnight_transaction.jsonl");
+    let event = golden_record("midnight_contract_event.jsonl");
+
+    assert_eq!(transaction["status"], "applied");
+    assert_eq!(
+        transaction["hash"],
+        "48ed7dc287694fc23c78ab54ecbbb21a6ccc837275ab9395ebbfe1f0aa300a45"
+    );
+    assert_eq!(event["name"], "SignBidirectionalEvent");
+
+    assert_eq!(
+        ran.out,
+        [
+            applied_at(&ran.again, transaction),
+            applied_at(&ran.again, event)
+        ]
+    );
+
+    // The cursor saved the block the sink received.
+    assert_eq!(ran.cursor, [(3379902, hex_of(&ran.again))], "{:?}", ran.out);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_whole_pipeline_with_select_sends_only_the_one_event() {
+    let select = r#"
+[[filters]]
+type = "Select"
+contracts = ["798e602d58ca65bae159464f43091bd790b3ef23f10abb49d962bc0efeb00c5e"]
+events = ["SignBidirectionalEvent"]
+"#;
+
+    let ran = run_pipeline(select, 1).await;
+
+    let event = golden_record("midnight_contract_event.jsonl");
+    assert_eq!(ran.out, [applied_at(&ran.again, event)]);
+    assert_eq!(ran.cursor, [(3379902, hex_of(&ran.again))]);
+}
+
+/// The hash of `block`, as hex without `0x`.
+fn hex_of(block: &Value) -> String {
+    block["hash"]
+        .as_str()
+        .unwrap()
+        .trim_start_matches("0x")
+        .to_owned()
 }
