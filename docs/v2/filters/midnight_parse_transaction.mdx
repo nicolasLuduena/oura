@@ -77,6 +77,10 @@ It sends one record for each one it receives, so it changes nothing for
   Dust actions in all, or entry point names of more than 4 MiB in all. The ledger writes repeated
   items once, so a few kilobytes can stand for millions of them, but no block can hold a
   transaction with that many;
+- a transaction whose deployments come to more than 4 MiB to hash in all. A contract's address
+  is the hash of its deployment, initial state included. Deployments can share one state, which
+  the transaction holds once but each address hashes again, so a transaction under the size cap
+  could otherwise take minutes to read;
 - a Ledger 8 transaction whose parts, written out in full with every repeat, come to more than
   1 Mi storage nodes. The Ledger 8 crates check a list by walking every repeat, so the filter
   counts them before it reads. A transaction that repeats no part takes a byte at least for
