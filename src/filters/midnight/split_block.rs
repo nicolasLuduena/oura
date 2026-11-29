@@ -103,24 +103,17 @@ fn transactions(point: &Point, block: &Block) -> Vec<RawTransaction> {
 /// What the filter sends for `event`: a parsed block's transactions in
 /// place of the block, or the event itself.
 fn split(event: ChainEvent) -> Vec<ChainEvent> {
-    let record = |tx| -> Record { midnight::Record::RawTransaction(tx).into() };
+    let Ok(events) = super::split_each(event, |point, record| {
+        Ok::<_, std::convert::Infallible>(match record {
+            Record::Midnight(midnight::Record::ParsedBlock(block)) => transactions(point, &block)
+                .into_iter()
+                .map(|tx| midnight::Record::RawTransaction(tx).into())
+                .collect(),
+            other => vec![other],
+        })
+    });
 
-    match event {
-        ChainEvent::Apply(point, Record::Midnight(midnight::Record::ParsedBlock(block))) => {
-            transactions(&point, &block)
-                .into_iter()
-                .map(|tx| ChainEvent::Apply(point.clone(), record(tx)))
-                .collect()
-        }
-        ChainEvent::Undo(point, Record::Midnight(midnight::Record::ParsedBlock(block))) => {
-            transactions(&point, &block)
-                .into_iter()
-                .rev()
-                .map(|tx| ChainEvent::Undo(point.clone(), record(tx)))
-                .collect()
-        }
-        other => vec![other],
-    }
+    events
 }
 
 #[derive(Default, Stage)]

@@ -32,7 +32,18 @@ stand-in point.
 `events` is real data: a preprod node's answers to `state_getStorage` for these blocks. Block
 3379902 holds a Midnight transaction, extrinsic 3: its events include two
 `Midnight.ContractCall` and a `Midnight.TxApplied` naming the transaction hash
-`48ed7dc287694fc23c78ab54ecbbb21a6ccc837275ab9395ebbfe1f0aa300a45`. The events of these five
+`48ed7dc287694fc23c78ab54ecbbb21a6ccc837275ab9395ebbfe1f0aa300a45`.
+
+That transaction is a Ledger 9 one, and it emits one contract event: its second call, to
+`signBidirectional` on contract
+`798e602d58ca65bae159464f43091bd790b3ef23f10abb49d962bc0efeb00c5e`, logs a Misc event of
+version 1 named `SignBidirectionalEvent`. Its transcript is a `push` of the event then a `log`,
+and every `log` of the transaction is read. That transcript reads no contract state, so
+`tests/midnight_ledger_constructed/v9.rs` runs it with the ledger's own VM, and checks that the
+VM logs the event the reader reads. It is the only real contract event in the fixtures, and the
+only one that shows a layout: a 32-byte name, then a payload. The other Ledger 9 event types are
+given with their data in hex, and tested against events built in
+`tests/midnight_ledger_constructed/` only. The Ledger 8 transaction logs nothing. The events of these five
 blocks have no topics and are all of the `ApplyExtrinsic` phase; the tests that need topics,
 the other phases, or a pallet no Midnight runtime has build their events and metadata by hand.
 

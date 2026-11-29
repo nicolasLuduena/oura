@@ -1,5 +1,6 @@
 //! Midnight's `ParseTransaction` filter: it reads each raw Midnight
-//! transaction with the Midnight ledger into a transaction record.
+//! transaction with the Midnight ledger into a transaction record, followed
+//! by a record for each event its contract calls log.
 
 #![cfg(feature = "midnight")]
 
@@ -11,7 +12,7 @@ use common::midnight::{
 };
 use common::run_stage_on;
 use oura::filters;
-use oura::framework::midnight::{Phase, RawTransaction, Transaction};
+use oura::framework::midnight::{ledger, ContractEvent, Phase, RawTransaction, Transaction};
 use oura::framework::*;
 use serde_json::{json, Value};
 
@@ -44,17 +45,62 @@ fn transaction(event: &ChainEvent) -> &Transaction {
     }
 }
 
+fn contract_event(event: &ChainEvent) -> &ContractEvent {
+    match event.record() {
+        Some(Record::Midnight(midnight::Record::ContractEvent(record))) => record,
+        other => panic!("expected a Midnight contract event, got {other:?}"),
+    }
+}
+
+/// The event block 3379902's transaction logs, as the record carries it: a
+/// Misc event named `SignBidirectionalEvent`, which its second call, to
+/// `signBidirectional`, logs, with its data.
+fn assert_is_the_real_event(record: &ContractEvent) {
+    assert_eq!(record.extrinsic, 3);
+    assert_eq!(record.block_time, Some(1794420840000));
+    assert_eq!(hex::encode(record.transaction().hash), HASH);
+    assert_eq!(record.index(), 0);
+
+    let event = record.event();
+    assert_eq!(event.action, 1);
+    assert_eq!(event.part, ledger::Part::Guaranteed);
+    assert_eq!(event.event_type, ledger::EventType::Misc);
+    assert_eq!(event.version, 1);
+    assert_eq!(event.name(), Some("SignBidirectionalEvent"));
+    // The name, padded to 32 bytes, then the payload, without the trailing
+    // zero bytes the ledger does not keep.
+    assert_eq!(
+        hex::encode(&event.data),
+        "5369676e4269646972656374696f6e616c4576656e7400000000000000000000\
+         014d0e72c05dc8f269d6824639c349aa29a5f5db1fba30ff1b8308d0532c5546\
+         00\
+         68fd36c0f59c3850185ffcf631e885a963f1931093b5497c9b01c0134843b7b7\
+         01"
+    );
+
+    let call = record.action().unwrap();
+    assert_eq!(call.segment, 59864);
+    assert_eq!(
+        hex::encode(call.contract),
+        "798e602d58ca65bae159464f43091bd790b3ef23f10abb49d962bc0efeb00c5e"
+    );
+    assert_eq!(call.entry_point.as_deref(), Some("signBidirectional"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_raw_transaction_becomes_the_transaction_it_holds() {
+async fn a_raw_transaction_becomes_the_transaction_it_holds_then_its_contract_events() {
     let out = parse(vec![ChainEvent::Apply(
         point(3379902),
         raw(preprod_transaction()),
     )])
     .await;
 
-    assert_eq!(out.len(), 1, "{out:?}");
-    assert!(matches!(&out[0], ChainEvent::Apply(..)));
-    assert_eq!(out[0].point(), &point(3379902));
+    assert_eq!(out.len(), 2, "{out:?}");
+    for event in &out {
+        assert!(matches!(event, ChainEvent::Apply(..)), "{event:?}");
+        assert_eq!(event.point(), &point(3379902));
+    }
+    assert_is_the_real_event(contract_event(&out[1]));
 
     let tx = transaction(&out[0]);
     assert_eq!(tx.extrinsic, 3);
@@ -127,7 +173,8 @@ async fn a_transaction_that_cannot_be_read_goes_on_with_why_and_the_next_one_is_
     ])
     .await;
 
-    assert_eq!(out.len(), 3, "{out:?}");
+    // A transaction that cannot be read has no contract events to follow it.
+    assert_eq!(out.len(), 4, "{out:?}");
 
     let unsupported = transaction(&out[0]);
     assert_eq!(unsupported.bytes, other);
@@ -144,21 +191,25 @@ async fn a_transaction_that_cannot_be_read_goes_on_with_why_and_the_next_one_is_
     assert!(error.contains("malformed"), "{error}");
 
     assert!(transaction(&out[2]).details.is_ok());
+    assert_is_the_real_event(contract_event(&out[3]));
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_undone_raw_transaction_is_an_undone_transaction() {
+async fn an_undone_raw_transaction_undoes_its_contract_events_then_the_transaction() {
     let out = parse(vec![ChainEvent::Undo(
         point(3379902),
         raw(preprod_transaction()),
     )])
     .await;
 
-    assert_eq!(out.len(), 1, "{out:?}");
-    assert!(matches!(&out[0], ChainEvent::Undo(..)), "{:?}", out[0]);
-    assert_eq!(out[0].point(), &point(3379902));
+    assert_eq!(out.len(), 2, "{out:?}");
+    for event in &out {
+        assert!(matches!(event, ChainEvent::Undo(..)), "{event:?}");
+        assert_eq!(event.point(), &point(3379902));
+    }
+    assert_is_the_real_event(contract_event(&out[0]));
     assert_eq!(
-        hex::encode(transaction(&out[0]).details.as_ref().unwrap().hash),
+        hex::encode(transaction(&out[1]).details.as_ref().unwrap().hash),
         HASH
     );
 }
@@ -195,7 +246,7 @@ async fn through(filter: filters::Config, events: Vec<ChainEvent>) -> Vec<ChainE
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_real_block_gives_its_transaction_with_the_hash_the_chain_reports() {
+async fn a_real_block_gives_its_transaction_with_the_hash_the_chain_reports_then_its_event() {
     let parsed = through(
         parse_block(),
         vec![
@@ -208,8 +259,10 @@ async fn a_real_block_gives_its_transaction_with_the_hash_the_chain_reports() {
     let raw = through(split_block(), parsed.clone()).await;
     let out = parse(raw).await;
 
-    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out.len(), 2, "{out:?}");
     assert_eq!(out[0].point(), &point(3379902));
+    assert_eq!(out[1].point(), &point(3379902));
+    assert_is_the_real_event(contract_event(&out[1]));
 
     let tx = transaction(&out[0]);
     assert_eq!(tx.extrinsic, 3);

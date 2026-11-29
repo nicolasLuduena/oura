@@ -9,7 +9,8 @@ use common::midnight::{
     preprod_ledger_8_transaction, preprod_transaction, LEDGER_8_TAG, LEDGER_9_TAG,
 };
 use oura::midnight::ledger::{
-    self, ActionKind, ContractAction, DustActions, Kind, Part, ReadError,
+    self, ActionKind, ContractAction, ContractEvent, ContractEvents, DustActions, EventType, Kind,
+    Part, ReadError,
 };
 
 #[test]
@@ -86,6 +87,64 @@ fn a_real_transaction_without_coins_has_none() {
 }
 
 #[test]
+fn the_event_a_real_contract_call_emitted_is_read_off_its_transcript() {
+    let tx = ledger::read(&preprod_transaction()).unwrap();
+
+    // From the second call, to `signBidirectional`, a Misc event named
+    // `SignBidirectionalEvent`: the event the ledger's own VM logs when it
+    // runs that call's transcript (see `midnight_ledger_constructed`). The
+    // ledger keeps its data without its trailing zero bytes.
+    let data = hex::decode(
+        "5369676e4269646972656374696f6e616c4576656e7400000000000000000000\
+         014d0e72c05dc8f269d6824639c349aa29a5f5db1fba30ff1b8308d0532c5546\
+         00\
+         68fd36c0f59c3850185ffcf631e885a963f1931093b5497c9b01c0134843b7b7\
+         01",
+    )
+    .unwrap();
+
+    let event = ContractEvent {
+        action: 1,
+        part: Part::Guaranteed,
+        version: 1,
+        event_type: EventType::Misc,
+        data,
+    };
+    assert_eq!(
+        tx.contract_events,
+        ContractEvents::Read(vec![event.clone()])
+    );
+    assert_eq!(event.name(), Some("SignBidirectionalEvent"));
+
+    // The call that logged it.
+    let call = &tx.contract_actions[1];
+    assert_eq!(
+        hex::encode(call.contract),
+        "798e602d58ca65bae159464f43091bd790b3ef23f10abb49d962bc0efeb00c5e"
+    );
+    assert_eq!(call.entry_point.as_deref(), Some("signBidirectional"));
+    assert_eq!(call.segment, 59864);
+
+    // Every `log` of its transcripts gave an event.
+    assert_eq!(tx.unreadable_logs(), Some(0));
+    assert!(tx
+        .contract_actions
+        .iter()
+        .all(|a| a.unreadable_logs == Some(0)));
+}
+
+#[test]
+fn a_real_ledger_8_transaction_s_logs_are_not_read() {
+    let tx = ledger::read(&preprod_ledger_8_transaction()).unwrap();
+
+    // No events, and no count of logs that gave none: Ledger 8 logs are not
+    // read.
+    assert_eq!(tx.contract_events, ContractEvents::Untyped);
+    assert_eq!(tx.contract_events.events(), []);
+    assert_eq!(tx.unreadable_logs(), None);
+}
+
+#[test]
 fn a_real_ledger_8_transaction_reads_to_its_hash() {
     let tx = ledger::read(&preprod_ledger_8_transaction()).unwrap();
 
@@ -120,6 +179,7 @@ fn a_real_ledger_8_transaction_names_the_contract_it_calls_and_its_entry_point()
             .try_into()
             .unwrap(),
             entry_point: Some("attest".into()),
+            unreadable_logs: None,
         }]
     );
 }

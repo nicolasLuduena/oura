@@ -7,7 +7,9 @@
 //! own tag, so the tag says which version's crates read the bytes: Ledger 9's
 //! (`v9`) or Ledger 8's (`v8`), which a network used until its Ledger 9 fork.
 //! [`read`] turns the bytes into a [`Transaction`]: a plain description of
-//! what the transaction does, the same for every ledger version.
+//! what the transaction does, the same for every ledger version, with the
+//! events its contract calls log, read off their transcripts without running
+//! the contracts: see [`ContractEvent`].
 //!
 //! What a transaction says is not what the chain did with it: a transaction
 //! can fail, or apply only in part. The block's runtime events say that.
@@ -30,12 +32,19 @@
 //! copy, so for Ledger 8, [`read`] first counts the copies from the bytes
 //! alone; `v8` says how. Deployments can share their initial state in the
 //! same way, and each one's address is a hash of its whole state, so [`read`]
-//! also bounds the bytes it hashes for them.
+//! also bounds the bytes it hashes for them. Contract calls' transcripts are
+//! lists too: [`read`] counts their operations from their lengths before it
+//! walks them for events, and bounds the bytes of the events it reads. Those
+//! two bounds concern the events only: a transaction past either is read
+//! without its events, and says why.
 
 use std::thread;
 
+mod events;
 mod v8;
 mod v9;
+
+pub use events::{ContractEvent, EventType};
 
 /// The largest transaction [`read`] reads, in bytes: 4 MiB, four times the
 /// 1 MiB the Midnight ledger allows a transaction at launch.
@@ -68,6 +77,37 @@ pub const MAX_ITEMS: usize = 10_000;
 /// nonce of its own. A transaction whose deployments share nothing hashes
 /// about as many bytes as it takes.
 const MAX_HASHED_BYTES: usize = MAX_TRANSACTION_SIZE;
+
+/// The most operations [`read`] walks in the transcripts of one
+/// transaction's contract calls, all together, to read the events they log:
+/// 1 Mi. A transaction with more is read without its events.
+///
+/// A transcript is a list, which the ledger keeps as a tree in which
+/// identical subtrees are written once, so it is counted from the length
+/// the ledger keeps with it, before any is walked. In a transaction where no
+/// node of a transcript's tree with children appears twice, each operation
+/// takes a byte at least, its place in its parent, so any such transaction
+/// of up to 1 MiB, the most the ledger allows a transaction at launch, is
+/// within it.
+pub const MAX_TRANSCRIPT_OPS: usize = 1 << 20;
+
+/// The most bytes the values one transaction's contract calls log may take,
+/// all together, as the ledger's VM charges them: for each `log`, the size
+/// of the logged value's storage nodes, 32 bytes for each node and the
+/// node's own bytes, and for a value the VM refuses to log, just over its
+/// 512 KiB limit. As many as [`MAX_TRANSACTION_SIZE`]. A transaction with
+/// more is read without its events.
+///
+/// A transcript can log one value many times over at the cost of one, and
+/// each value logged takes time to read and memory to keep, so the cap
+/// bounds what reading the events costs. The VM charges each `log` that
+/// size as bytes written and as many deleted, which the ledger's cost model
+/// counts as bytes churned (`From<RunningCost> for SyntheticCost`, in
+/// `midnight-base-crypto` 1.1.1, `src/cost_model.rs`), and Ledger 9's
+/// initial block limits allow a block 1,000,000 bytes churned
+/// (`INITIAL_LIMITS`, in `midnight-ledger-v9` 1.0.1, `src/structure.rs`):
+/// about a quarter of the cap.
+const MAX_LOGGED_BYTES: usize = MAX_TRANSACTION_SIZE;
 
 /// The stack of the thread that reads a transaction. The ledger's
 /// deserializer recurses once for each level of nesting, up to 250 levels in
@@ -107,6 +147,55 @@ pub struct Transaction {
     /// are given.
     pub shielded_offers: Vec<ShieldedOffer>,
     pub dust_actions: DustActions,
+    /// The events its contract calls log, or why they were not read: see
+    /// [`ContractEvents`].
+    pub contract_events: ContractEvents,
+}
+
+impl Transaction {
+    /// How many `log` operations of its contract calls gave no contract
+    /// event: the sum of each call's
+    /// [`unreadable_logs`](ContractAction::unreadable_logs). `None` when its
+    /// events were not read: see [`ContractEvents`].
+    pub fn unreadable_logs(&self) -> Option<u32> {
+        match self.contract_events {
+            ContractEvents::Read(_) => {
+                Some(self.contract_actions.iter().fold(0u32, |sum, action| {
+                    sum.saturating_add(action.unreadable_logs.unwrap_or(0))
+                }))
+            }
+            ContractEvents::Untyped | ContractEvents::Refused(_) => None,
+        }
+    }
+}
+
+/// What the reader made of what a transaction's contract calls log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContractEvents {
+    /// A Ledger 9 transaction's events, in the order the chain runs them:
+    /// the guaranteed parts' first, in segment order and each intent's in
+    /// the order its calls run, then the fallible parts', in the same order.
+    /// See [`ContractEvent`].
+    Read(Vec<ContractEvent>),
+    /// A Ledger 8 transaction. The Ledger 8 ledger keeps what a call logs as
+    /// a value of no event type. Contract events as typed records begin with
+    /// Ledger 9, and the reader does not read Ledger 8 logs, so it gives no
+    /// events and no count of logs.
+    Untyped,
+    /// Not read, and why: the transaction's transcripts hold more than
+    /// [`MAX_TRANSCRIPT_OPS`] operations, or log more bytes than the reader
+    /// reads. The rest of the transaction is read.
+    Refused(String),
+}
+
+impl ContractEvents {
+    /// The events, or none when they were not read.
+    pub fn events(&self) -> &[ContractEvent] {
+        match self {
+            ContractEvents::Read(events) => events,
+            ContractEvents::Untyped | ContractEvents::Refused(_) => &[],
+        }
+    }
 }
 
 /// The kind of a transaction.
@@ -169,6 +258,11 @@ pub struct ContractAction {
     /// The name of the entry point a call calls. `None` for a deployment or
     /// maintenance update, and for a call whose entry point is not text.
     pub entry_point: Option<String>,
+    /// How many `log` operations of a call's transcripts gave no contract
+    /// event: see [`ContractEvent`]. 0 for a deployment or maintenance
+    /// update, which log nothing. `None` when the transaction's events were
+    /// not read: see [`ContractEvents`].
+    pub unreadable_logs: Option<u32>,
 }
 
 /// An unshielded coin a transaction spends.

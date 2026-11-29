@@ -28,7 +28,10 @@ use super::ledger::structure::{
     ContractCall, ContractDeploy, Intent, IntentHash, MaintenanceUpdate, ProofMarker,
     StandardTransaction, Transaction as LedgerTransaction, UnshieldedOffer, UtxoOutput, UtxoSpend,
 };
-use super::onchain_runtime::state::{ChargedState, ContractState, StateValue};
+use super::onchain_runtime::ops::Op;
+use super::onchain_runtime::result_mode::ResultModeVerify;
+use super::onchain_runtime::state::{AlignedValueChecked, ChargedState, ContractState, StateValue};
+use super::onchain_runtime::transcript::Transcript;
 use super::storage::arena::Sp;
 use super::storage::storage::{Array, HashMap};
 use super::storage::{DefaultDB, Storable};
@@ -38,8 +41,8 @@ use super::transient_crypto::merkle_tree::MerkleTreeDigest;
 use super::transient_crypto::proofs::Proof;
 use super::zswap::{Input, Offer as ShieldedCoins, Output, Transient};
 use super::{
-    key, real_bytes, Signature, CALLS, DUST_SEGMENT, ENTRY_POINT, LEDGER_VERSION, REAL_FEE,
-    REAL_ITEMS, SEGMENT,
+    key, real_bytes, Signature, CALLS, DUST_SEGMENT, ENTRY_POINT, LEDGER_VERSION, LOGS_OF_NONE,
+    REAL_FEE, REAL_ITEMS, SEGMENT,
 };
 
 pub type Full = LedgerTransaction<Signature, ProofMarker, PureGeneratorPedersen, DefaultDB>;
@@ -264,6 +267,61 @@ pub fn shielded(
     }
 }
 
+/// An operation of a transcript.
+pub type Operation = Op<ResultModeVerify, DefaultDB>;
+
+/// A value a transcript pushes.
+pub type Pushed = StateValue<DefaultDB, AlignedValueChecked>;
+
+/// A cell holding `value`, as a transcript pushes it.
+pub fn cell(value: impl Into<AlignedValue>) -> Pushed {
+    StateValue::Cell(Sp::new(
+        AlignedValueChecked::try_from(value.into()).unwrap(),
+    ))
+}
+
+pub fn push(value: Pushed) -> Operation {
+    Op::Push {
+        storage: false,
+        value,
+    }
+}
+
+/// The operations that log `value`, as the Compact compiler writes an
+/// `emit`: a `push` of the value, then a `log`.
+pub fn emit(value: Pushed) -> Vec<Operation> {
+    vec![push(value), Op::Log]
+}
+
+/// The real first call, running `guaranteed` in its guaranteed part and
+/// `fallible` in its fallible part, or no transcript there for `None`.
+pub fn call_running(
+    guaranteed: Option<Vec<Operation>>,
+    fallible: Option<Vec<Operation>>,
+) -> Action {
+    let real = real_call();
+    let template = (*real.guaranteed_transcript.clone().unwrap()).clone();
+    let transcript = |program: Option<Vec<Operation>>| {
+        program.map(|program| {
+            Sp::new(Transcript {
+                program: program.into(),
+                ..template.clone()
+            })
+        })
+    };
+
+    let mut call = real;
+    call.guaranteed_transcript = transcript(guaranteed);
+    call.fallible_transcript = transcript(fallible);
+    Action::Call(Sp::new(call))
+}
+
+/// The real transaction, with its intent that makes its calls making
+/// `calls` instead.
+pub fn with_calls(calls: Vec<Action>) -> Standard {
+    with_intent(|intent| intent.actions = calls.clone().into())
+}
+
 pub fn registration(allow_fee_payment: u128) -> DustRegistration<Signature, DefaultDB> {
     DustRegistration {
         night_key: key(),
@@ -383,6 +441,7 @@ fn a_constructed_deployment_and_maintenance_update_name_their_contract() {
                 kind: ActionKind::Deploy,
                 contract: deployed,
                 entry_point: None,
+                unreadable_logs: LOGS_OF_NONE,
             },
             ContractAction {
                 segment: SEGMENT,
@@ -390,6 +449,7 @@ fn a_constructed_deployment_and_maintenance_update_name_their_contract() {
                 kind: ActionKind::Maintain,
                 contract: [6; 32],
                 entry_point: None,
+                unreadable_logs: LOGS_OF_NONE,
             },
         ]
     );

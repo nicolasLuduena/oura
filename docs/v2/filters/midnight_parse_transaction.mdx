@@ -9,7 +9,9 @@ On a [Midnight](https://midnight.network/) chain, the `ParseTransaction` filter 
 transaction record with the Midnight ledger, into a transaction record that says what the
 transaction does: its hash, the contracts it calls, deploys or maintains, the unshielded coins
 it spends and creates, how many shielded coins it touches, what its Dust actions offer towards
-its fees, and when it expires. Add it after Midnight's [`SplitBlock`](/oura/v2/filters/midnight_split_block).
+its fees, and when it expires. After each transaction it sends a record for each event the
+transaction's contracts emit: see [Contract events](#contract-events). Add it after Midnight's
+[`SplitBlock`](/oura/v2/filters/midnight_split_block).
 
 A transaction's bytes say which ledger version they are in, so the filter needs nothing from
 the node. It reads Ledger 9 transactions, the current version, and Ledger 8 ones, which a
@@ -58,12 +60,17 @@ This filter takes no additional options.
 
 - turns each raw transaction into a transaction record, at the same point, and keeps the
   `extrinsic`, the `block_time` and the bytes, as `hex`;
-- turns an `undo` of a raw transaction into an `undo` of its transaction;
+- sends a contract event record for each event the transaction's contract calls emit, right
+  after the transaction, in the order the chain runs the calls, at the same point;
+- turns an `undo` of a raw transaction into an `undo` of each of its contract events, last
+  first, then an `undo` of the transaction, so that undoing reverses the order of applying;
 - passes every `reset` and every other record through untouched.
 
-It sends one record for each one it receives, so it changes nothing for
-[`RollbackBuffer`](/oura/v2/filters/rollback_buffer) or the cursor:
-[`SplitBlock`'s notes](/oura/v2/filters/midnight_split_block#with-a-cursor) apply as they are.
+Every record it sends for a transaction is at the transaction's point, its block's, as every
+Oura filter that splits a record into several does. So
+[`RollbackBuffer`](/oura/v2/filters/rollback_buffer), which counts blocks, works as before, and
+[`SplitBlock`'s notes](/oura/v2/filters/midnight_split_block#with-a-cursor) on the cursor apply
+as they are, its known limit included: a stop in the middle of a block can lose the rest of it.
 
 **A transaction the filter cannot read goes on.** It comes out as a transaction record with its
 `extrinsic`, `block_time` and `hex`, `null` for every field the ledger reads, and why under
@@ -86,16 +93,40 @@ It sends one record for each one it receives, so it changes nothing for
   counts them before it reads. A transaction that repeats no part takes a byte at least for
   each, so any one of up to 1 MiB, the most the ledger allows at launch, is within that.
 
-A record with no `error` was read.
+A record with no `error` was read. A transaction the filter could not read has no contract
+events after it.
+
+**A transaction whose events would cost too much to read keeps its record, without its
+events.** The filter reads the [contract events](#contract-events) from the transcripts of the
+transaction's contract calls, and stops short of three limits that concern the events only:
+
+- transcripts that hold more than 1 Mi operations in all. The filter counts them before it walks
+  any. A transcript that repeats no part takes a byte at least for each operation, so any
+  transaction of up to 1 MiB is within that;
+- logged values of more than 4 MiB in all, each `log` counted as the ledger's VM charges it: the
+  size of the value logged, with 32 bytes for each of its storage nodes. A transcript can log
+  one value many times at the cost of one. Ledger 9's initial block limits allow a block
+  1,000,000 bytes of the churn a `log` is charged as;
+- entry point names of more than 4 MiB in all, counting the name of the entry point that
+  emitted each event once for each event: each contract event record is written with its entry
+  point, so one long name emitted from many times would otherwise make records of gigabytes.
+
+Such a transaction comes out read, with every other field, but no contract event records
+follow it: its `contract_event_count` and `unreadable_log_count` are `null`, as is each
+contract action's `unreadable_log_count`, and `contract_events_error` says why, as a parsed
+block says why under `events_error` when its runtime events are missing. A warning names it.
+A transaction whose events were read has no `contract_events_error`.
 
 **A transaction the machine could not read just now is tried again.** The filter reads each
 transaction on a thread of its own. If the system cannot start that thread, such as when a
 container reaches its process limit or memory runs short, the bytes are not at fault, so no
 record goes on without the transaction: the filter fails the event through the
-[retry policy](/oura/v2/advanced/retry_policy), and the pipeline stops if it keeps failing.
+[retry policy](/oura/v2/advanced/retry_policy). When the retries run out, the pipeline stops,
+unless the retry policy sets `dismissible = true`: the event is then dropped, and that
+transaction, with its contract events, never comes out.
 
 **What a transaction says is not what the chain did with it.** A transaction can fail, or apply
-only in part, and the record does not say so. The block's
+only in part, and the record does not say so, nor do its contract event records. The block's
 [runtime events](/oura/v2/filters/parse_block#runtime-events) do, and `SplitBlock` does not
 pass them on.
 
@@ -121,6 +152,56 @@ generated. `spends` and `registrations` count them. The fee actually charged dep
 chain's fee prices at the block, which are in the chain's state, not in the transaction, so the
 record does not have it.
 
+### Contract events
+
+A Midnight node has no stream of the events contracts emit, and does not keep them. The filter
+reads them from the transaction itself. A Compact contract's `emit` compiles to a `log`
+operation in the public transcript of the contract call, and the transcript is part of the
+transaction. The compiler writes the logged value into the transcript right before the `log`,
+so the filter reads it from there. **The contract is not run, and no chain state is used.** The
+ledger's VM is used only to decode a value the transcript already holds: the filter has it run
+two operations, a `push` of that value and a `log`, and takes the event the VM logs. So what is
+an event, of which type and version, is decided by the ledger's own code.
+
+Each event comes out as a contract event record, right after its transaction: which contract
+emitted it, from which entry point, its event type and version, its name when it has one, and
+its data in hex. The events come in the order the chain runs them: those of every intent's
+guaranteed part first, in segment order and each intent's calls in order, then those of each
+intent's fallible part, in the same order. The transaction record counts them in
+`contract_event_count`.
+
+What to know about them:
+
+- **A `log` that gives no event is counted, not guessed.** A `log` whose value the transcript
+  does not write right before it, because the value is computed, or because a `branch` or `jmp`
+  may skip it, cannot be read without running the contract against the chain's state. And an
+  event whose data is not one run of bytes, such as an array, is not given. The filter sends no
+  record for either. It counts each in `unreadable_log_count`, on the transaction and on the
+  contract action that logged it, so a count above 0 says the chain holds events that did not
+  come out.
+- **An event does not say its part took effect.** A fallible part can fail on its own and take
+  back its effects while the rest of the transaction applies, and a whole transaction can fail.
+  An event of a part that failed did not happen, but it still comes out here, with its
+  `segment` and `part`. Whether a transaction applied is in the block's
+  [runtime events](/oura/v2/filters/parse_block#runtime-events).
+- **An event's data is given as it is.** Ledger 9 numbers eleven event types, but neither the
+  ledger nor any published definition Oura could find says how each type's data is laid out:
+  only the contract knows. So `data` is the bytes as the ledger keeps them, in hex, without
+  their trailing zero bytes, and no type's data is split into fields.
+- **A `misc` event of version 1 has a name.** Its data starts with a 32-byte name, padded with
+  zeros, and `name` gives it as text when it is text. This layout is taken from the one real
+  event seen on chain, `SignBidirectionalEvent`, whose first 32 bytes are its name, not from a
+  specification. Only `misc` events have been seen on chain so far.
+- **The ledger decides what is an event.** A value laid out as a version, an event type and
+  data is that event; any other value is a `misc` event of version 0, whose data is the whole
+  value, and has no name; and a value whose data takes more than 1 KiB, as the ledger counts it,
+  is no event at all, and is not counted.
+- **Contract events as typed records begin with Ledger 9.** A Ledger 8 contract can log too:
+  its ledger keeps the value as it is, with no event type. The filter does not read Ledger 8
+  logs. A Ledger 8 transaction has no contract event records, its `contract_event_count` is 0,
+  and its `unreadable_log_count`, and each of its contract actions', is `null`: there is no
+  count of events missing, as there are no events to miss.
+
 ### Ledger versions
 
 Each ledger version is read with its own set of Midnight ledger crates. The serialization tag at
@@ -134,10 +215,11 @@ the front of the bytes picks the set:
 A Ledger 8 transaction holds the same kinds of things as a Ledger 9 one: intents under segments,
 with guaranteed and fallible parts, contract calls, deployments and maintenance updates,
 unshielded and shielded offers, Dust spends and registrations, and reward and bridge claims. So
-the record has every field for both versions, with the same meaning, and no field is `null` or
-empty because a transaction is Ledger 8. What differs is inside the bytes: Ledger 8 signs with
-Schnorr keys only, where Ledger 9 also takes ECDSA keys. An `owner` is the hash of the key either
-way.
+the record has every field for both versions, with the same meaning. What differs is inside the bytes: Ledger 8 signs with Schnorr
+keys only, where Ledger 9 also takes ECDSA keys. An `owner` is the hash of the key either way.
+The one exception is the contract events: they begin with Ledger 9, so a Ledger 8 transaction
+has none, its `contract_event_count` is 0, and its `unreadable_log_count`, and each contract
+action's, is `null` (see [Contract events](#contract-events)).
 
 What is known of the Ledger 8 set: its own crates are pinned to exact versions, and the crates it
 shares with the Ledger 9 set (`midnight-base-crypto`, `midnight-serialize`,
@@ -151,11 +233,16 @@ the SHA-256 of its bytes, with the contract, entry point, fee and expiry that it
 - **Ledger 8 and Ledger 9 only.** A transaction of another ledger version comes out unread, with
   why.
 - **Shielded coins are counted, not read.** Their details are encrypted for their owners.
-- **Contract events are not read.**
+- **Contract events are read off the transcript, not run.** A logged value the transcript does
+  not write right before its `log` is counted, not read. An event's data is given in hex, as no
+  published layout was found for any type, and only `misc` events have been seen on chain: see
+  [Contract events](#contract-events).
+- **Ledger 8 logs are not read.** Contract events as typed records begin with Ledger 9.
 
 ## Output
 
-Each event carries one transaction, at its block's point (the `hex` is shortened here):
+Each event carries one transaction, or one contract event, at its block's point. A transaction
+(the `hex` is shortened here):
 
 ```json
 {
@@ -174,16 +261,20 @@ Each event carries one transaction, at its block's point (the `hex` is shortened
         "parts": ["guaranteed"],
         "kind": "call",
         "contract": "68fd36c0f59c3850185ffcf631e885a963f1931093b5497c9b01c0134843b7b7",
-        "entry_point": "submitNative"
+        "entry_point": "submitNative",
+        "unreadable_log_count": 0
       },
       {
         "segment": 59864,
         "parts": ["guaranteed"],
         "kind": "call",
         "contract": "798e602d58ca65bae159464f43091bd790b3ef23f10abb49d962bc0efeb00c5e",
-        "entry_point": "signBidirectional"
+        "entry_point": "signBidirectional",
+        "unreadable_log_count": 0
       }
     ],
+    "contract_event_count": 1,
+    "unreadable_log_count": 0,
     "unshielded_inputs": [],
     "unshielded_outputs": [],
     "shielded_offers": [],
@@ -199,6 +290,31 @@ Each event carries one transaction, at its block's point (the `hex` is shortened
 }
 ```
 
+The contract event that follows it, which its second call emitted. Its `data` starts with the
+32-byte name:
+
+```json
+{
+  "event": "apply",
+  "point": { "height": 3379902, "hash": "700cf887f05e049f2a9ea70a9ac9db6188c3a3598384c67127f45cc48d15a414" },
+  "record": {
+    "extrinsic": 3,
+    "block_time": 1794420840000,
+    "transaction_hash": "48ed7dc287694fc23c78ab54ecbbb21a6ccc837275ab9395ebbfe1f0aa300a45",
+    "index": 0,
+    "contract_action": 1,
+    "segment": 59864,
+    "part": "guaranteed",
+    "contract": "798e602d58ca65bae159464f43091bd790b3ef23f10abb49d962bc0efeb00c5e",
+    "entry_point": "signBidirectional",
+    "event_type": "misc",
+    "version": 1,
+    "name": "SignBidirectionalEvent",
+    "data": "5369676e4269646972656374696f6e616c4576656e7400000000000000000000014d0e72c05dc8f269d6824639c349aa29a5f5db1fba30ff1b8308d0532c55460068fd36c0f59c3850185ffcf631e885a963f1931093b5497c9b01c0134843b7b701"
+  }
+}
+```
+
 A transaction the filter could not read:
 
 ```json
@@ -210,6 +326,8 @@ A transaction the filter could not read:
   "kind": null,
   "ttl": null,
   "contract_actions": null,
+  "contract_event_count": null,
+  "unreadable_log_count": null,
   "unshielded_inputs": null,
   "unshielded_outputs": null,
   "shielded_offers": null,
@@ -220,4 +338,6 @@ A transaction the filter could not read:
 }
 ```
 
-The [Data Dictionary](/oura/v2/reference/data_dictionary#transaction) describes every field.
+The [Data Dictionary](/oura/v2/reference/data_dictionary#transaction) describes every field of a
+[transaction](/oura/v2/reference/data_dictionary#transaction) and of a
+[contract event](/oura/v2/reference/data_dictionary#contract-event).

@@ -161,6 +161,32 @@ impl LogLine {
 
                 log
             }
+            #[cfg(feature = "midnight")]
+            Record::Midnight(midnight::Record::ContractEvent(record)) => {
+                let event = record.event();
+                let action = record.action();
+                let mut log = LogLine::new("EVENT", Color::DarkCyan);
+                log.max_width = max_width;
+                let named = |label: &str, name: Option<&str>| {
+                    name.map(|name| format!(", {label} {name}"))
+                        .unwrap_or_default()
+                };
+                log.content = format!(
+                    "{}{}, contract: {}{}, transaction: {}",
+                    event.event_type.name(),
+                    named("name", event.name()),
+                    action
+                        .map(|action| hex::encode(action.contract))
+                        .unwrap_or_default(),
+                    named(
+                        "entry point",
+                        action.and_then(|action| action.entry_point.as_deref())
+                    ),
+                    hex::encode(record.transaction().hash),
+                );
+
+                log
+            }
             Record::GenericJson(_json) => {
                 todo!("GenericJson not implemented yet")
             }
