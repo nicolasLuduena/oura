@@ -208,7 +208,11 @@ is `unknown`, and `status_error` gives both hashes: Oura does not pick one of th
 - an event names another transaction hash, or one Oura cannot read.
 
 A transaction the filter could not read still gets its status from the events, as they are its
-extrinsic's; its hash is unknown, so it cannot be checked against them.
+extrinsic's. Oura cannot compute its hash, so its `hash` is `null` and cannot be checked against
+them, but its `reported_hash` gives the hash its `TxApplied` or `TxPartialSuccess` event names,
+when exactly one of them names one. Every transaction has `reported_hash`; for one that was read,
+it is its `hash` whenever the status is settled. After a ledger version Oura cannot read goes live,
+`reported_hash` is how to tell its transactions apart.
 
 What each status means:
 
@@ -400,6 +404,7 @@ Each event carries one transaction, or one contract event, at its block's point.
     "block_time": 1794420840000,
     "status": "applied",
     "hash": "48ed7dc287694fc23c78ab54ecbbb21a6ccc837275ab9395ebbfe1f0aa300a45",
+    "reported_hash": "48ed7dc287694fc23c78ab54ecbbb21a6ccc837275ab9395ebbfe1f0aa300a45",
     "ledger_version": 9,
     "kind": "standard",
     "ttl": 1794422618,
@@ -474,6 +479,7 @@ A transaction the filter could not read, whose extrinsic's events still say how 
   "block_time": 1794420840000,
   "status": "applied",
   "hash": null,
+  "reported_hash": "48ed7dc287694fc23c78ab54ecbbb21a6ccc837275ab9395ebbfe1f0aa300a45",
   "ledger_version": null,
   "kind": null,
   "ttl": null,

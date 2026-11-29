@@ -627,13 +627,20 @@ const DETAILS: [(&str, fn(&ledger::Transaction, &Outcome) -> JsonValue); 12] = [
 /// `contract_events_error`, as a parsed block says why its events are
 /// missing; one whose events were read has no `contract_events_error`.
 /// `status` says how the transaction fared; an `unknown` one says why under
-/// `status_error`, and any other has no `status_error`.
+/// `status_error`, and any other has no `status_error`. `hash` is the hash
+/// Oura computes from the transaction's bytes, and `reported_hash` the one
+/// the node's runtime events report (see [`Outcome::reported_hash`]), or
+/// `null`: the one hash known of a transaction that could not be read.
 impl From<Transaction> for JsonValue {
     fn from(tx: Transaction) -> Self {
         let mut json = Map::new();
         json.insert("extrinsic".into(), tx.extrinsic.into());
         json.insert("block_time".into(), tx.block_time.into());
         json.insert("status".into(), status_name(&tx.outcome.status).into());
+        json.insert(
+            "reported_hash".into(),
+            tx.outcome.reported_hash.map(hex::encode).into(),
+        );
 
         if let Status::Unknown(why) = &tx.outcome.status {
             json.insert("status_error".into(), why.clone().into());
@@ -651,6 +658,7 @@ impl From<Transaction> for JsonValue {
             }
             Err(error) => {
                 json.extend(DETAILS.map(|(field, _)| (field.to_string(), JsonValue::Null)));
+
                 json.insert("error".into(), error.into());
             }
         }
