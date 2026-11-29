@@ -28,3 +28,25 @@ oura = { git = "https://github.com/txpipe/oura.git" }
 The [`examples/lib`](https://github.com/txpipe/oura/tree/main/examples/lib) project shows a
 complete custom pipeline — a custom filter plus a custom sink that persists events into SQLite
 — along with the dependencies it uses. Its README covers the `sqlx-cli` setup.
+
+## Positions in the chain
+
+Every event carries a `Point` from `oura::framework`. A point is either `Point::Origin`, the
+start of the chain, or `Point::Specific(number, id)`, a block named by its number and its id
+bytes. On Cardano the number is the slot and the id is the block hash.
+
+Read a point with `index()` and `id()`. They return `0` and an empty slice for the origin.
+
+```rust
+use oura::framework::*;
+
+fn describe(point: &Point) -> String {
+    match point {
+        Point::Origin => "origin".to_string(),
+        point => format!("{} {}", point.index(), hex::encode(point.id())),
+    }
+}
+```
+
+Oura's sources convert from Pallas's own point type before an event leaves them. If you write
+a Cardano source of your own on top of Pallas, use `Point::from` to do the same.

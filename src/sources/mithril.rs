@@ -2,10 +2,7 @@ use gasket::framework::*;
 use itertools::Itertools;
 use miette::{Context as _, IntoDiagnostic as _};
 use mithril_client::{ClientBuilder, MessageBuilder, MithrilError, MithrilResult};
-use pallas::{
-    ledger::traverse::MultiEraBlock,
-    network::miniprotocols::Point::{self, *},
-};
+use pallas::{ledger::traverse::MultiEraBlock, network::miniprotocols::Point as PallasPoint};
 use serde::Deserialize;
 use std::{
     path::Path,
@@ -181,20 +178,20 @@ async fn fetch_snapshot(config: &Config, feedback: Arc<Feedback>) -> MithrilResu
 fn get_starting_points(
     dir: &Path,
     config: &IntersectConfig,
-) -> Result<Vec<Point>, Box<dyn std::error::Error>> {
+) -> Result<Vec<PallasPoint>, Box<dyn std::error::Error>> {
     match config {
         IntersectConfig::Tip => pallas::interop::hardano::storage::immutable::get_tip(dir)?
-            .map_or(Ok(vec![Point::Origin]), |point| Ok(vec![point])),
-        IntersectConfig::Origin => Ok(vec![Point::Origin]),
+            .map_or(Ok(vec![PallasPoint::Origin]), |point| Ok(vec![point])),
+        IntersectConfig::Origin => Ok(vec![PallasPoint::Origin]),
         IntersectConfig::Point(slot, hash) => {
             let hash_bytes = hex::decode(hash)?;
-            Ok(vec![Point::Specific(*slot, hash_bytes)])
+            Ok(vec![PallasPoint::Specific(*slot, hash_bytes)])
         }
         IntersectConfig::Breadcrumbs(points) => points
             .iter()
             .map(|(slot, hash)| {
                 let hash_bytes = hex::decode(hash)?;
-                Ok(Point::Specific(*slot, hash_bytes))
+                Ok(PallasPoint::Specific(*slot, hash_bytes))
             })
             .collect(),
     }
@@ -227,7 +224,7 @@ fn read_blocks_with_config(
     // If all points fail (or if the list was empty), try from Origin
     pallas::interop::hardano::storage::immutable::read_blocks_from_point(
         immutable_path,
-        Point::Origin,
+        PallasPoint::Origin,
     )
     .map_err(|_| WorkerError::Panic)
 }
@@ -320,7 +317,10 @@ impl gasket::framework::Worker<Stage> for Worker {
                         .into_diagnostic()
                         .context("decoding block cbor")
                         .unwrap();
-                    (Specific(blockd.slot(), blockd.hash().to_vec()), b.clone())
+                    (
+                        Point::Specific(blockd.slot(), blockd.hash().to_vec()),
+                        b.clone(),
+                    )
                 })
                 .collect();
 

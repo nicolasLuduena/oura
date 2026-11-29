@@ -66,7 +66,7 @@ impl gasket::framework::Worker<Stage> for Worker {
             return Ok(());
         }
 
-        let slot = point.slot_or_default();
+        let slot = point.index();
         let slot_str = slot.to_string();
 
         let mut parts = IndexParts::Index(&stage.config.index);

@@ -10,7 +10,6 @@ use oura::filters;
 use oura::framework::legacy_v1::{Era, EventData};
 use oura::framework::*;
 use pallas::ledger::traverse::MultiEraBlock;
-use pallas::network::miniprotocols::Point;
 
 struct Fixture {
     file: &'static str,
