@@ -251,9 +251,9 @@ hash, and sends it with the raw block, as SCALE bytes in hex under `events`. The
 [`ParseBlock`](/oura/v2/filters/parse_block#runtime-events) filter reads them with the runtime
 metadata.
 
-- **One more request per block.** While catching up, the source asks for each block's hash,
-  the block and now its events: three requests per block instead of two. Following new heads,
-  it asks for the block and its events. The events are read before anything about the block is
+- **A request per block for its events.** While catching up, the source asks for each block's
+  hash, the block and its events: three requests per block. Following new heads, it asks for
+  the block and its events. The events are read before anything about the block is
   sent, so a block always goes out with its events.
 - **A block that recorded no events**, such as the genesis block, has no value under that key.
   The source sends an empty list, `00`, which is how the runtime reads it too. Every extrinsic

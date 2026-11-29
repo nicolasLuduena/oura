@@ -73,7 +73,8 @@ This filter takes no additional options.
 
 Every record it sends for a transaction is at the transaction's point, its block's, as every
 Oura filter that splits a record into several does. So
-[`RollbackBuffer`](/oura/v2/filters/rollback_buffer), which counts blocks, works as before, and
+[`RollbackBuffer`](/oura/v2/filters/rollback_buffer), which counts blocks, counts the same blocks
+after this filter as after `SplitBlock`, and
 [`SplitBlock`'s notes](/oura/v2/filters/midnight_split_block#with-a-cursor) on the cursor apply
 as they are, its known limit included: a stop in the middle of a block can lose the rest of it.
 
@@ -333,11 +334,12 @@ What to know about them:
   data is that event; any other value is a `misc` event of version 0, whose data is the whole
   value, and has no name; and a value whose data takes more than 1 KiB, as the ledger counts it,
   is no event at all, and is not counted.
-- **Contract events as typed records begin with Ledger 9.** A Ledger 8 contract can log too:
-  its ledger keeps the value as it is, with no event type. The filter does not read Ledger 8
-  logs. A Ledger 8 transaction has no contract event records, its `contract_event_count` is 0,
-  and its `unreadable_log_count`, and each of its contract actions', is `null`: there is no
-  count of events missing, as there are no events to miss.
+- **Ledger 8 logs are not read.** A Ledger 8 contract can log too: its ledger keeps the value as
+  it is, with no event type. The filter does not read those logs, so it sends no contract event
+  records for a Ledger 8 transaction. Its `contract_event_count` is 0 because no records follow
+  it, not because its contracts logged nothing. Its `unreadable_log_count`, and each of its
+  contract actions', is `null`: that count is of logs the filter reads and cannot turn into
+  records, so it does not apply where no logs are read.
 
 ### Ledger versions
 
@@ -354,9 +356,10 @@ with guaranteed and fallible parts, contract calls, deployments and maintenance 
 unshielded and shielded offers, Dust spends and registrations, and reward and bridge claims. So
 the record has every field for both versions, with the same meaning. What differs is inside the bytes: Ledger 8 signs with Schnorr
 keys only, where Ledger 9 also takes ECDSA keys. An `owner` is the hash of the key either way.
-The one exception is the contract events: they begin with Ledger 9, so a Ledger 8 transaction
-has none, its `contract_event_count` is 0, and its `unreadable_log_count`, and each contract
-action's, is `null` (see [Contract events](#contract-events)).
+The one exception is the contract events: the filter does not read Ledger 8 logs, so no contract
+event records follow a Ledger 8 transaction, its `contract_event_count` is 0, and its
+`unreadable_log_count`, and each contract action's, is `null`, as that count does not apply (see
+[Contract events](#contract-events)).
 
 What is known of the Ledger 8 set: its own crates are pinned to exact versions, and the crates it
 shares with the Ledger 9 set (`midnight-base-crypto`, `midnight-serialize`,
@@ -374,7 +377,8 @@ the SHA-256 of its bytes, with the contract, entry point, fee and expiry that it
   not write right before its `log` is counted, not read. An event's data is given in hex, as no
   published layout was found for any type, and only `misc` events have been seen on chain: see
   [Contract events](#contract-events).
-- **Ledger 8 logs are not read.** Contract events as typed records begin with Ledger 9.
+- **Ledger 8 logs are not read.** No contract event records follow a Ledger 8 transaction, and
+  its `contract_event_count` of 0 does not mean its contracts logged nothing.
 - **Only `applied` has been seen on chain.** The other statuses, and the marks of a partly
   applied transaction, rest on the node's and the ledger's source and on built events: see
   [What has been seen on chain](#what-has-been-seen-on-chain).

@@ -32,13 +32,18 @@ chain does not have stops the file from loading, with an error that names the ch
 its sources.
 
 Filters are looked up the same way. `Noop`, `IntoJson`, `RollbackBuffer`, `WorkStats` and
-`WasmPlugin` do not look inside a record, so every chain has them. `SplitBlock`, `ParseCbor`,
-`Select` and `LegacyV1` read Cardano records, so only Cardano has them. A `[[filters]]` entry
-whose `type` the chain does not have stops the file from loading, with an error that names the
-chain and lists its filters. A stage that needs Cardano network settings (the N2N and N2C sources, the
-`LegacyV1` filter and the Elasticsearch sink) stops the pipeline at start under a Midnight
-chain. Under `name = "midnight"` the Cardano keys below do not apply: see
-[Midnight networks](#midnight-networks).
+`WasmPlugin` do not look inside a record, so every chain has them. `ParseCbor`, `Select` and
+`LegacyV1` read Cardano records, so only Cardano has them. Midnight has its own
+[`ParseBlock`](/oura/v2/filters/parse_block),
+[`SplitBlock`](/oura/v2/filters/midnight_split_block) and
+[`ParseTransaction`](/oura/v2/filters/midnight_parse_transaction). `SplitBlock` is in both lists:
+under Cardano it names Cardano's [`SplitBlock`](/oura/v2/filters/split_block), and under
+Midnight it names Midnight's own. A `[source]` or `[[filters]]` entry whose `type` the chain
+does not have, such as the N2N or N2C source or the `LegacyV1` filter under a Midnight chain,
+stops the file from loading, with an error that names the chain and lists what it has. Sinks are
+not looked up by chain: the Elasticsearch sink, which needs Cardano network settings, loads
+under a Midnight chain but stops the pipeline at start. Under `name = "midnight"` the Cardano
+keys below do not apply: see [Midnight networks](#midnight-networks).
 
 Each chain also names the number in an event's `point`: Cardano writes `slot`, Midnight
 writes `height`.
