@@ -14,8 +14,18 @@ use oura::framework::*;
 const FIRST_EVENT: Duration = Duration::from_secs(5);
 
 /// Once a stage has started writing, how long it must stay quiet before we
-/// take its output as complete.
-const QUIET: Duration = Duration::from_millis(500);
+/// take its output as complete, when the caller does not say how many events
+/// to expect. Each record can take a while on a busy machine, such as one
+/// running two test suites at once, so this is far longer than any stage
+/// takes on an idle one. A caller that knows how many events to expect
+/// passes the count instead, and does not wait for it.
+const QUIET: Duration = Duration::from_secs(2);
+
+/// Once a stage has sent as many events as the caller expects, how long we
+/// still listen for more. A stage sends the events of one input right after
+/// each other, so an extra one comes within milliseconds on an idle machine;
+/// this leaves it room on a busy one, and costs each test that much once.
+const EXTRA: Duration = Duration::from_millis(250);
 
 /// A pipeline context on `chain`, starting at `intersect`.
 pub fn context(chain: ChainConfig, intersect: IntersectConfig) -> Context {
@@ -48,8 +58,10 @@ pub fn policy(max_retries: usize) -> gasket::runtime::Policy {
 
 /// Sends events through a running stage and collects what comes out.
 ///
-/// With `expected`, it waits up to [`FIRST_EVENT`] for each event and stops
-/// once it has that many. Without it, it waits up to [`FIRST_EVENT`] for the
+/// With `expected`, it waits up to [`FIRST_EVENT`] for each event until it
+/// has that many, then keeps what else comes until the stage has been quiet
+/// for [`EXTRA`], so that a caller's count or golden comparison sees a stage
+/// that sends too much. Without it, it waits up to [`FIRST_EVENT`] for the
 /// first event and then stops once the stage has been quiet for [`QUIET`].
 /// A stage that fails produces nothing, so the result comes back short and
 /// the caller's assertion catches it.
@@ -109,11 +121,12 @@ pub async fn run_stage_live(
 
     let mut out = Vec::new();
 
-    while expected.is_none_or(|n| out.len() < n) {
-        let wait = if out.is_empty() || expected.is_some() {
-            FIRST_EVENT
-        } else {
-            QUIET
+    loop {
+        let wait = match expected {
+            Some(n) if out.len() >= n => EXTRA,
+            Some(_) => FIRST_EVENT,
+            None if out.is_empty() => FIRST_EVENT,
+            None => QUIET,
         };
 
         match tokio::time::timeout(wait, output.recv()).await {
