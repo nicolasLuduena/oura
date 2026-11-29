@@ -3,9 +3,9 @@
 
 #![allow(unexpected_cfgs)]
 
-use std::time::Duration;
+mod common;
 
-use gasket::messaging::tokio::connect_ports;
+use common::run_stage;
 use oura::filters;
 use oura::framework::cardano::legacy_v1::{Era, EventData};
 use oura::framework::*;
@@ -58,72 +58,19 @@ fn header_version(block: &MultiEraBlock) -> u64 {
     }
 }
 
-fn context() -> Context {
-    Context {
-        chain: ChainConfig::default(),
-        intersect: IntersectConfig::Origin,
-        current_dir: std::env::temp_dir(),
-        breadcrumbs: Breadcrumbs::from_points(vec![], 1),
-    }
-}
+/// Sends one block through a running stage and collects up to `expected`
+/// events.
+async fn run_block(config: filters::Config, block: Vec<u8>, expected: usize) -> Vec<ChainEvent> {
+    let event = ChainEvent::Apply(Point::Origin, cardano::Record::CborBlock(block).into());
 
-fn policy() -> gasket::runtime::Policy {
-    let retry = gasket::retries::Policy {
-        max_retries: 0,
-        backoff_unit: Duration::from_millis(1),
-        backoff_factor: 1,
-        max_backoff: Duration::from_millis(1),
-        dismissible: false,
-    };
-
-    gasket::runtime::Policy {
-        tick_timeout: None,
-        bootstrap_retry: retry.clone(),
-        work_retry: retry.clone(),
-        teardown_retry: retry,
-    }
-}
-
-/// Sends one block through a running stage and collects what comes out, up to
-/// `expected` events. A stage that fails on the block produces nothing, so the
-/// count falls short and the caller's assertion catches it.
-async fn run_stage(config: filters::Config, block: Vec<u8>, expected: usize) -> Vec<ChainEvent> {
-    let mut stage = config.bootstrapper(&context()).unwrap();
-
-    let mut input = FilterOutputPort::default();
-    let mut output = FilterInputPort::default();
-    connect_ports(&mut input, stage.borrow_input(), 100);
-    connect_ports(stage.borrow_output(), &mut output, 100);
-
-    let tether = stage.spawn(policy());
-
-    input
-        .send(ChainEvent::apply(
-            Point::Origin,
-            cardano::Record::CborBlock(block),
-        ))
-        .await
-        .unwrap();
-
-    let mut events = Vec::new();
-
-    while events.len() < expected {
-        match tokio::time::timeout(Duration::from_secs(5), output.recv()).await {
-            Ok(Ok(message)) => events.push(message.payload),
-            _ => break,
-        }
-    }
-
-    tether.dismiss_stage().ok();
-
-    events
+    run_stage(config, vec![event], Some(expected)).await
 }
 
 async fn parses_into_a_block(fixture: &Fixture) {
     let bytes = fixture.bytes();
     let txs = MultiEraBlock::decode(&bytes).unwrap().txs().len();
 
-    let events = run_stage(
+    let events = run_block(
         filters::Config::ParseCbor(filters::parse_cbor::Config::default()),
         bytes,
         1,
@@ -147,7 +94,7 @@ async fn splits_into_txs(fixture: &Fixture) {
     let bytes = fixture.bytes();
     let txs = MultiEraBlock::decode(&bytes).unwrap().txs().len();
 
-    let events = run_stage(
+    let events = run_block(
         filters::Config::SplitBlock(filters::split_block::Config::default()),
         bytes,
         txs,
@@ -169,7 +116,7 @@ async fn splits_into_txs(fixture: &Fixture) {
 }
 
 async fn reports_its_legacy_era(fixture: &Fixture) {
-    let events = run_stage(
+    let events = run_block(
         filters::Config::LegacyV1(filters::legacy_v1::Config::default()),
         fixture.bytes(),
         1,

@@ -5,10 +5,11 @@
 //! Run with `UPDATE_GOLDENFILES=1` to rewrite the golden files after an
 //! intended change to the output.
 
-use std::io::Write;
-use std::time::Duration;
+mod common;
 
-use gasket::messaging::tokio::connect_ports;
+use std::io::Write;
+
+use common::run_stage;
 use goldenfile::Mint;
 use oura::filters;
 use oura::framework::*;
@@ -29,61 +30,6 @@ fn block_point() -> Point {
 
 fn block_event() -> ChainEvent {
     ChainEvent::Apply(block_point(), cardano::Record::CborBlock(block()).into())
-}
-
-fn context() -> Context {
-    Context {
-        chain: ChainConfig::default(),
-        intersect: IntersectConfig::Origin,
-        current_dir: std::env::temp_dir(),
-        breadcrumbs: Breadcrumbs::from_points(vec![], 1),
-    }
-}
-
-fn policy() -> gasket::runtime::Policy {
-    let retry = gasket::retries::Policy {
-        max_retries: 0,
-        backoff_unit: Duration::from_millis(1),
-        backoff_factor: 1,
-        max_backoff: Duration::from_millis(1),
-        dismissible: false,
-    };
-
-    gasket::runtime::Policy {
-        tick_timeout: None,
-        bootstrap_retry: retry.clone(),
-        work_retry: retry.clone(),
-        teardown_retry: retry,
-    }
-}
-
-/// Sends events through a running stage and collects everything that comes
-/// out until the stage goes quiet.
-async fn run_stage(config: filters::Config, events: Vec<ChainEvent>) -> Vec<ChainEvent> {
-    let mut stage = config.bootstrapper(&context()).unwrap();
-
-    let mut input = FilterOutputPort::default();
-    let mut output = FilterInputPort::default();
-    connect_ports(&mut input, stage.borrow_input(), 1000);
-    connect_ports(stage.borrow_output(), &mut output, 1000);
-
-    let tether = stage.spawn(policy());
-
-    for event in events {
-        input.send(event.into()).await.unwrap();
-    }
-
-    let mut out = Vec::new();
-
-    while let Ok(Ok(message)) =
-        tokio::time::timeout(Duration::from_millis(500), output.recv()).await
-    {
-        out.push(message.payload);
-    }
-
-    tether.dismiss_stage().ok();
-
-    out
 }
 
 fn split_block() -> filters::Config {
@@ -125,29 +71,29 @@ fn cbor_block_json() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cbor_tx_json() {
-    let txs = run_stage(split_block(), vec![block_event()]).await;
+    let txs = run_stage(split_block(), vec![block_event()], None).await;
 
     assert_golden("cbor_tx.jsonl", txs);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn parsed_block_json() {
-    let blocks = run_stage(parse_cbor(), vec![block_event()]).await;
+    let blocks = run_stage(parse_cbor(), vec![block_event()], None).await;
 
     assert_golden("parsed_block.jsonl", blocks);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn parsed_tx_json() {
-    let txs = run_stage(split_block(), vec![block_event()]).await;
-    let parsed = run_stage(parse_cbor(), txs).await;
+    let txs = run_stage(split_block(), vec![block_event()], None).await;
+    let parsed = run_stage(parse_cbor(), txs, None).await;
 
     assert_golden("parsed_tx.jsonl", parsed);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn legacy_v1_json() {
-    let events = run_stage(legacy_v1(), vec![block_event()]).await;
+    let events = run_stage(legacy_v1(), vec![block_event()], None).await;
 
     assert_golden("legacy_v1.jsonl", events);
 }
