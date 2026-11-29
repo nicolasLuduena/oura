@@ -8,11 +8,10 @@ mod common;
 use std::time::Duration;
 
 use common::midnight::{
-    metadata, point, preprod_block, preprod_events, raw_block, raw_block_with_events, unhex,
-    PREPROD, PREPROD_VERSION,
+    metadata, parse_block, point, preprod_block, preprod_events, raw_block, raw_block_with_events,
+    unhex, PREPROD, PREPROD_VERSION,
 };
 use common::{run_stage_live, run_stage_on};
-use oura::filters;
 use oura::framework::midnight::{RawBlock, RuntimeMetadata};
 use oura::framework::*;
 use serde_json::{json, Value};
@@ -24,10 +23,6 @@ fn metadata_then_block(height: u64) -> Vec<ChainEvent> {
         ChainEvent::Apply(point(height - 1), metadata(PREPROD_VERSION).into()),
         ChainEvent::Apply(point(height), raw_block(height, PREPROD_VERSION).into()),
     ]
-}
-
-fn parse_block() -> filters::Config {
-    filters::Config::Midnight(filters::midnight::Config::ParseBlock(Default::default()))
 }
 
 async fn parse(events: Vec<ChainEvent>) -> Vec<ChainEvent> {

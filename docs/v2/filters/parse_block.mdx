@@ -244,3 +244,5 @@ A block whose runtime events the filter could not read has `null` for `events`, 
 The [Data Dictionary](/oura/v2/reference/data_dictionary#midnight-records) describes each
 field. A Midnight transaction is the `midnight_tx` argument of a
 `Midnight.send_mn_transaction` extrinsic, as bytes in hex; this filter does not read inside it.
+To get each transaction as its own record, add Midnight's
+[`SplitBlock`](/oura/v2/filters/midnight_split_block) after this filter.

@@ -43,6 +43,7 @@ The `record` is one of the following variants, determined by the source and the 
 | Midnight raw block | [Midnight JSON-RPC](/oura/v2/sources/json_rpc) | `{ "runtime_version": <number>, "hex": "<block-hex>", "events": "<events-hex>" }` — the SCALE-encoded Midnight block and its runtime events. |
 | Midnight metadata | [Midnight JSON-RPC](/oura/v2/sources/json_rpc) | `{ "runtime_version": <number>, "metadata": "<metadata-hex>" }` — the runtime metadata raw blocks are read with. |
 | Midnight parsed block | [Midnight ParseBlock](/oura/v2/filters/parse_block) | `{ "header": { … }, "extrinsics": [ … ], "events": [ … ] }` — see [Midnight records](#midnight-records). |
+| Midnight raw transaction | [Midnight SplitBlock](/oura/v2/filters/midnight_split_block) | `{ "extrinsic": <number>, "block_time": <number or null>, "hex": "<transaction-hex>" }` — one Midnight transaction, as its block holds it. |
 
 ## Available Events (ParseCbor Filter)
 
@@ -150,7 +151,27 @@ Inside them, each value is written this way:
 - lists, arrays and tuples are lists.
 
 A Midnight transaction is the `midnight_tx` argument of a `Midnight.send_mn_transaction`
-extrinsic.
+extrinsic. The [`SplitBlock`](/oura/v2/filters/midnight_split_block) filter sends each one as a
+[raw transaction](#raw-transaction).
+
+### Raw transaction
+
+Made by Midnight's [`SplitBlock`](/oura/v2/filters/midnight_split_block) filter from a parsed
+block, one per Midnight transaction, in block order. Its point is its block's point, which
+gives the block's height and hash.
+
+```json
+{ "extrinsic": 3, "block_time": 1794420840000, "hex": "6d69646e696768743a7472616e73616374696f6e5b7631325d…" }
+```
+
+| field | what it is |
+|---|---|
+| `extrinsic` | the `index` of the extrinsic of the block that carries the transaction |
+| `block_time` | when the block was made, in milliseconds since the Unix epoch, from the `now` argument of the block's `Timestamp.set` extrinsic; `null` when the block has no `Timestamp.set` extrinsic, or has one that could not be read |
+| `hex` | the transaction as the block holds it: the `midnight_tx` argument of a `Midnight.send_mn_transaction` extrinsic. It starts with the text `midnight:transaction[` and names the ledger version it is in |
+
+The record does not carry the block's runtime events, so a transaction alone does not say
+whether it was applied.
 
 ## Available Events (Legacy V1 Filter)
 

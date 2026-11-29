@@ -22,7 +22,11 @@ after it. Until then it waits in memory, where a rollback can still remove it.
 The buffer works on whole blocks. Records that share a point belong to one block, such as the
 transactions [`SplitBlock`](/oura/v2/filters/split_block) makes from a block, so the filter can sit before or after such a
 filter: a block's records are held together and sent together, in order. A block none of whose
-records reach the filter, because it was empty or a filter removed them all, is not counted.
+records reach the filter, because it was empty or a filter removed them all, is not counted, so
+a held block waits for `min_depth` more blocks that do reach the buffer. After a filter that
+leaves many blocks with no record, such as Midnight's
+[`SplitBlock`](/oura/v2/filters/midnight_split_block) on a quiet chain, that wait can be long:
+put the buffer before such a filter.
 
 ## What happens on a rollback
 
@@ -61,8 +65,10 @@ min_depth = 6
   events, at the cost of more latency. `0` forwards every event as it arrives.
 
 :::caution[Trade-off: latency]
-The pipeline won't emit anything until the buffer fills, and each event reaches the sink a
-fixed delay later (proportional to `min_depth`). Throughput is unaffected once the buffer is
+The pipeline won't emit anything until the buffer fills, and each event reaches the sink once
+`min_depth` more blocks have reached the buffer after its own. Only the blocks whose records
+reach the buffer count, so a filter before it that removes whole blocks makes the wait longer.
+Throughput is unaffected once the buffer is
 primed, thanks to Oura's pipelining — but a rollback that reaches the sink empties the buffer
 and adds the warm-up delay again.
 :::

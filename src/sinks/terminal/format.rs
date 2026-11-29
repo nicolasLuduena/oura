@@ -130,6 +130,18 @@ impl LogLine {
 
                 log
             }
+            #[cfg(feature = "midnight")]
+            Record::Midnight(midnight::Record::RawTransaction(tx)) => {
+                let mut log = LogLine::new("TX", Color::DarkBlue);
+                log.max_width = max_width;
+                log.content = format!(
+                    "raw Midnight transaction, extrinsic {}, {} bytes",
+                    tx.extrinsic,
+                    tx.bytes.len()
+                );
+
+                log
+            }
             Record::GenericJson(_json) => {
                 todo!("GenericJson not implemented yet")
             }

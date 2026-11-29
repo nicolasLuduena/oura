@@ -11,10 +11,12 @@ use super::{into_json, noop, rollback_buffer, work_stats, Bootstrapper};
 use super::wasm_plugin;
 
 pub mod parse_block;
+pub mod split_block;
 
 /// One of Midnight's own filters.
 pub enum Config {
     ParseBlock(parse_block::Config),
+    SplitBlock(split_block::Config),
 }
 
 impl Config {
@@ -22,12 +24,14 @@ impl Config {
     pub fn name(&self) -> &'static str {
         match self {
             Config::ParseBlock(_) => "ParseBlock",
+            Config::SplitBlock(_) => "SplitBlock",
         }
     }
 
     pub fn bootstrapper(self, ctx: &Context) -> Result<Bootstrapper, Error> {
         match self {
             Config::ParseBlock(c) => Ok(Bootstrapper::ParseBlock(c.bootstrapper(ctx)?)),
+            Config::SplitBlock(c) => Ok(Bootstrapper::MidnightSplitBlock(c.bootstrapper(ctx)?)),
         }
     }
 }
@@ -50,6 +54,7 @@ pub enum Listed {
     WasmPlugin(wasm_plugin::Config),
 
     ParseBlock(parse_block::Config),
+    SplitBlock(split_block::Config),
 }
 
 impl From<Listed> for super::Config {
@@ -66,6 +71,7 @@ impl From<Listed> for super::Config {
             Listed::WasmPlugin(c) => Any::WasmPlugin(c),
 
             Listed::ParseBlock(c) => Any::Midnight(Config::ParseBlock(c)),
+            Listed::SplitBlock(c) => Any::Midnight(Config::SplitBlock(c)),
         }
     }
 }

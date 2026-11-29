@@ -1,0 +1,159 @@
+---
+title: Midnight Split Block filter
+sidebar:
+  label: Midnight Split Block
+  order: 10
+---
+
+On a [Midnight](https://midnight.network/) chain, the `SplitBlock` filter turns each parsed
+block into its Midnight transactions: one raw transaction record per transaction, in block
+order. If a block holds 3 transactions, the next stage receives 3 events; a block with none
+gives none. Add it when you want to work with transactions rather than whole blocks.
+
+It does not read inside a transaction, so it needs nothing but the parsed block.
+
+:::caution[Requires a custom build]
+The filter isn't in the default binary. Build Oura with the `midnight` feature — see
+[Install from source](/oura/v2/installation/from_source).
+:::
+
+## Configuration
+
+Filter names are looked up among the filters of the chain `[chain]` names. Cardano has a
+[`SplitBlock`](/oura/v2/filters/split_block) filter too: under `name = "midnight"` the name
+means this filter, and under Cardano it means Cardano's. The filter reads parsed blocks, so
+[`ParseBlock`](/oura/v2/filters/parse_block) must come before it:
+
+```toml title="daemon.toml"
+[chain]
+name = "midnight"
+type = "preprod"
+
+[source]
+type = "JsonRpc"
+url = "ws://127.0.0.1:9944"
+
+[intersect]
+type = "Tip"
+
+[[filters]]
+type = "ParseBlock"
+
+[[filters]]
+type = "SplitBlock"
+
+[sink]
+type = "Stdout"
+```
+
+This filter takes no additional options.
+
+## What it does
+
+A Midnight transaction is opaque bytes: the `midnight_tx` argument of a
+`Midnight.send_mn_transaction` extrinsic. The filter looks for those extrinsics in each parsed
+block, and:
+
+- sends each transaction **in place of the block**, at the block's point, in the order of the
+  extrinsics. The parsed block does not go on;
+- sends the bytes **exactly as the block holds them**. They start with the text
+  `midnight:transaction[`, and say which ledger version they are in;
+- turns an `undo` of a block into an `undo` of each of its transactions, **last first**, so that
+  undoing a block reverses the order its transactions were applied in. The
+  [Midnight JSON-RPC](/oura/v2/sources/json_rpc) source sends a `reset` on a rollback, never an
+  `undo`, but the filter handles one all the same;
+- passes every `reset` and every other record through untouched: raw blocks, the metadata
+  record, Cardano records and JSON.
+
+**`ParseBlock` must come first.** Without it the filter sees raw blocks, which it passes on as
+they are, so the sink gets raw blocks and no transactions.
+
+**The runtime events go with the block.** A parsed block carries its
+[runtime events](/oura/v2/filters/parse_block#runtime-events), the only place that says
+whether a transaction was applied. The raw transaction records do not carry them yet, so after
+this filter they are gone. Leave the filter out to keep them.
+
+**An extrinsic `ParseBlock` could not read gives no transaction.** `ParseBlock` keeps such an
+extrinsic in its block, with its bytes and an `error`, but without the pallet and call it names,
+so nothing in it can be trusted to tell a Midnight transaction from any other extrinsic. The
+filter sends nothing for it and logs a warning that names the block and the extrinsic's index.
+It does the same for a `Midnight.send_mn_transaction` extrinsic whose `midnight_tx` is not
+bytes, which a runtime upgrade that changes the call could cause.
+
+## With a cursor
+
+:::caution[Blocks without transactions do not move the cursor]
+The [cursor](/oura/v2/advanced/stateful_cursor) saves the position of an event only once the
+sink has handled it. This filter sends nothing for a block without Midnight transactions, and
+`ParseBlock` drops the metadata record. So only blocks that hold a transaction, and resets, move
+the cursor. Most Midnight blocks hold none.
+
+After a quiet stretch, a restart resumes after the last block that held a transaction, and reads
+every block since again. For each of those blocks the source reads the runtime events from the
+node's state, and at start it reads the runtime metadata from that state too. A node that prunes
+old state keeps only the state of its recent blocks (a Substrate node keeps the last 256 by
+default), and rejects the requests for older ones. The source asks again as often as the
+[`[retries]` policy](/oura/v2/advanced/retry_policy) allows, then stops. Every later restart
+fails the same way.
+
+So with a cursor that persists, use an archive node: it keeps the state of every block. If a
+restart already fails this way, point the source at an archive node, or remove the cursor (its
+file, or its Redis key) to start from `[intersect]` again. Removing it skips the blocks since the
+last saved one, unless `[intersect]` starts before them.
+:::
+
+## With RollbackBuffer
+
+Put [`RollbackBuffer`](/oura/v2/filters/rollback_buffer) before `ParseBlock` and `SplitBlock`,
+so that it counts every block:
+
+```toml title="daemon.toml"
+[[filters]]
+type = "RollbackBuffer"
+min_depth = 6
+
+[[filters]]
+type = "ParseBlock"
+
+[[filters]]
+type = "SplitBlock"
+```
+
+The buffer counts only the blocks whose records reach it. After this filter, only blocks that
+hold a transaction reach it, so a transaction waits until `min_depth` more blocks with
+transactions have come. On a quiet chain that can take hours.
+
+## Known limits
+
+- **A stop in the middle of a block can lose the rest of it.** The cursor saves a block's point
+  once the sink has handled the first record at that point, so if Oura stops between a block's
+  transactions after that save, a restart resumes after the block and its other transactions are
+  not sent; every Oura filter that splits a block into several records works this way.
+- **A transaction inside another call is not found.** The filter reads only each extrinsic's own
+  call, so a `Midnight.send_mn_transaction` wrapped in another call, such as a governance or
+  scheduler call, gives no transaction.
+
+## Output
+
+Each event carries one transaction, at its block's point:
+
+```json
+{
+  "event": "apply",
+  "point": { "height": 3379902, "hash": "700cf887f05e049f2a9ea70a9ac9db6188c3a3598384c67127f45cc48d15a414" },
+  "record": {
+    "extrinsic": 3,
+    "block_time": 1794420840000,
+    "hex": "6d69646e696768743a7472616e73616374696f6e5b7631325d287369676e61747572655b76325d…"
+  }
+}
+```
+
+- `extrinsic`: the `index` of the extrinsic of the block that carries the transaction;
+- `block_time`: when the block was made, in milliseconds since the Unix epoch, as the block's
+  `Timestamp.set` extrinsic says. `null` when the block has no `Timestamp.set` extrinsic, or
+  has one that could not be read;
+- `hex`: the transaction's bytes, in hex.
+
+The block's height and hash are in the point. The
+[Data Dictionary](/oura/v2/reference/data_dictionary#raw-transaction) describes the record.

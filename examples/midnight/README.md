@@ -31,6 +31,24 @@ Without `ParseBlock`, each record holds the raw block and its runtime events in 
 runtime version, and the metadata reaches the sink too, as a record of its own of about 236 KB
 of hex, after each start, runtime upgrade and rollback.
 
+## Transactions
+
+To print each Midnight transaction rather than whole blocks, uncomment the `SplitBlock` filter
+in `daemon.toml`. Under `name = "midnight"` that name is Midnight's own filter: it sends each
+parsed block's transactions on in place of the block, one event each, in block order, at the
+block's point. Each record has the `extrinsic` that carries the transaction, the block's
+`block_time`, and the transaction's bytes in `hex`. The block's runtime events, which say whether
+a transaction was applied, do not go with them.
+
+Keep `RollbackBuffer`, if you use it, before `ParseBlock`, as `daemon.toml` has it: after
+`SplitBlock` it would count only the blocks that hold a transaction. With a cursor, read the
+caution in [Resume after a restart](#resume-after-a-restart) first.
+
+```mermaid
+flowchart LR
+  src[JsonRpc source] --> parse[ParseBlock filter] --> split[SplitBlock filter] --> sink[Stdout sink]
+```
+
 ## Rollbacks
 
 The node can change to another fork. The source then sends a `reset` event to the last block
@@ -61,6 +79,24 @@ path = "./cursor.json"
 
 Once `cursor.json` holds a block, a restart continues right after it and `[intersect]` is not
 used.
+
+> [!CAUTION]
+> **With `SplitBlock`, blocks without transactions do not move the cursor.** The cursor saves
+> the position of an event only once the sink has handled it. `SplitBlock` sends nothing for a
+> block without Midnight transactions, and `ParseBlock` drops the metadata record. So only blocks
+> that hold a transaction, and resets, move the cursor. Most Midnight blocks hold none.
+>
+> After a quiet stretch, a restart resumes after the last block that held a transaction, and
+> reads every block since again. For each of those blocks the source reads the runtime events
+> from the node's state, and at start it reads the runtime metadata from that state too. A node
+> that prunes old state keeps only the state of its recent blocks (a Substrate node keeps the
+> last 256 by default), and rejects the requests for older ones. The source asks again as often
+> as `[retries]` allows, then stops. Every later restart fails the same way.
+>
+> So with `SplitBlock` and a file cursor, use an archive node: it keeps the state of every
+> block. If a restart already fails this way, point `url` at an archive node, or delete
+> `cursor.json` to start from `[intersect]` again. Deleting it skips the blocks since the last
+> saved one, unless `[intersect]` starts before them.
 
 ## Run
 

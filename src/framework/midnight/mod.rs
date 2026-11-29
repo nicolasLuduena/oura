@@ -124,6 +124,27 @@ pub enum Record {
     /// A block read with its runtime's metadata. The `ParseBlock` filter
     /// makes these from raw blocks.
     ParsedBlock(Block),
+
+    /// A Midnight transaction as its block holds it. The `SplitBlock` filter
+    /// makes these from parsed blocks.
+    RawTransaction(RawTransaction),
+}
+
+/// A Midnight transaction as its block holds it: the bytes of the
+/// `midnight_tx` argument of a `Midnight.send_mn_transaction` extrinsic.
+/// The event's point is the point of its block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawTransaction {
+    /// The `index` of the extrinsic of the block that carries the
+    /// transaction.
+    pub extrinsic: u32,
+    /// When the block was made, in milliseconds since the Unix epoch, as its
+    /// `Timestamp.set` extrinsic says, or `None` when the block has no such
+    /// extrinsic, or has one whose `now` argument could not be read.
+    pub block_time: Option<u64>,
+    /// The transaction, which says which ledger version it is in. It starts
+    /// with the text `midnight:transaction[`.
+    pub bytes: Vec<u8>,
 }
 
 /// A block as the chain stores it, and the runtime events it recorded.
@@ -200,6 +221,14 @@ pub struct Call {
     pub args: Map<String, JsonValue>,
     /// Whether the extrinsic carries a signature.
     pub signed: bool,
+}
+
+impl Call {
+    /// Whether this is the call `name` of `pallet`, such as
+    /// `call.is("Midnight", "send_mn_transaction")`.
+    pub fn is(&self, pallet: &str, name: &str) -> bool {
+        self.pallet == pallet && self.name == name
+    }
 }
 
 impl From<Header> for JsonValue {
@@ -309,6 +338,11 @@ impl From<Record> for JsonValue {
                 "metadata": hex::encode(x.bytes),
             }),
             Record::ParsedBlock(x) => x.into(),
+            Record::RawTransaction(x) => json!({
+                "extrinsic": x.extrinsic,
+                "block_time": x.block_time,
+                "hex": hex::encode(x.bytes),
+            }),
         }
     }
 }
