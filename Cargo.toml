@@ -20,8 +20,17 @@ zeromq = ["zmq"]
 u5c = ["utxorpc", "futures"]
 mithril = ["mithril-client"]
 hydra = ["tungstenite", "tokio-tungstenite", "futures-util", "bytes"]
-# Follow a Midnight node over its JSON-RPC API, on ws:// or wss://
-midnight = ["tokio-tungstenite", "tokio-tungstenite/rustls-tls-webpki-roots", "futures-util"]
+# Follow a Midnight node over its JSON-RPC API, on ws:// or wss://, and read its
+# blocks with the runtime metadata
+midnight = [
+    "tokio-tungstenite",
+    "tokio-tungstenite/rustls-tls-webpki-roots",
+    "futures-util",
+    "frame-metadata",
+    "scale-info",
+    "scale-value",
+    "parity-scale-codec",
+]
 # kafka's only TLS backend is openssl-sys; pull vendored OpenSSL alongside it so
 # `--features kafka` (and `--all-features`) build on targets without a system
 # OpenSSL (e.g. windows-msvc). Not part of the default/release bundle.
@@ -111,6 +120,11 @@ tokio-tungstenite = { version = "0.24.0", optional = true }
 futures-util = { version = "0.3", optional = true }
 bytes = { version = "1.7.2", optional = true }
 zmq = { version = "0.10.0", optional = true }
+# Substrate's runtime metadata and SCALE codec, to read Midnight blocks
+frame-metadata = { version = "23.0.1", optional = true }
+scale-info = { version = "2.11.6", optional = true }
+scale-value = { version = "0.18.2", optional = true, default-features = false }
+parity-scale-codec = { version = "3.7.5", optional = true }
 
 [dev-dependencies]
 goldenfile = "1.7.3"

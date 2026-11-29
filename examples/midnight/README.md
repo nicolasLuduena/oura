@@ -1,20 +1,29 @@
 # Midnight
 
-Follow a Midnight node from its newest block and print each block to standard output.
+Follow a Midnight node from its newest block, read each block, and print it to standard
+output.
 
 ## Pipeline
 
 ```mermaid
 flowchart LR
-  src[JsonRpc source] --> sink[Stdout sink]
+  src[JsonRpc source] --> parse[ParseBlock filter] --> sink[Stdout sink]
 ```
 
 - **Chain** — `name = "midnight"`: the pipeline follows a Midnight chain.
 - **Source** — `JsonRpc`: connects to the node's JSON-RPC API at `url` and starts at the
   node's current head (`[intersect] type = "Tip"`). The comments in `daemon.toml` show how to
   start at the genesis block (`Origin`) or right after a given block (`Point`).
+- **Filter** — `ParseBlock`: reads each raw block with the runtime metadata the source sends
+  ahead of it, into the header fields and the extrinsics: for each, the pallet and call it
+  names, the call's arguments, whether it is signed, and its bytes in hex. The filter keeps the
+  metadata and does not pass it on.
 - **Sink** — `Stdout`: prints one JSON event per line. Each point shows the block's `height`
-  and `hash`, and each record holds the raw block in hex.
+  and `hash`, and each record holds the parsed block.
+
+Without `ParseBlock`, each record holds the raw block in hex with its runtime version, and the
+metadata reaches the sink too, as a record of its own of about 236 KB of hex, after each start,
+runtime upgrade and rollback.
 
 ## Rollbacks
 
@@ -28,7 +37,8 @@ takes back more still reaches it as a `reset`.
 ## Prerequisites
 
 - A Midnight node with its RPC API on `ws://127.0.0.1:9944`, the default port. Change `url`
-  to use another node; `wss://` URLs work too.
+  to use another node; `wss://` URLs work too. To start far behind the head, the node must still
+  have old state, to give the runtime metadata of old blocks: use an archive node.
 - Built with the `midnight` feature.
 
 ## Resume after a restart

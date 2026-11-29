@@ -44,13 +44,19 @@ fn legacy_v1() -> filters::Config {
 }
 
 fn assert_golden(name: &str, events: Vec<ChainEvent>) {
+    assert_golden_on(Chain::Cardano, name, events);
+}
+
+/// Writes each event as JSON, as a pipeline on `chain` writes it, to the
+/// golden file `name`.
+fn assert_golden_on(chain: Chain, name: &str, events: Vec<ChainEvent>) {
     assert!(!events.is_empty(), "{name}: no events");
 
     let mut mint = Mint::new("tests/record_json");
     let mut golden = mint.new_goldenfile(name).unwrap();
 
     for event in events {
-        let line = event.into_json(Chain::Cardano).to_string();
+        let line = event.into_json(chain).to_string();
         writeln!(golden, "{line}").unwrap();
     }
 }
@@ -105,4 +111,72 @@ fn generic_json_json() {
         "generic_json.jsonl",
         vec![ChainEvent::Apply(block_point(), record)],
     );
+}
+
+/// The Midnight record kinds, from real preprod blocks: 3379901, which holds
+/// no Midnight transaction, and 3379902, which holds one.
+#[cfg(feature = "midnight")]
+mod midnight_records {
+    use super::*;
+    use common::midnight::{point, preprod_metadata, PREPROD_VERSION};
+    use common::run_stage_on;
+    use oura::framework::midnight::RuntimeMetadata;
+
+    fn raw_block(height: u64) -> midnight::Record {
+        common::midnight::raw_block(height, PREPROD_VERSION)
+    }
+
+    /// The metadata, at the point of the block before 3379901, as the source
+    /// sends it ahead of that block.
+    fn metadata(bytes: Vec<u8>) -> ChainEvent {
+        let record = midnight::Record::Metadata(RuntimeMetadata {
+            runtime_version: PREPROD_VERSION,
+            bytes,
+        });
+
+        ChainEvent::Apply(point(3379900), record.into())
+    }
+
+    #[test]
+    fn midnight_raw_block_json() {
+        assert_golden_on(
+            Chain::Midnight,
+            "midnight_raw_block.jsonl",
+            vec![
+                ChainEvent::Apply(point(3379901), raw_block(3379901).into()),
+                ChainEvent::Undo(point(3379901), raw_block(3379901).into()),
+                ChainEvent::Reset(point(3379901)),
+            ],
+        );
+    }
+
+    #[test]
+    fn midnight_metadata_json() {
+        // The real metadata is about 118 KB, so its first bytes stand in.
+        let real = preprod_metadata();
+
+        assert_golden_on(
+            Chain::Midnight,
+            "midnight_metadata.jsonl",
+            vec![metadata(real[..16].to_vec())],
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn midnight_parsed_block_json() {
+        let real = preprod_metadata();
+
+        let events = vec![
+            metadata(real),
+            ChainEvent::Apply(point(3379901), raw_block(3379901).into()),
+            ChainEvent::Apply(point(3379902), raw_block(3379902).into()),
+        ];
+
+        let parse_block =
+            filters::Config::Midnight(filters::midnight::Config::ParseBlock(Default::default()));
+        let parsed = run_stage_on(ChainConfig::Midnight, parse_block, events, Some(2)).await;
+
+        assert_eq!(parsed.len(), 2);
+        assert_golden_on(Chain::Midnight, "midnight_parsed_block.jsonl", parsed);
+    }
 }

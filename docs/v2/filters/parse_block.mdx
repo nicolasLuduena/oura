@@ -1,0 +1,155 @@
+---
+title: Midnight Parse Block filter
+sidebar:
+  label: Midnight Parse Block
+  order: 9
+---
+
+The `ParseBlock` filter reads the raw blocks of a [Midnight](https://midnight.network/) chain
+into parsed blocks: the header fields, and for each extrinsic the pallet and call it names, the
+call's arguments, and whether it is signed. Add it when you want to read Midnight blocks; leave
+it out when you want them raw.
+
+:::caution[Requires a custom build]
+The filter isn't in the default binary. Build Oura with the `midnight` feature — see
+[Install from source](/oura/v2/installation/from_source).
+:::
+
+## Configuration
+
+`ParseBlock` is a Midnight filter, so `[chain]` must name Midnight:
+
+```toml title="daemon.toml"
+[chain]
+name = "midnight"
+
+[source]
+type = "JsonRpc"
+url = "ws://127.0.0.1:9944"
+
+[intersect]
+type = "Tip"
+
+[[filters]]
+type = "ParseBlock"
+
+[sink]
+type = "Stdout"
+```
+
+This filter takes no additional options. Under any other chain the file does not load: filter
+names are looked up among the filters of the chain `[chain]` names.
+
+## How it reads a block
+
+A Midnight block is SCALE-encoded, and SCALE carries no field names or type tags. Its bytes can
+be read only with the **runtime metadata** of the runtime version that built the block, which
+lists every type the runtime uses. Reading through the metadata needs no code per runtime
+version, so a runtime upgrade does not need a new Oura.
+
+Only the source talks to the node, so the [Midnight JSON-RPC](/oura/v2/sources/json_rpc#runtime-metadata)
+source sends the metadata down the pipeline as its own record, ahead of the first block that
+needs it. Each raw block carries the runtime version that built it. The filter:
+
+- keeps the metadata of each runtime version it receives, and **does not pass the metadata
+  on**: the sink never sees it, so it does not fill your output with a large record after each
+  start, runtime upgrade or rollback;
+- reads each raw block with the metadata of the block's runtime version, and sends on the
+  parsed block at the raw block's point. An `undo` of a raw block becomes an `undo` of the
+  parsed block;
+- passes every other record and every `reset` through untouched.
+
+The filter must come after the source with no filter in between that drops the metadata. A raw
+block whose runtime version's metadata the filter has not received stops the pipeline with an
+error that names the block and the version. Metadata that cannot be read stops it too, and so
+does a block that cannot be read at all: bytes that are not a block, a header that is not the
+block its event names, or extrinsics that cannot be told apart. Each time Oura starts, the
+source sends the metadata again before the first block, so the filter starts with nothing and
+still has what it needs.
+
+**One extrinsic the filter cannot read does not stop the pipeline.** It stays in the parsed
+block, in its place, with its `index` and its bytes in `hex`, `null` for its `pallet`, `call`,
+`args` and `signed`, and an `error` that says why. The filter logs a warning that names the block
+and the extrinsic's index. Otherwise the same block would stop the pipeline again after each
+restart, until a new Oura could read it. The filter cannot read:
+
+- a **general** extrinsic (format 5, the kind with transaction extensions and no signature):
+  metadata versions 14 and 15 do not say which extensions each extension version has, so these
+  are not supported yet;
+- a value nested more than 256 levels deep, such as a call wrapping a call wrapping a call, far
+  past what any real extrinsic needs;
+- a list that says it holds more items than the extrinsic has bytes left, or bytes that would
+  make far more values than bytes.
+
+These limits keep a node that sends bad bytes or bad metadata from crashing Oura: the
+decoder trusts the length in front of a list to size it, and follows nested types on the stack.
+
+### Other filters before `ParseBlock`
+
+The metadata record is an `apply` event like any other for the filters that read any chain.
+[`RollbackBuffer`](/oura/v2/filters/rollback_buffer) holds it with the block before, and sends
+it on in order, which is what `ParseBlock` needs. [`WorkStats`](/oura/v2/filters/work_stats)
+counts it as a block, though: with `max_block_quantity = 1` before `ParseBlock`, the pipeline
+stops after the opening metadata record and no block gets through. Put `WorkStats` **after**
+`ParseBlock`, where the metadata is gone and each event is a block.
+
+## Output
+
+The parsed block keeps the raw block's point. Its record has the header fields and the
+extrinsics in block order:
+
+```json
+{
+  "event": "apply",
+  "point": { "height": 3379902, "hash": "700cf887f05e049f2a9ea70a9ac9db6188c3a3598384c67127f45cc48d15a414" },
+  "record": {
+    "header": {
+      "height": 3379902,
+      "hash": "700cf887f05e049f2a9ea70a9ac9db6188c3a3598384c67127f45cc48d15a414",
+      "parent_hash": "23413f57d5cd7fe9d6694901f3420ea60a1d062e7a0b7056abdd0cc3c71e9a15",
+      "state_root": "75af5c4a040769291d800cf943ddeca5c6f30bf32ca8bf6bc712869c12d08b05",
+      "extrinsics_root": "b1685348db4e2d44e6344309f61adac51aba2a621584e52e746f6f089c9ec23f",
+      "runtime_version": 2001100
+    },
+    "extrinsics": [
+      {
+        "index": 0,
+        "pallet": "Timestamp",
+        "call": "set",
+        "args": { "now": 1794420840000 },
+        "signed": false,
+        "hex": "280501000b4016d1cba101"
+      },
+      {
+        "index": 3,
+        "pallet": "Midnight",
+        "call": "send_mn_transaction",
+        "args": { "midnight_tx": "6d69646e696768743a7472616e73616374696f6e5b7631325d…" },
+        "signed": false,
+        "hex": "bdc4040500a9c46d69646e696768743a7472616e73616374696f6e5b7631325d…"
+      }
+    ]
+  }
+}
+```
+
+The header shows the fields above. Its digest logs, among them the consensus slot and the
+log that names the runtime version, are not shown, other than as `runtime_version`.
+
+An extrinsic the filter could not read comes out like this:
+
+```json
+{
+  "index": 3,
+  "pallet": null,
+  "call": null,
+  "args": null,
+  "signed": null,
+  "hex": "3005050013ffffffffffffff0f",
+  "error": "cannot read an extrinsic's call: a list says it holds 1152921504606846975 items, but only 0 bytes are left"
+}
+```
+
+The [Data Dictionary](/oura/v2/reference/data_dictionary#midnight-records) describes each
+field. A Midnight transaction is the `midnight_tx` argument of a
+`Midnight.send_mn_transaction` extrinsic, as bytes in hex; this filter does not read inside it.

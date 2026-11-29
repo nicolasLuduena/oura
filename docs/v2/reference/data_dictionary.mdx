@@ -40,11 +40,87 @@ The `record` is one of the following variants, determined by the source and the 
 | Parsed tx    | [ParseCbor](/oura/v2/filters/parse_cbor)     | a [UTxORPC](https://utxorpc.org/cardano) `Tx`.                        |
 | Generic JSON | [Into JSON](/oura/v2/filters/into_json)      | an arbitrary JSON value.                                             |
 | Legacy v1    | [LegacyV1](/oura/v2/filters/legacy_v1)       | a v1-style event (see [Legacy V1 events](/oura/v2/reference/legacy_v1_events)). |
-| Midnight raw block | [Midnight JSON-RPC](/oura/v2/sources/json_rpc) | `{ "hex": "<block-hex>" }` — the SCALE-encoded Midnight block. |
+| Midnight raw block | [Midnight JSON-RPC](/oura/v2/sources/json_rpc) | `{ "runtime_version": <number>, "hex": "<block-hex>" }` — the SCALE-encoded Midnight block. |
+| Midnight metadata | [Midnight JSON-RPC](/oura/v2/sources/json_rpc) | `{ "runtime_version": <number>, "metadata": "<metadata-hex>" }` — the runtime metadata raw blocks are read with. |
+| Midnight parsed block | [Midnight ParseBlock](/oura/v2/filters/parse_block) | `{ "header": { … }, "extrinsics": [ … ] }` — see [Midnight records](#midnight-records). |
 
 ## Available Events (ParseCbor Filter)
 
 When the [ParseCbor](/oura/v2/filters/parse_cbor) filter is enabled, records use the [UTxORPC](https://utxorpc.org/cardano) data structures: a `CborBlock` becomes a parsed `Block` and a `CborTx` becomes a parsed `Tx`. Refer to the [UTxORPC Cardano spec](https://utxorpc.org/cardano) for the complete field-level schema of those structures.
+
+## Midnight records
+
+A Midnight pipeline carries these records. Hashes and bytes are written in hex, without `0x`.
+
+### Raw block
+
+Sent by the [Midnight JSON-RPC](/oura/v2/sources/json_rpc) source, one per block.
+
+```json
+{ "runtime_version": 2001100, "hex": "23413f57d5cd7fe9…" }
+```
+
+| field | what it is |
+|---|---|
+| `runtime_version` | the spec version of the runtime that built the block |
+| `hex` | the block as the chain stores it: the SCALE-encoded header, then the extrinsics |
+
+### Metadata
+
+Sent by the [Midnight JSON-RPC](/oura/v2/sources/json_rpc#runtime-metadata) source ahead of the
+first block of each runtime version, after a start and after a rollback. The
+[`ParseBlock`](/oura/v2/filters/parse_block) filter keeps it and does not pass it on, so without
+that filter it reaches the sink. Its point is the block before the first block that needs it.
+It is large: the Midnight preprod runtime's metadata is about 118 KB, so about 236 KB of hex.
+
+```json
+{ "runtime_version": 2001100, "metadata": "6d6574610e…" }
+```
+
+| field | what it is |
+|---|---|
+| `runtime_version` | the spec version of the runtime the metadata belongs to |
+| `metadata` | the metadata as the node gives it for `state_getMetadata`, SCALE-encoded |
+
+### Parsed block
+
+Made by the [`ParseBlock`](/oura/v2/filters/parse_block) filter from a raw block.
+
+| field | what it is |
+|---|---|
+| `header.height` | the block height, as in the event's point |
+| `header.hash` | the block hash: the BLAKE2b-256 hash of the encoded header |
+| `header.parent_hash` | the hash of the block before |
+| `header.state_root` | the root of the chain state after the block |
+| `header.extrinsics_root` | the root of the block's extrinsics |
+| `header.runtime_version` | the spec version of the runtime that built the block, as one of the header's digest logs names it |
+| `extrinsics` | the block's extrinsics, in block order |
+| `extrinsics[].index` | where the extrinsic is in the block, from 0 |
+| `extrinsics[].pallet` | the pallet of the call it makes, such as `Midnight` |
+| `extrinsics[].call` | the call, such as `send_mn_transaction` |
+| `extrinsics[].args` | the call's arguments by name, read with the runtime metadata |
+| `extrinsics[].signed` | whether the extrinsic carries a signature |
+| `extrinsics[].hex` | the extrinsic as the block holds it: its length, then the extrinsic |
+| `extrinsics[].error` | only on an extrinsic the filter could not read: why not. Its `pallet`, `call`, `args` and `signed` are then `null` |
+
+The header's digest logs, among them the consensus slot and the log that names the runtime
+version, are not shown, other than as `header.runtime_version`. An extrinsic the filter could
+not read stays in its place in the block; see
+[`ParseBlock`](/oura/v2/filters/parse_block#how-it-reads-a-block) for what it cannot read.
+
+The arguments are written this way:
+
+- bytes, as a list or a fixed array of bytes, are hex;
+- integers of up to 64 bits are numbers, wider ones are text in decimal;
+- an optional value is `null` or the value;
+- an enum value without fields is its name, such as `"Mandatory"`; one with fields is an object
+  with the name as its only key;
+- a struct is an object of its fields; one with a single unnamed field is that field, one with
+  several unnamed fields is a list;
+- lists, arrays and tuples are lists.
+
+A Midnight transaction is the `midnight_tx` argument of a `Midnight.send_mn_transaction`
+extrinsic.
 
 ## Available Events (Legacy V1 Filter)
 

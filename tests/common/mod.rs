@@ -58,7 +58,42 @@ pub async fn run_stage(
     events: Vec<ChainEvent>,
     expected: Option<usize>,
 ) -> Vec<ChainEvent> {
-    let context = context(ChainConfig::default(), IntersectConfig::Origin);
+    run_stage_on(ChainConfig::default(), config, events, expected).await
+}
+
+/// Runs a stage as [`run_stage`] does, on `chain`.
+pub async fn run_stage_on(
+    chain: ChainConfig,
+    config: filters::Config,
+    events: Vec<ChainEvent>,
+    expected: Option<usize>,
+) -> Vec<ChainEvent> {
+    let running = run_stage_live(chain, config, events, expected).await;
+
+    running.tether.dismiss_stage().ok();
+
+    running.out
+}
+
+/// A stage still running, after [`run_stage_live`] sent it events.
+pub struct Running {
+    /// What came out of the stage.
+    pub out: Vec<ChainEvent>,
+    /// The stage, to tell how it is doing.
+    pub tether: gasket::runtime::Tether,
+    /// The stage's input, kept open so that the stage keeps waiting for
+    /// more.
+    _input: FilterOutputPort,
+}
+
+/// Runs a stage as [`run_stage_on`] does, and leaves it running.
+pub async fn run_stage_live(
+    chain: ChainConfig,
+    config: filters::Config,
+    events: Vec<ChainEvent>,
+    expected: Option<usize>,
+) -> Running {
+    let context = context(chain, IntersectConfig::Origin);
     let mut stage = config.bootstrapper(&context).unwrap();
 
     let mut input = FilterOutputPort::default();
@@ -87,7 +122,72 @@ pub async fn run_stage(
         }
     }
 
-    tether.dismiss_stage().ok();
+    Running {
+        out,
+        tether,
+        _input: input,
+    }
+}
 
-    out
+/// The Midnight preprod fixtures in `tests/midnight/`: real blocks and the
+/// metadata of the runtime that built them.
+#[cfg(feature = "midnight")]
+pub mod midnight {
+    use oura::framework::midnight::{RawBlock, RuntimeMetadata};
+    use oura::framework::*;
+    use serde_json::Value;
+
+    /// The runtime version that built the fixture blocks.
+    pub const PREPROD_VERSION: u32 = 2001100;
+
+    /// Bytes from hex, with or without `0x`.
+    pub fn unhex(text: &str) -> Vec<u8> {
+        hex::decode(text.trim().trim_start_matches("0x")).unwrap()
+    }
+
+    /// The fixture blocks. Each one has its `height`, its `hash`, the node's
+    /// answer to `chain_getBlock` for it, and the block as the chain stores
+    /// it under `raw`.
+    pub fn preprod_blocks() -> Vec<Value> {
+        serde_json::from_str(include_str!("../midnight/preprod_blocks.json")).unwrap()
+    }
+
+    /// The fixture block at `height`.
+    pub fn preprod_block(height: u64) -> Value {
+        preprod_blocks()
+            .into_iter()
+            .find(|block| block["height"] == height)
+            .unwrap()
+    }
+
+    /// The metadata of the runtime version that built the fixture blocks.
+    pub fn preprod_metadata() -> Vec<u8> {
+        unhex(include_str!("../midnight/preprod_metadata.hex"))
+    }
+
+    /// The fixture block at `height`, as a point.
+    pub fn point(height: u64) -> Point {
+        Point::Specific(
+            height,
+            unhex(preprod_block(height)["hash"].as_str().unwrap()),
+        )
+    }
+
+    /// The fixture block at `height` as a raw block record, said to be built
+    /// by `runtime_version`.
+    pub fn raw_block(height: u64, runtime_version: u32) -> midnight::Record {
+        midnight::Record::RawBlock(RawBlock {
+            runtime_version,
+            bytes: unhex(preprod_block(height)["raw"].as_str().unwrap()),
+        })
+    }
+
+    /// The fixture metadata as a metadata record, said to be of
+    /// `runtime_version`.
+    pub fn metadata(runtime_version: u32) -> midnight::Record {
+        midnight::Record::Metadata(RuntimeMetadata {
+            runtime_version,
+            bytes: preprod_metadata(),
+        })
+    }
 }

@@ -7,8 +7,9 @@ sidebar:
 
 The JSON-RPC source follows a [Midnight](https://midnight.network/) node. It connects to the
 node's JSON-RPC API over a **WebSocket**, subscribes to the node's new blocks, and sends each
-block down the pipeline as a raw Midnight block. When the node changes to another fork, the
-source sends a `reset`, as the Cardano sources do: see [Rollbacks](#rollbacks).
+block down the pipeline as a raw Midnight block. Ahead of the blocks it sends the runtime
+metadata they are read with: see [Runtime metadata](#runtime-metadata). When the node changes to
+another fork, the source sends a `reset`, as the Cardano sources do: see [Rollbacks](#rollbacks).
 
 :::caution[Requires a custom build]
 The source isn't in the default binary. Build Oura with the `midnight` feature — see
@@ -149,6 +150,42 @@ type = "RollbackBuffer"
 min_depth = 6
 ```
 
+## Runtime metadata
+
+A Midnight block is SCALE-encoded, and can be read only with the **runtime metadata** of the
+runtime version that built it. The metadata changes only with a runtime upgrade. Only the source
+talks to the node, so it sends the metadata down the pipeline for the
+[`ParseBlock`](/oura/v2/filters/parse_block) filter, which reads the blocks:
+
+- Each raw block carries its `runtime_version`. A Midnight header names it, in a digest log of
+  the `MNSV` engine. For a header that does not, such as the genesis block's, the source asks the
+  node for the runtime version in the state the block was built on.
+- The source sends the metadata as its own record before the first block it sends, before the
+  first block of each new runtime version, and before the first block after a `reset`. So each
+  time Oura starts, and after each runtime upgrade and rollback, the metadata comes before the
+  block that needs it. A lost connection to the node does not send it again: the pipeline still
+  has it.
+- The metadata record's point is the **block before** the first block that needs it, or
+  `origin` before the genesis block. The cursor has already saved that block, so a cursor that
+  saves the metadata's point still resumes from the block that needs it. A
+  [`RollbackBuffer`](/oura/v2/filters/rollback_buffer) holds the metadata with the block before,
+  and sends it on with that block, ahead of the next one.
+- The source fetches the metadata of each runtime version once, with `state_getMetadata` at the
+  state the block was built on, after checking with `state_getRuntimeVersion` that this state
+  holds the version the header names. It keeps each version's metadata while it runs, so a
+  rollback across a runtime upgrade sends the older metadata again without asking the node.
+
+The node must still have that state. A node that prunes old state keeps only its recent blocks'
+state, so to start far behind the head, or to catch up across an old runtime upgrade, use an
+archive node. When the node cannot give the metadata, the source asks again as often as the
+[`[retries]` policy](/oura/v2/advanced/retry_policy) allows, then stops with the node's error.
+
+**Without `ParseBlock`, the metadata record reaches the sink.** That is on purpose: the raw
+blocks cannot be read without it, so a sink that keeps raw blocks keeps what it needs to read
+them. The record is large: the Midnight preprod runtime's metadata is about 118 KB, about 236 KB
+of hex in JSON. It comes once per start, runtime upgrade and rollback, not once per block. With
+`ParseBlock` in the pipeline, the filter keeps the metadata and the sink never sees it.
+
 ## What it checks
 
 For each block, the source rebuilds the header from the node's answer and checks that it
@@ -157,27 +194,50 @@ a gap through parents, each parent must be one block lower than its child. The e
 not checked against the header's extrinsics root: they are trusted from the node, so connect to
 a node you trust.
 
+The metadata of a runtime version is read from the state the first block of that version was
+built on, and that state must hold the version the block's header names.
+
 When the node gives an answer the source cannot use, the source asks again on the same
 connection, as often as the [`[retries]` policy](/oura/v2/advanced/retry_policy) allows, and
 then stops the pipeline with the error. Such answers are a block that fails one of the checks
-above, a block the node cannot give although it knows its hash (a pruned node, for instance),
-and a request the node rejects. Asking again starts from the last block sent, so no block is
+above, a block or metadata the node cannot give although it knows the block's hash (a pruned
+node, for instance), and a request the node rejects. Asking again starts from the last block sent, so no block is
 skipped or sent twice.
 
 ## Output
 
 Each block becomes an `apply` event. Its point names the block by `height` and `hash`, and its
-record holds the block as the chain stores it, in hex: the SCALE-encoded header, then the
-extrinsics. A rollback becomes a `reset` event, whose point names the block to go back to.
+record holds the runtime version that built the block and the block as the chain stores it, in
+hex: the SCALE-encoded header, then the extrinsics. The metadata is an `apply` event too, with
+the metadata in hex under `metadata`. A rollback becomes a `reset` event, whose point names the
+block to go back to.
 
 ```json
 {
   "event": "apply",
+  "point": { "height": 3379898, "hash": "1e3783ce10e7ee77ed60ee9e6f04d2c369596de905f893dc8e01cdd696094011" },
+  "record": { "runtime_version": 2001100, "metadata": "6d6574610e2105000c1c73705f636f72…" }
+}
+{
+  "event": "apply",
   "point": { "height": 3379899, "hash": "81e8780b1ce0b918795de74db31d92ff0416bb257066dd9febd43f83d697c354" },
-  "record": { "hex": "1e3783ce10e7ee77…" }
+  "record": { "runtime_version": 2001100, "hex": "1e3783ce10e7ee77…" }
 }
 ```
 
+The [Data Dictionary](/oura/v2/reference/data_dictionary#midnight-records) describes each
+record. To read the blocks, add the [`ParseBlock`](/oura/v2/filters/parse_block) filter.
+
 The Cardano filters (`SplitBlock`, `ParseCbor`, `Select`, `LegacyV1`) cannot read a Midnight
-block, so under `name = "midnight"` a file that names one does not load. Use sinks and the
-filters that do not look inside a record, such as `IntoJson`, `RollbackBuffer` and `WorkStats`.
+block, so under `name = "midnight"` a file that names one does not load. Use
+[`ParseBlock`](/oura/v2/filters/parse_block), the filters that do not look inside a record
+(`Noop`, `IntoJson`, `RollbackBuffer`, `WorkStats` and `WasmPlugin`), and any sink.
+
+For the filters that do not look inside a record, the metadata record is an `apply` event like
+any other. `RollbackBuffer` holds it with the block before, which keeps it ahead of the block
+that needs it. [`WorkStats`](/oura/v2/filters/work_stats) counts it as a block, and reads its
+point as any block's: its `max_block_slot` compares the block height, and a limit reached on
+the metadata record stops the pipeline before the block that follows. With
+`max_block_quantity = 1` and no `ParseBlock` before it, the pipeline stops after the opening
+metadata record and the sink gets no block. Put `WorkStats` after `ParseBlock`, which drops the
+metadata, so that it counts blocks only.

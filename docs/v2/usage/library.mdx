@@ -52,9 +52,10 @@ among that chain's sources. Deserializing a `sources::Config` on its own reads a
 source.
 
 Filters work the same way. `filters::Config` holds the filters that read records of any chain
-and the Cardano ones. A filter set in code for a chain other than the context's refuses to
-start, and `daemon::ConfigRoot` looks each `[[filters]]` entry up among the filters of the chain
-`[chain]` names.
+and the Cardano ones. Another chain's own filters sit under that chain's variant, such as
+`filters::Config::Midnight(filters::midnight::Config::ParseBlock(Default::default()))`. A filter
+set in code for a chain other than the context's refuses to start, and `daemon::ConfigRoot`
+looks each `[[filters]]` entry up among the filters of the chain `[chain]` names.
 
 Both `sources::Config` and `filters::Config` implement `framework::ChainStage`, whose `name()`
 gives the stage's `type` and whose `reads()` gives the chain whose records it reads, or `None`
@@ -86,7 +87,8 @@ a Cardano source of your own on top of Pallas, use `Point::from` to do the same.
 ## Records
 
 The data in an event is a `Record`. It is either `Record::Cardano(..)`, which holds one of
-the Cardano record kinds, or `Record::GenericJson(..)`, which holds plain JSON. The Cardano
+the Cardano record kinds, `Record::Midnight(..)`, which holds one of the Midnight record kinds
+(with the `midnight` feature), or `Record::GenericJson(..)`, which holds plain JSON. The Cardano
 kinds live in `oura::framework::cardano`:
 
 | kind | what it holds |
@@ -96,6 +98,17 @@ kinds live in `oura::framework::cardano`:
 | `cardano::Record::ParsedBlock` | a block parsed into the UTxORPC structure |
 | `cardano::Record::ParsedTx` | a transaction parsed into the UTxORPC structure |
 | `cardano::Record::OuraV1Event` | an event in the Oura v1 format, from `cardano::legacy_v1` |
+
+The Midnight kinds live in `oura::framework::midnight`:
+
+| kind | what it holds |
+|---|---|
+| `midnight::Record::RawBlock` | a block as the chain stores it, with the runtime version that built it |
+| `midnight::Record::Metadata` | the runtime metadata of one runtime version, which raw blocks are read with |
+| `midnight::Record::ParsedBlock` | a block read with that metadata: its header fields and each extrinsic's call |
+
+In a parsed block, each `midnight::Extrinsic` has its `call` as a `Result`: the
+`midnight::Call` it makes, or, for an extrinsic the metadata could not read, why not.
 
 A stage that reads Cardano data matches on the kind it needs:
 

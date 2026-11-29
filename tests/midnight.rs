@@ -13,6 +13,7 @@ mod common;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use common::midnight::{preprod_block, preprod_blocks, preprod_metadata, PREPROD_VERSION};
 use common::{context, policy};
 use futures_util::{SinkExt, StreamExt};
 use gasket::messaging::tokio::connect_ports;
@@ -22,24 +23,18 @@ use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
-const FIXTURE: &str = include_str!("midnight/preprod_blocks.json");
+/// The metadata the node gives for runtime version `version`: the real one
+/// for the fixture version, made-up bytes that name the version for any
+/// other.
+fn metadata_of(version: u32) -> Vec<u8> {
+    match version {
+        PREPROD_VERSION => preprod_metadata(),
+        other => format!("the metadata of runtime version {other}").into_bytes(),
+    }
+}
 
 /// How long to wait for each block from the source.
 const WAIT: Duration = Duration::from_secs(10);
-
-/// The fixture's blocks. Each one has its `height`, its `hash`, the node's
-/// answer to `chain_getBlock` for it, and the block as the chain stores it
-/// under `raw`.
-fn blocks() -> Vec<Value> {
-    serde_json::from_str(FIXTURE).unwrap()
-}
-
-fn by_height(height: u64) -> Value {
-    blocks()
-        .into_iter()
-        .find(|block| block["height"] == height)
-        .unwrap()
-}
 
 /// `block` changed to have `parent` as its parent: a block of another fork.
 /// Its hash is that of its changed header.
@@ -55,7 +50,7 @@ fn with_parent(mut block: Value, parent: &str) -> Value {
 
 /// The fixture block at `height`, changed to have `parent` as its parent.
 fn forked(height: u64, parent: &str) -> Value {
-    with_parent(by_height(height), parent)
+    with_parent(preprod_block(height), parent)
 }
 
 /// A made-up chain of `count` blocks from a genesis block at height 0, each
@@ -69,7 +64,15 @@ fn made_up_chain(count: u64) -> Vec<Value> {
 /// A made-up chain as [`made_up_chain`] gives, whose blocks carry `heights`
 /// in their headers, whatever their place in the chain.
 fn chain_with_heights(heights: &[u64]) -> Vec<Value> {
-    made_up_blocks(&format!("0x{}", "00".repeat(32)), heights, "11")
+    made_up_blocks(&format!("0x{}", "00".repeat(32)), heights, "11", &[])
+}
+
+/// A made-up chain from a genesis block, one block for each of `versions`,
+/// each built by that runtime version, as its header says.
+fn chain_with_versions(versions: &[u32]) -> Vec<Value> {
+    let heights: Vec<_> = (0..versions.len() as u64).collect();
+
+    made_up_blocks(&format!("0x{}", "00".repeat(32)), &heights, "11", versions)
 }
 
 /// A made-up fork that leaves `chain` after `block`: blocks up to height
@@ -79,33 +82,64 @@ fn fork_after(block: &Value, last: u64) -> Vec<Value> {
     let first = block["height"].as_u64().unwrap() + 1;
     let heights: Vec<_> = (first..=last).collect();
 
-    made_up_blocks(block["hash"].as_str().unwrap(), &heights, "f0")
+    made_up_blocks(block["hash"].as_str().unwrap(), &heights, "f0", &[])
+}
+
+/// A made-up fork as [`fork_after`] gives, one block for each of `versions`,
+/// each built by that runtime version.
+fn fork_with_versions(block: &Value, versions: &[u32]) -> Vec<Value> {
+    let first = block["height"].as_u64().unwrap() + 1;
+    let heights: Vec<_> = (first..first + versions.len() as u64).collect();
+
+    made_up_blocks(block["hash"].as_str().unwrap(), &heights, "f0", versions)
+}
+
+/// The digest log in which a Midnight header names the runtime version that
+/// built its block: a consensus log of the `MNSV` engine.
+fn version_log(version: u32) -> String {
+    format!("0x044d4e535610{}", hex::encode(version.to_le_bytes()))
 }
 
 /// Made-up blocks carrying `heights`, the first a child of `parent`, each the
 /// child of the one before, with `state` as each byte of their state root.
-fn made_up_blocks(parent: &str, heights: &[u64], state: &str) -> Vec<Value> {
+///
+/// With `versions`, one per block, each header names its block's runtime
+/// version, and each block's state holds the next block's version, as after
+/// a runtime upgrade the block that enacts it. Without, the headers have no
+/// digest logs, and the node gives [`PREPROD_VERSION`] for every state.
+fn made_up_blocks(parent: &str, heights: &[u64], state: &str, versions: &[u32]) -> Vec<Value> {
     let mut parent = parent.to_owned();
     let mut chain = vec![];
 
-    for &height in heights {
+    for (i, &height) in heights.iter().enumerate() {
+        let logs: Vec<_> = versions
+            .get(i)
+            .map(|v| version_log(*v))
+            .into_iter()
+            .collect();
+
         let header = json!({
             "parentHash": parent,
             "number": format!("0x{height:x}"),
             "stateRoot": format!("0x{}", state.repeat(32)),
             "extrinsicsRoot": format!("0x{}", "22".repeat(32)),
-            "digest": { "logs": [] }
+            "digest": { "logs": logs }
         });
 
         let hash = oura::midnight::Header::from_json(&header).unwrap().hash();
         let hash = format!("0x{}", hex::encode(hash));
 
-        chain.push(json!({
+        let mut block = json!({
             "height": height,
             "hash": hash,
             "chain_getBlock": { "block": { "header": header, "extrinsics": [] }, "justifications": null }
-        }));
+        });
 
+        if let Some(version) = versions.get(i + 1).or(versions.get(i)) {
+            block["state_version"] = json!(version);
+        }
+
+        chain.push(block);
         parent = hash;
     }
 
@@ -121,7 +155,22 @@ fn made_up_blocks(parent: &str, heights: &[u64], state: &str) -> Vec<Value> {
 /// height once the node answered that many `chain_getBlock` requests, as
 /// when the node changes fork.
 fn answer(blocks: &[Value], request: &Value, answered: usize) -> Message {
+    // The runtime version in the state of the block named by the first
+    // parameter. A block the node does not list, such as the parent of the
+    // first fixture block, holds the fixture version.
+    let state_version = || {
+        blocks
+            .iter()
+            .find(|block| block["hash"] == request["params"][0])
+            .and_then(|block| block["state_version"].as_u64())
+            .map_or(PREPROD_VERSION, |version| version as u32)
+    };
+
     let result = match request["method"].as_str().unwrap() {
+        "state_getRuntimeVersion" => {
+            json!({ "specName": "midnight", "specVersion": state_version() })
+        }
+        "state_getMetadata" => json!(format!("0x{}", hex::encode(metadata_of(state_version())))),
         "chain_subscribeNewHeads" => json!("subscription-1"),
         "chain_getBlock" => blocks
             .iter()
@@ -327,7 +376,7 @@ async fn node_with_requests(extra: Vec<Value>, sessions: Vec<Session>) -> (Strin
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
 
-    let requests = serve(listener, [blocks(), extra].concat(), sessions);
+    let requests = serve(listener, [preprod_blocks(), extra].concat(), sessions);
 
     (url, requests)
 }
@@ -366,8 +415,33 @@ fn start_from(
     (output, tether)
 }
 
-/// Up to `count` events from the source, waiting up to [`WAIT`] for each.
+/// Whether `event` carries runtime metadata.
+fn is_metadata(event: &ChainEvent) -> bool {
+    matches!(
+        event.record(),
+        Some(Record::Midnight(midnight::Record::Metadata(_)))
+    )
+}
+
+/// Up to `count` events from the source, waiting up to [`WAIT`] for each,
+/// leaving out the runtime metadata.
 async fn take(output: &mut SinkInputPort, count: usize) -> Vec<ChainEvent> {
+    let mut events = vec![];
+
+    while events.len() < count {
+        match tokio::time::timeout(WAIT, output.recv()).await {
+            Ok(Ok(message)) if is_metadata(&message.payload) => {}
+            Ok(Ok(message)) => events.push(message.payload),
+            _ => break,
+        }
+    }
+
+    events
+}
+
+/// Up to `count` events from the source, the runtime metadata among them,
+/// waiting up to [`WAIT`] for each.
+async fn take_all(output: &mut SinkInputPort, count: usize) -> Vec<ChainEvent> {
     let mut events = vec![];
 
     while events.len() < count {
@@ -409,8 +483,8 @@ fn summary(events: &[ChainEvent]) -> Vec<(u64, String, String)> {
         .map(|event| match event {
             ChainEvent::Apply(
                 Point::Specific(height, hash),
-                Record::Midnight(midnight::Record::RawBlock(bytes)),
-            ) => (*height, hex::encode(hash), hex::encode(bytes)),
+                Record::Midnight(midnight::Record::RawBlock(block)),
+            ) => (*height, hex::encode(hash), hex::encode(&block.bytes)),
             other => panic!("expected a raw Midnight block, got {other:?}"),
         })
         .collect()
@@ -479,7 +553,7 @@ fn reset_to(block: &Value) -> (&'static str, u64, String) {
 fn expected(first: u64, last: u64) -> Vec<(u64, String, String)> {
     (first..=last)
         .map(|height| {
-            let block = by_height(height);
+            let block = preprod_block(height);
             let hash = block["hash"].as_str().unwrap().trim_start_matches("0x");
 
             (
@@ -492,12 +566,15 @@ fn expected(first: u64, last: u64) -> Vec<(u64, String, String)> {
 }
 
 fn heads(heights: &[u64]) -> Vec<Value> {
-    heights.iter().map(|height| by_height(*height)).collect()
+    heights
+        .iter()
+        .map(|height| preprod_block(*height))
+        .collect()
 }
 
 /// The hash of the fixture block at `height`, as hex without `0x`.
 fn hash_at(height: u64) -> String {
-    by_height(height)["hash"]
+    preprod_block(height)["hash"]
         .as_str()
         .unwrap()
         .trim_start_matches("0x")
@@ -704,7 +781,7 @@ async fn a_saved_cursor_falls_back_to_an_older_point_the_node_still_has() {
     let saved = vec![Point::Specific(3379902, vec![0xab; 32]), point_at(3379900)];
     let events = follow_from(url, IntersectConfig::Tip, saved, 4).await;
 
-    let mut wanted = vec![reset_to(&by_height(3379900))];
+    let mut wanted = vec![reset_to(&preprod_block(3379900))];
     wanted.extend(applies(&heads(&[3379901, 3379902, 3379903])));
 
     assert_eq!(moves(&events), wanted);
@@ -770,15 +847,23 @@ async fn a_fork_deeper_than_the_rollback_buffer_reaches_the_sink_as_a_reset() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn after_a_dropped_connection_the_blocks_missed_are_filled_in() {
+    // The node drops the connection once it has given the second block.
     let sessions = vec![
-        Session::hanging_up_after(1, heads(&[3379899])),
+        Session::hanging_up_after(2, heads(&[3379899, 3379900])),
         Session::open(heads(&[3379903])),
     ];
-    let url = node(vec![], sessions).await;
+    let (url, requests) = node_with_requests(vec![], sessions).await;
 
-    let events = follow(url, 5).await;
+    let events = follow_all(url, IntersectConfig::Tip, vec![], 6).await;
 
-    assert_eq!(summary(&events), expected(3379899, 3379903));
+    // The metadata is sent once: the pipeline kept it over the new
+    // connection.
+    let mut wanted = vec!["metadata 2001100 at 3379898".to_owned()];
+    wanted.extend((3379899..=3379903).map(|height| format!("block {height} v2001100")));
+
+    assert_eq!(trace(&events), wanted);
+    assert_eq!(summary(&events[1..]), expected(3379899, 3379903));
+    assert_eq!(requests.count_method("state_getMetadata"), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -792,7 +877,11 @@ async fn a_node_that_is_not_up_yet_is_retried() {
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     let listener = TcpListener::bind(address).await.unwrap();
-    serve(listener, blocks(), vec![Session::open(heads(&[3379899]))]);
+    serve(
+        listener,
+        preprod_blocks(),
+        vec![Session::open(heads(&[3379899]))],
+    );
 
     let events = take(&mut output, 1).await;
     tether.dismiss_stage().ok();
@@ -1130,4 +1219,332 @@ async fn a_parent_that_is_not_one_block_lower_is_refused() {
         !sends_more(&mut output).await,
         "a block past genesis was sent"
     );
+}
+
+/// Each event in short: `metadata <version> at <height>` for runtime
+/// metadata, `block <height> v<version>` for a raw block, and
+/// `reset <height>`. The genesis block's parent is written `origin`.
+fn trace(events: &[ChainEvent]) -> Vec<String> {
+    let at = |point: &Point| match point {
+        Point::Origin => "origin".to_owned(),
+        point => point.index().to_string(),
+    };
+
+    events
+        .iter()
+        .map(|event| match event {
+            ChainEvent::Apply(point, Record::Midnight(midnight::Record::Metadata(metadata))) => {
+                format!("metadata {} at {}", metadata.runtime_version, at(point))
+            }
+            ChainEvent::Apply(point, Record::Midnight(midnight::Record::RawBlock(block))) => {
+                format!("block {} v{}", at(point), block.runtime_version)
+            }
+            ChainEvent::Reset(point) => format!("reset {}", at(point)),
+            other => panic!("unexpected event {other:?}"),
+        })
+        .collect()
+}
+
+/// Runs the source as [`follow_from`] does, and collects up to `count`
+/// events, the runtime metadata among them.
+async fn follow_all(
+    url: String,
+    intersect: IntersectConfig,
+    saved: Vec<Point>,
+    count: usize,
+) -> Vec<ChainEvent> {
+    let (mut output, tether) = start_from(url, intersect, saved, 0);
+    let events = take_all(&mut output, count).await;
+
+    tether.dismiss_stage().ok();
+
+    events
+}
+
+/// The parent of the fixture block at `height`, as a point.
+fn parent_point(height: u64) -> Point {
+    let parent = preprod_block(height)["chain_getBlock"]["block"]["header"]["parentHash"].clone();
+    let parent = hex::decode(parent.as_str().unwrap().trim_start_matches("0x")).unwrap();
+
+    Point::Specific(height - 1, parent)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_metadata_arrives_before_the_first_block_at_the_point_of_its_parent() {
+    let session = Session::open(heads(&[3379899, 3379900]));
+    let url = node(vec![], vec![session]).await;
+
+    let events = follow_all(url, IntersectConfig::Tip, vec![], 3).await;
+
+    assert_eq!(
+        trace(&events),
+        [
+            "metadata 2001100 at 3379898",
+            "block 3379899 v2001100",
+            "block 3379900 v2001100",
+        ]
+    );
+
+    // The metadata names the block before the first one sent, so a cursor
+    // that saves it still starts from the first block.
+    assert_eq!(events[0].point(), &parent_point(3379899));
+
+    match events[0].record() {
+        Some(Record::Midnight(midnight::Record::Metadata(metadata))) => {
+            assert_eq!(metadata.bytes, preprod_metadata());
+        }
+        other => panic!("expected metadata, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_metadata_is_fetched_once_for_blocks_of_one_runtime_version() {
+    let session = Session::open(heads(&[3379899, 3379903]));
+    let (url, requests) = node_with_requests(vec![], vec![session]).await;
+
+    let events = follow_all(url, IntersectConfig::Tip, vec![], 6).await;
+
+    let mut wanted = vec!["metadata 2001100 at 3379898".to_owned()];
+    wanted.extend((3379899..=3379903).map(|height| format!("block {height} v2001100")));
+
+    assert_eq!(trace(&events), wanted);
+    assert_eq!(requests.count_method("state_getMetadata"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_runtime_upgrade_sends_the_new_metadata_before_its_first_block() {
+    let chain = chain_with_versions(&[1, 1, 1, 2, 2, 3]);
+    let session = Session::open(vec![chain[5].clone()]);
+    let (url, requests) = node_with_requests(chain, vec![session]).await;
+
+    let events = follow_all(url, IntersectConfig::Origin, vec![], 9).await;
+
+    assert_eq!(
+        trace(&events),
+        [
+            "metadata 1 at origin",
+            "block 0 v1",
+            "block 1 v1",
+            "block 2 v1",
+            "metadata 2 at 2",
+            "block 3 v2",
+            "block 4 v2",
+            "metadata 3 at 4",
+            "block 5 v3",
+        ]
+    );
+
+    let bytes: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event.record() {
+            Some(Record::Midnight(midnight::Record::Metadata(metadata))) => {
+                Some(metadata.bytes.clone())
+            }
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(bytes, [metadata_of(1), metadata_of(2), metadata_of(3)]);
+    assert_eq!(requests.count_method("state_getMetadata"), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_catch_up_across_runtime_upgrades_sends_each_version_s_metadata_once() {
+    let mut versions = vec![1; 60];
+    versions.extend([2; 60]);
+    versions.extend([3; 60]);
+
+    let chain = chain_with_versions(&versions);
+    let session = Session::open(vec![chain[179].clone()]);
+    let (url, requests) = node_with_requests(chain, vec![session]).await;
+
+    let events = follow_all(url, IntersectConfig::Origin, vec![], 183).await;
+
+    let metadata: Vec<_> = trace(&events)
+        .into_iter()
+        .filter(|event| event.starts_with("metadata"))
+        .collect();
+
+    assert_eq!(
+        metadata,
+        [
+            "metadata 1 at origin",
+            "metadata 2 at 59",
+            "metadata 3 at 119"
+        ]
+    );
+    assert_eq!(events.len(), 183);
+    assert_eq!(requests.count_method("state_getMetadata"), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_across_a_runtime_upgrade_sends_the_older_metadata_again() {
+    // Block 2 enacts an upgrade, so blocks 3 and 4 are of version 2. The fork
+    // leaves after block 1, before the upgrade, and stays on version 1.
+    let chain = chain_with_versions(&[1, 1, 1, 2, 2]);
+    let fork = fork_with_versions(&chain[1], &[1, 1, 1, 1]);
+
+    let session = Session::open(vec![chain[4].clone()]).then_after(5, vec![fork[3].clone()]);
+    let (url, requests) =
+        node_with_requests([chain.clone(), fork.clone()].concat(), vec![session]).await;
+
+    let events = follow_all(url, IntersectConfig::Origin, vec![], 13).await;
+
+    assert_eq!(
+        trace(&events),
+        [
+            "metadata 1 at origin",
+            "block 0 v1",
+            "block 1 v1",
+            "block 2 v1",
+            "metadata 2 at 2",
+            "block 3 v2",
+            "block 4 v2",
+            "reset 1",
+            "metadata 1 at 1",
+            "block 2 v1",
+            "block 3 v1",
+            "block 4 v1",
+            "block 5 v1",
+        ]
+    );
+
+    // Each version's metadata is fetched once: the second time, version 1's
+    // is sent from what the source kept.
+    assert_eq!(requests.count_method("state_getMetadata"), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_across_an_upgrade_through_a_rollback_buffer_is_parsed_once_in_order() {
+    // The fork leaves after block 2 and upgrades at block 4, which the chain
+    // it leaves never did.
+    let chain = chain_with_versions(&[1, 1, 1, 1, 1]);
+    let fork = fork_with_versions(&chain[2], &[1, 2, 2, 2]);
+
+    let session = Session::open(vec![chain[4].clone()]).then_after(5, vec![fork[3].clone()]);
+    let url = node([chain.clone(), fork.clone()].concat(), vec![session]).await;
+
+    let mut events = follow_all(url, IntersectConfig::Origin, vec![], 13).await;
+
+    assert_eq!(
+        trace(&events),
+        [
+            "metadata 1 at origin",
+            "block 0 v1",
+            "block 1 v1",
+            "block 2 v1",
+            "block 3 v1",
+            "block 4 v1",
+            "reset 2",
+            "metadata 1 at 2",
+            "block 3 v1",
+            "metadata 2 at 3",
+            "block 4 v2",
+            "block 5 v2",
+            "block 6 v2",
+        ]
+    );
+
+    // The fake node's metadata of a made-up version is not real metadata.
+    // Made-up blocks hold no extrinsics, so the preprod metadata reads them
+    // whatever their version.
+    for event in &mut events {
+        if let ChainEvent::Apply(_, Record::Midnight(midnight::Record::Metadata(metadata))) = event
+        {
+            metadata.bytes = preprod_metadata();
+        }
+    }
+
+    let buffered =
+        common::run_stage_on(ChainConfig::Midnight, rollback_buffer(2), events, None).await;
+
+    let parse_block = oura::filters::Config::Midnight(oura::filters::midnight::Config::ParseBlock(
+        Default::default(),
+    ));
+    let running = common::run_stage_live(ChainConfig::Midnight, parse_block, buffered, None).await;
+
+    // The fork takes back 2 blocks, which the buffer still held, so the sink
+    // sees only the final chain, less the newest 2 blocks the buffer holds.
+    let final_chain = [&chain[..3], &fork[..2]].concat();
+
+    let parsed: Vec<_> = running
+        .out
+        .iter()
+        .map(|event| match event {
+            ChainEvent::Apply(point, Record::Midnight(midnight::Record::ParsedBlock(block))) => {
+                assert_eq!(point.index(), block.header.height);
+                assert!(block.extrinsics.is_empty());
+
+                (
+                    block.header.height,
+                    format!("0x{}", hex::encode(block.header.hash)),
+                )
+            }
+            other => panic!("expected a parsed block, got {other:?}"),
+        })
+        .collect();
+
+    assert_eq!(parsed, positions_of(&final_chain));
+    assert_eq!(running.tether.end_cause(), None, "the filter stopped");
+
+    running.tether.dismiss_stage().ok();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resume_sends_the_metadata_again_before_the_first_block() {
+    let session = Session::open(heads(&[3379903]));
+    let url = node(vec![], vec![session]).await;
+
+    let saved = vec![point_at(3379901), point_at(3379900)];
+    let events = follow_all(url, IntersectConfig::Tip, saved, 3).await;
+
+    assert_eq!(
+        trace(&events),
+        [
+            "metadata 2001100 at 3379901",
+            "block 3379902 v2001100",
+            "block 3379903 v2001100",
+        ]
+    );
+    assert_eq!(events[0].point(), &point_at(3379901));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_header_that_does_not_name_its_runtime_version_takes_it_from_the_node() {
+    // Made-up blocks have no digest logs, so the source asks the node which
+    // runtime version is in the state each block was built on.
+    let chain = made_up_chain(3);
+    let session = Session::open(vec![chain[2].clone()]);
+    let url = node(chain, vec![session]).await;
+
+    let events = follow_all(url, IntersectConfig::Origin, vec![], 4).await;
+
+    assert_eq!(
+        trace(&events),
+        [
+            "metadata 2001100 at origin",
+            "block 0 v2001100",
+            "block 1 v2001100",
+            "block 2 v2001100",
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn metadata_of_another_version_than_the_header_names_stops_the_source() {
+    // The header of block 1 says version 2, but the state it was built on,
+    // block 0's, holds version 1.
+    let mut chain = chain_with_versions(&[1, 2]);
+    chain[0]["state_version"] = json!(1);
+
+    let session = Session::open(vec![chain[1].clone()]);
+    let url = node(chain, vec![session]).await;
+
+    let (mut output, tether) = start_from(url, IntersectConfig::Origin, vec![], 2);
+    let events = take_all(&mut output, 2).await;
+    let end = end_of(&tether).await;
+
+    assert_eq!(trace(&events), ["metadata 1 at origin", "block 0 v1"]);
+    assert_eq!(end, Some(gasket::runtime::EndCause::Errored));
+    assert!(!sends_more(&mut output).await, "block 1 was sent");
 }

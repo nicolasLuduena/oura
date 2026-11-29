@@ -22,5 +22,11 @@ type = "Tip"
 # type = "RollbackBuffer"
 # min_depth = 6
 
+# Read each raw block, with the runtime metadata the source sends ahead of it,
+# into its header fields and its extrinsics. The filter keeps the metadata and
+# does not pass it on. Remove it to print raw blocks, and the metadata, instead.
+[[filters]]
+type = "ParseBlock"
+
 [sink]
 type = "Stdout"

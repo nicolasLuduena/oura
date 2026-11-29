@@ -144,6 +144,75 @@ impl Client {
         Ok(block)
     }
 
+    /// The spec version of the runtime in the state of the block with the
+    /// given hash: the runtime that builds that block's children.
+    pub async fn runtime_version(&mut self, hash: &Hash) -> Result<u32, Error> {
+        let answer = self
+            .call("state_getRuntimeVersion", json!([hex_hash(hash)]))
+            .await?;
+
+        answer
+            .get("specVersion")
+            .and_then(Value::as_u64)
+            .and_then(|version| u32::try_from(version).ok())
+            .ok_or_else(|| {
+                Error::Shape(format!(
+                    "the runtime version of block {} has no spec version: {answer}",
+                    hex::encode(hash)
+                ))
+            })
+    }
+
+    /// The runtime metadata in the state of the block with the given hash,
+    /// as SCALE bytes.
+    pub async fn metadata(&mut self, hash: &Hash) -> Result<Vec<u8>, Error> {
+        let answer = self
+            .call("state_getMetadata", json!([hex_hash(hash)]))
+            .await?;
+
+        let text = answer.as_str().ok_or_else(|| {
+            Error::Shape(format!(
+                "the node gave no metadata for block {}",
+                hex::encode(hash)
+            ))
+        })?;
+
+        hex::decode(text.trim_start_matches("0x"))
+            .map_err(|error| Error::Shape(format!("the metadata is not hex: {error}")))
+    }
+
+    /// The spec version of the runtime that built the block with `header`:
+    /// as the header says, or else as the node says for the state the block
+    /// was built on.
+    pub async fn block_runtime_version(&mut self, header: &Header) -> Result<u32, Error> {
+        match header.runtime_version() {
+            Some(version) => Ok(version),
+            None => self.runtime_version(&header.built_on()).await,
+        }
+    }
+
+    /// The metadata of runtime `version`, which built the block with
+    /// `header`. It is read from the state the block was built on, after
+    /// checking that this state holds that version.
+    pub async fn block_metadata(
+        &mut self,
+        header: &Header,
+        version: u32,
+    ) -> Result<Vec<u8>, Error> {
+        let state = header.built_on();
+        let held = self.runtime_version(&state).await?;
+
+        if held != version {
+            return Err(Error::Shape(format!(
+                "{} was built by runtime version {version}, but the state it was built on holds \
+                 version {held}",
+                header.block_ref()
+            )));
+        }
+
+        self.metadata(&state).await
+    }
+
     /// Send one request and wait for its answer.
     async fn call(&mut self, method: &str, params: Value) -> Result<Value, Error> {
         let id = self.next_id;

@@ -5,6 +5,16 @@
 //! says: at the node's current head, at the genesis block, or right after a
 //! given block. When the node changes to another fork, the source sends a
 //! reset to the last block both forks share, then the new fork's blocks.
+//!
+//! A raw block can be read only with the metadata of the runtime version that
+//! built it, and only the source talks to the node. So each raw block carries
+//! its runtime version, and the source sends the metadata as its own record,
+//! at the point of the block before, ahead of the first block that needs it:
+//! the first block sent, the first block of each new version, and the first
+//! block after a reset. The source fetches each version's metadata once and
+//! keeps it.
+
+use std::collections::HashMap;
 
 use gasket::framework::*;
 use serde::Deserialize;
@@ -58,6 +68,14 @@ pub struct Stage {
     /// Whether the source has sent anything yet.
     sent_any: bool,
 
+    /// The metadata of each runtime version fetched so far.
+    metadata: HashMap<u32, Vec<u8>>,
+
+    /// The runtime version whose metadata was sent last, since the start or
+    /// the last reset. A block of another version needs its metadata sent
+    /// first.
+    metadata_sent: Option<u32>,
+
     pub output: SourceOutputPort,
 
     #[metric]
@@ -84,10 +102,50 @@ fn point_of(block: &BlockRef) -> Point {
     Point::Specific(block.height, block.hash.to_vec())
 }
 
+/// The point of the block before the one with `header`: its parent, or the
+/// origin for the genesis block.
+fn point_before(header: &Header) -> Point {
+    match header.number.checked_sub(1) {
+        Some(height) => Point::Specific(height, header.parent_hash.to_vec()),
+        None => Point::Origin,
+    }
+}
+
 impl Stage {
+    /// The metadata of runtime `version`, which built the block with
+    /// `header`: from the node the first time, and kept from then on.
+    async fn metadata_of(
+        &mut self,
+        client: &mut Client,
+        header: &Header,
+        version: u32,
+    ) -> Result<Vec<u8>, WorkerError> {
+        if let Some(bytes) = self.metadata.get(&version) {
+            return Ok(bytes.clone());
+        }
+
+        info!(
+            version,
+            height = header.number,
+            "fetching the metadata of a Midnight runtime version"
+        );
+
+        let bytes = client
+            .block_metadata(header, version)
+            .await
+            .inspect_err(|error| warn!(%error, version, "cannot read the runtime metadata"))
+            .map_err(on_node_error)?;
+
+        self.metadata.insert(version, bytes.clone());
+
+        Ok(bytes)
+    }
+
     /// Sends `block` down the pipeline and moves past it. It must follow the
-    /// block sent before it.
-    async fn send(&mut self, block: Block) -> Result<(), WorkerError> {
+    /// block sent before it. When the metadata of its runtime version is not
+    /// the last one sent, that metadata goes first, at the point of the block
+    /// before: a cursor that saves that point starts again from this block.
+    async fn send(&mut self, client: &mut Client, block: Block) -> Result<(), WorkerError> {
         // Blocks of another fork are sent only after a reset to a block they
         // follow, so this holds unless the source has a bug.
         if let Some(last) = self.trail.last() {
@@ -100,8 +158,34 @@ impl Stage {
                 .or_panic()?;
         }
 
+        let runtime_version = client
+            .block_runtime_version(&block.header)
+            .await
+            .map_err(read_failed)?;
+
+        if self.metadata_sent != Some(runtime_version) {
+            let bytes = self
+                .metadata_of(client, &block.header, runtime_version)
+                .await?;
+
+            let record = midnight::Record::Metadata(midnight::RuntimeMetadata {
+                runtime_version,
+                bytes,
+            });
+
+            self.output
+                .send(ChainEvent::apply(point_before(&block.header), record))
+                .await
+                .or_panic()?;
+
+            self.metadata_sent = Some(runtime_version);
+        }
+
         let sent = block.header.block_ref();
-        let record = midnight::Record::RawBlock(block.encode());
+        let record = midnight::Record::RawBlock(midnight::RawBlock {
+            runtime_version,
+            bytes: block.encode(),
+        });
 
         self.output
             .send(ChainEvent::apply(point_of(&sent), record))
@@ -117,7 +201,9 @@ impl Stage {
     }
 
     /// Sends a reset to `block`, a block on the trail, and then forgets the
-    /// blocks sent after it.
+    /// blocks sent after it. The next block sent is preceded by its
+    /// metadata again, since a stage downstream may have dropped the metadata
+    /// sent after `block` along with the blocks.
     async fn roll_back(&mut self, block: BlockRef) -> Result<(), WorkerError> {
         if !self.trail.contains(&block) {
             return Err(format!(
@@ -139,6 +225,7 @@ impl Stage {
 
         self.trail.rewind(&block);
         self.sent_any = true;
+        self.metadata_sent = None;
         self.rollback_count.inc(1);
         self.current_height.set(block.height as i64);
 
@@ -147,13 +234,18 @@ impl Stage {
 
     /// Sends the blocks a search found: a reset first, when they do not
     /// follow the last block sent, then each block.
-    async fn follow(&mut self, after: BlockRef, blocks: Vec<Block>) -> Result<(), WorkerError> {
+    async fn follow(
+        &mut self,
+        client: &mut Client,
+        after: BlockRef,
+        blocks: Vec<Block>,
+    ) -> Result<(), WorkerError> {
         if self.trail.last() != Some(after) {
             self.roll_back(after).await?;
         }
 
         for block in blocks {
-            self.send(block).await?;
+            self.send(client, block).await?;
         }
 
         Ok(())
@@ -207,12 +299,12 @@ impl Worker {
                 .map_err(read_failed)?;
 
             if block.header.follows(&last) {
-                stage.send(block).await?;
+                stage.send(&mut self.client, block).await?;
                 continue;
             }
 
             let Found { after, blocks } = self.rejoin(&stage.trail, block).await?;
-            stage.follow(after, blocks).await?;
+            stage.follow(&mut self.client, after, blocks).await?;
             rolled_back = true;
         }
 
@@ -227,7 +319,9 @@ impl Worker {
             _ => self.client.block(&head.hash()).await,
         };
 
-        stage.send(first.map_err(read_failed)?).await
+        stage
+            .send(&mut self.client, first.map_err(read_failed)?)
+            .await
     }
 }
 
@@ -430,7 +524,7 @@ impl gasket::framework::Worker<Stage> for Worker {
 
         let Found { after, blocks } = self.rejoin(&stage.trail, block).await?;
 
-        stage.follow(after, blocks).await
+        stage.follow(&mut self.client, after, blocks).await
     }
 }
 
@@ -539,6 +633,8 @@ impl Config {
             start_from: start.from,
             trail: Trail::from_blocks(start.blocks, REMEMBERED_BLOCKS),
             sent_any: false,
+            metadata: HashMap::new(),
+            metadata_sent: None,
             output: Default::default(),
             ops_count: Default::default(),
             rollback_count: Default::default(),
