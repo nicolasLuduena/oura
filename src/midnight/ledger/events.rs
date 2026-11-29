@@ -57,7 +57,7 @@ pub struct ContractEvent {
 
 impl ContractEvent {
     /// How long the name of a [`EventType::Misc`] event is: 32 bytes.
-    const NAME_SIZE: usize = 32;
+    pub const NAME_SIZE: usize = 32;
 
     /// The name a [`EventType::Misc`] event of version 1 gives itself, as
     /// text: the first 32 bytes of its data, without trailing zero bytes,

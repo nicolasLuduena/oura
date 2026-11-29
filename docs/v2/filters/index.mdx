@@ -37,6 +37,7 @@ keep only the ones you care about.
 | [Midnight Parse Block](/oura/v2/filters/parse_block) | reads raw Midnight blocks into header fields, extrinsics and runtime events | Midnight only; needs the `midnight` feature |
 | [Midnight Split Block](/oura/v2/filters/midnight_split_block) | breaks a parsed Midnight block into one event per Midnight transaction | Midnight's `SplitBlock`; needs `ParseBlock` before it and the `midnight` feature |
 | [Midnight Parse Transaction](/oura/v2/filters/midnight_parse_transaction) | reads each Midnight transaction with the Midnight ledger: hash, contract actions, unshielded coins, shielded counts, Dust actions, expiry; then sends each event its contracts emit | Midnight only; needs `SplitBlock` before it and the `midnight` feature |
+| [Midnight Select](/oura/v2/filters/midnight_select) | keeps only the Midnight records of some kinds, of some contracts, or of some contract events | Midnight's `Select`; needs `ParseTransaction` before it to select by contract or event, and the `midnight` feature |
 
 :::tip
 The shape of the `record` each filter produces is documented in the

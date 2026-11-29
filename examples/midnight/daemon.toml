@@ -51,5 +51,17 @@ type = "ParseBlock"
 # [[filters]]
 # type = "ParseTransaction"
 
+# To keep only what you care about, add Select after ParseTransaction. Each
+# list set narrows the selection, and its entries widen it: here, only the
+# SignBidirectionalEvent events this contract emits. Use contracts alone for
+# every transaction that acts on the contract and every event it emits, or
+# kinds = ["transaction"] alone for transactions only. Records it drops do not
+# move a cursor.
+#
+# [[filters]]
+# type = "Select"
+# contracts = ["798e602d58ca65bae159464f43091bd790b3ef23f10abb49d962bc0efeb00c5e"]
+# events = ["SignBidirectionalEvent"]
+
 [sink]
 type = "Stdout"

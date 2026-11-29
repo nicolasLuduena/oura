@@ -12,6 +12,7 @@ use super::wasm_plugin;
 
 pub mod parse_block;
 pub mod parse_transaction;
+pub mod select;
 pub mod split_block;
 
 /// One of Midnight's own filters.
@@ -19,6 +20,7 @@ pub enum Config {
     ParseBlock(parse_block::Config),
     SplitBlock(split_block::Config),
     ParseTransaction(parse_transaction::Config),
+    Select(select::Config),
 }
 
 impl Config {
@@ -28,6 +30,7 @@ impl Config {
             Config::ParseBlock(_) => "ParseBlock",
             Config::SplitBlock(_) => "SplitBlock",
             Config::ParseTransaction(_) => "ParseTransaction",
+            Config::Select(_) => "Select",
         }
     }
 
@@ -36,6 +39,7 @@ impl Config {
             Config::ParseBlock(c) => Ok(Bootstrapper::ParseBlock(c.bootstrapper(ctx)?)),
             Config::SplitBlock(c) => Ok(Bootstrapper::MidnightSplitBlock(c.bootstrapper(ctx)?)),
             Config::ParseTransaction(c) => Ok(Bootstrapper::ParseTransaction(c.bootstrapper(ctx)?)),
+            Config::Select(c) => Ok(Bootstrapper::MidnightSelect(c.bootstrapper(ctx)?)),
         }
     }
 }
@@ -60,6 +64,7 @@ pub enum Listed {
     ParseBlock(parse_block::Config),
     SplitBlock(split_block::Config),
     ParseTransaction(parse_transaction::Config),
+    Select(select::Config),
 }
 
 impl From<Listed> for super::Config {
@@ -78,6 +83,7 @@ impl From<Listed> for super::Config {
             Listed::ParseBlock(c) => Any::Midnight(Config::ParseBlock(c)),
             Listed::SplitBlock(c) => Any::Midnight(Config::SplitBlock(c)),
             Listed::ParseTransaction(c) => Any::Midnight(Config::ParseTransaction(c)),
+            Listed::Select(c) => Any::Midnight(Config::Select(c)),
         }
     }
 }

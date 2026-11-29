@@ -76,6 +76,27 @@ flowchart LR
   src[JsonRpc source] --> parse[ParseBlock filter] --> split[SplitBlock filter] --> tx[ParseTransaction filter] --> sink[Stdout sink]
 ```
 
+## Selection
+
+To keep only what you care about, uncomment `Select` as well. Under `name = "midnight"` that
+name is Midnight's own filter. As `daemon.toml` sets it, it keeps only the
+`SignBidirectionalEvent` events of one contract, and drops every other record. Its three lists
+are `kinds` (`block`, `transaction`, `contract_event`), `contracts` (addresses in hex, as a
+record's `contract` writes them) and `events` (event types such as `misc`, or names such as
+`SignBidirectionalEvent`); a record is kept when it matches an entry of each list set. With
+`contracts` alone it keeps every transaction that acts on the contract and every event the
+contract emits; with `kinds = ["transaction"]` alone, every transaction. It selects by contract
+and by event only after `ParseTransaction`: in the wrong place it drops everything, and logs a
+warning that says where it belongs.
+
+```mermaid
+flowchart LR
+  src[JsonRpc source] --> parse[ParseBlock filter] --> split[SplitBlock filter] --> tx[ParseTransaction filter] --> select[Select filter] --> sink[Stdout sink]
+```
+
+A record `Select` drops does not move the cursor, so a narrow selection makes the caution in
+[Resume after a restart](#resume-after-a-restart) apply all the more.
+
 ## Rollbacks
 
 The node can change to another fork. The source then sends a `reset` event to the last block
