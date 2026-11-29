@@ -30,6 +30,10 @@ const HEAD_TIMEOUT: Duration = Duration::from_secs(120);
 /// The notification the node sends for each new head.
 const NEW_HEAD: &str = "chain_newHead";
 
+/// The storage key of `System.Events`, where the chain's state holds a
+/// block's runtime events: twox128("System") then twox128("Events").
+const EVENTS_KEY: &str = "0x26aa394eea5630e07c48ae0c9558cef780d41e5e16056765bc8461851072c9d7";
+
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 pub struct Client {
@@ -179,6 +183,33 @@ impl Client {
 
         hex::decode(text.trim_start_matches("0x"))
             .map_err(|error| Error::Shape(format!("the metadata is not hex: {error}")))
+    }
+
+    /// The runtime events of the block with the given hash: the value of
+    /// `System.Events` in the state after the block, as SCALE bytes.
+    ///
+    /// A state that holds no value there recorded no events, as at the
+    /// genesis block, and gives an empty list, `[0x00]`, which is what the
+    /// runtime reads for it. A node that no longer has the block's state,
+    /// such as one that prunes old state, rejects the request instead.
+    pub async fn events(&mut self, hash: &Hash) -> Result<Vec<u8>, Error> {
+        let answer = self
+            .call("state_getStorage", json!([EVENTS_KEY, hex_hash(hash)]))
+            .await?;
+
+        match answer {
+            Value::Null => Ok(vec![0x00]),
+            Value::String(text) => hex::decode(text.trim_start_matches("0x")).map_err(|error| {
+                Error::Shape(format!(
+                    "the runtime events of block {} are not hex: {error}",
+                    hex::encode(hash)
+                ))
+            }),
+            other => Err(Error::Shape(format!(
+                "the node gave no runtime events for block {}: {other}",
+                hex::encode(hash)
+            ))),
+        }
     }
 
     /// The spec version of the runtime that built the block with `header`:

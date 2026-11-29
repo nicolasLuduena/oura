@@ -146,8 +146,9 @@ pub mod midnight {
     }
 
     /// The fixture blocks. Each one has its `height`, its `hash`, the node's
-    /// answer to `chain_getBlock` for it, and the block as the chain stores
-    /// it under `raw`.
+    /// answer to `chain_getBlock` for it, the block as the chain stores it
+    /// under `raw`, and its runtime events under `events`: the node's answer
+    /// to `state_getStorage` for `System.Events` in the block's state.
     pub fn preprod_blocks() -> Vec<Value> {
         serde_json::from_str(include_str!("../midnight/preprod_blocks.json")).unwrap()
     }
@@ -173,12 +174,28 @@ pub mod midnight {
         )
     }
 
-    /// The fixture block at `height` as a raw block record, said to be built
-    /// by `runtime_version`.
+    /// The runtime events of the fixture block at `height`, as SCALE bytes.
+    pub fn preprod_events(height: u64) -> Vec<u8> {
+        unhex(preprod_block(height)["events"].as_str().unwrap())
+    }
+
+    /// The fixture block at `height` as a raw block record, with its runtime
+    /// events, said to be built by `runtime_version`.
     pub fn raw_block(height: u64, runtime_version: u32) -> midnight::Record {
+        raw_block_with_events(height, runtime_version, preprod_events(height))
+    }
+
+    /// The fixture block at `height` as a raw block record, said to be built
+    /// by `runtime_version`, with `events` for its runtime events.
+    pub fn raw_block_with_events(
+        height: u64,
+        runtime_version: u32,
+        events: Vec<u8>,
+    ) -> midnight::Record {
         midnight::Record::RawBlock(RawBlock {
             runtime_version,
             bytes: unhex(preprod_block(height)["raw"].as_str().unwrap()),
+            events,
         })
     }
 

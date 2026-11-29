@@ -1,5 +1,5 @@
-//! Reads raw Midnight blocks into parsed blocks: their header fields and the
-//! call each extrinsic makes.
+//! Reads raw Midnight blocks into parsed blocks: their header fields, the
+//! call each extrinsic makes, and the runtime events the block recorded.
 //!
 //! A block's bytes can be read only with the metadata of the runtime that
 //! built it. The source sends that metadata as its own record, ahead of the
@@ -9,7 +9,9 @@
 //! not come stops the pipeline, and so does a block that cannot be read at
 //! all. An extrinsic that cannot be read does not: it stays in its block
 //! with why, so that the same block does not stop the pipeline after every
-//! restart. Records of other kinds pass through untouched.
+//! restart. Runtime events that cannot be read do not either: the block
+//! comes without them, with why. Records of other kinds pass through
+//! untouched.
 
 use std::collections::HashMap;
 
@@ -26,7 +28,13 @@ use crate::midnight::{self as node, DecodeError, Metadata};
 /// A block whose frame cannot be read is an error: bytes that are not a
 /// block, a header that is not the block `point` names, or extrinsics that
 /// cannot be told apart. An extrinsic the metadata cannot read stays in the
-/// block, in its place, with why; a warning names it.
+/// block, in its place, with why; a warning names it. So do runtime events
+/// the metadata cannot read: the block comes without them, with why.
+///
+/// Every extrinsic records at least one runtime event, whether it went
+/// through or failed. So no events for a block with extrinsics are not taken
+/// for none: a node gives no value for a state that holds no events, and the
+/// block comes without them, with why, as for events that cannot be read.
 fn parse(point: &Point, raw: &RawBlock, metadata: &Metadata) -> Result<midnight::Block, String> {
     let block = node::Block::decode(&raw.bytes).map_err(|error| error.to_string())?;
     let header = block.header;
@@ -42,6 +50,8 @@ fn parse(point: &Point, raw: &RawBlock, metadata: &Metadata) -> Result<midnight:
             ));
         }
     }
+
+    let extrinsic_count = block.extrinsics.len();
 
     let extrinsics = block
         .extrinsics
@@ -75,6 +85,24 @@ fn parse(point: &Point, raw: &RawBlock, metadata: &Metadata) -> Result<midnight:
         })
         .collect();
 
+    let events = metadata
+        .events(&raw.events)
+        .and_then(|events| match (events.is_empty(), extrinsic_count) {
+            (true, count @ 1..) => Err(DecodeError(format!(
+                "the node gave no runtime events for a block with {count} extrinsics"
+            ))),
+            _ => Ok(events),
+        })
+        .map_err(|DecodeError(error)| {
+            warn!(
+                height = point.index(),
+                hash = hex::encode(point.id()),
+                %error,
+                "no readable runtime events for a Midnight block, sending it with the error"
+            );
+            error
+        });
+
     Ok(midnight::Block {
         header: Header {
             height: header.number,
@@ -85,6 +113,7 @@ fn parse(point: &Point, raw: &RawBlock, metadata: &Metadata) -> Result<midnight:
             runtime_version: raw.runtime_version,
         },
         extrinsics,
+        events,
     })
 }
 
@@ -237,6 +266,7 @@ mod tests {
         midnight::Record::RawBlock(RawBlock {
             runtime_version: version,
             bytes: vec![],
+            events: vec![0],
         })
         .into()
     }

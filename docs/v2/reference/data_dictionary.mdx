@@ -40,9 +40,9 @@ The `record` is one of the following variants, determined by the source and the 
 | Parsed tx    | [ParseCbor](/oura/v2/filters/parse_cbor)     | a [UTxORPC](https://utxorpc.org/cardano) `Tx`.                        |
 | Generic JSON | [Into JSON](/oura/v2/filters/into_json)      | an arbitrary JSON value.                                             |
 | Legacy v1    | [LegacyV1](/oura/v2/filters/legacy_v1)       | a v1-style event (see [Legacy V1 events](/oura/v2/reference/legacy_v1_events)). |
-| Midnight raw block | [Midnight JSON-RPC](/oura/v2/sources/json_rpc) | `{ "runtime_version": <number>, "hex": "<block-hex>" }` — the SCALE-encoded Midnight block. |
+| Midnight raw block | [Midnight JSON-RPC](/oura/v2/sources/json_rpc) | `{ "runtime_version": <number>, "hex": "<block-hex>", "events": "<events-hex>" }` — the SCALE-encoded Midnight block and its runtime events. |
 | Midnight metadata | [Midnight JSON-RPC](/oura/v2/sources/json_rpc) | `{ "runtime_version": <number>, "metadata": "<metadata-hex>" }` — the runtime metadata raw blocks are read with. |
-| Midnight parsed block | [Midnight ParseBlock](/oura/v2/filters/parse_block) | `{ "header": { … }, "extrinsics": [ … ] }` — see [Midnight records](#midnight-records). |
+| Midnight parsed block | [Midnight ParseBlock](/oura/v2/filters/parse_block) | `{ "header": { … }, "extrinsics": [ … ], "events": [ … ] }` — see [Midnight records](#midnight-records). |
 
 ## Available Events (ParseCbor Filter)
 
@@ -57,13 +57,14 @@ A Midnight pipeline carries these records. Hashes and bytes are written in hex, 
 Sent by the [Midnight JSON-RPC](/oura/v2/sources/json_rpc) source, one per block.
 
 ```json
-{ "runtime_version": 2001100, "hex": "23413f57d5cd7fe9…" }
+{ "runtime_version": 2001100, "hex": "23413f57d5cd7fe9…", "events": "0c000000000000000238422b…" }
 ```
 
 | field | what it is |
 |---|---|
 | `runtime_version` | the spec version of the runtime that built the block |
 | `hex` | the block as the chain stores it: the SCALE-encoded header, then the extrinsics |
+| `events` | the block's [runtime events](/oura/v2/sources/json_rpc#runtime-events): the SCALE-encoded value of `System.Events` in the chain's state after the block. `00`, an empty list, when the block recorded none |
 
 ### Metadata
 
@@ -98,17 +99,43 @@ Made by the [`ParseBlock`](/oura/v2/filters/parse_block) filter from a raw block
 | `extrinsics[].index` | where the extrinsic is in the block, from 0 |
 | `extrinsics[].pallet` | the pallet of the call it makes, such as `Midnight` |
 | `extrinsics[].call` | the call, such as `send_mn_transaction` |
-| `extrinsics[].args` | the call's arguments by name, read with the runtime metadata |
+| `extrinsics[].args` | the call's arguments, read with the runtime metadata: always an object, as [Decoded values](#decoded-values) says |
 | `extrinsics[].signed` | whether the extrinsic carries a signature |
 | `extrinsics[].hex` | the extrinsic as the block holds it: its length, then the extrinsic |
 | `extrinsics[].error` | only on an extrinsic the filter could not read: why not. Its `pallet`, `call`, `args` and `signed` are then `null` |
+| `events` | the block's runtime events, in the order the chain recorded them, or `null` when the filter could not read them or the node gave none for a block with extrinsics |
+| `events[].index` | where the event is among the block's events, from 0 |
+| `events[].phase` | when it happened: `ApplyExtrinsic`, while an extrinsic was applied; `Initialization`, as the block started; or `Finalization`, as it ended |
+| `events[].extrinsic` | the `index` of the extrinsic the event belongs to, or `null` in the `Initialization` and `Finalization` phases |
+| `events[].pallet` | the pallet that recorded the event, such as `Midnight` |
+| `events[].event` | the event, such as `TxApplied` |
+| `events[].fields` | the event's fields, read with the runtime metadata: always an object, as [Decoded values](#decoded-values) says |
+| `events[].topics` | the topics the runtime indexed the event by, in hex; most events have none |
+| `events_error` | only when `events` is `null`: why. The filter could not read the runtime events, or the node gave none for a block with extrinsics, though every extrinsic records at least one. The header and extrinsics are still there |
 
 The header's digest logs, among them the consensus slot and the log that names the runtime
-version, are not shown, other than as `header.runtime_version`. An extrinsic the filter could
-not read stays in its place in the block; see
+version, are not shown, other than as `header.runtime_version`. The events of an extrinsic are
+those whose `extrinsic` is its `index`. An extrinsic the filter could not read stays in its
+place in the block; see
 [`ParseBlock`](/oura/v2/filters/parse_block#how-it-reads-a-block) for what it cannot read.
 
-The arguments are written this way:
+#### Decoded values
+
+An extrinsic's `args` and an event's `fields` are always a JSON object:
+
+- named fields are keyed by their names, such as `{ "dispatch_info": { … } }`;
+- unnamed fields are keyed by their place, from `"0"`, such as `{ "0": 1, "1": 2 }`;
+- a call or an event without fields is `{}`.
+
+So a field is always found in the same place: a runtime upgrade that adds a field adds a key
+and moves no other. Midnight's own events hold one unnamed struct of details, so their details
+are under `"0"`:
+
+```json
+"fields": { "0": { "tx_hash": "48ed7dc287694fc23c78ab54ecbbb21a6ccc837275ab9395ebbfe1f0aa300a45" } }
+```
+
+Inside them, each value is written this way:
 
 - bytes, as a list or a fixed array of bytes, are hex;
 - integers of up to 64 bits are numbers, wider ones are text in decimal;

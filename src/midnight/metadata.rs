@@ -1,10 +1,12 @@
-//! A Midnight runtime's metadata, and the extrinsics it lets us read.
+//! A Midnight runtime's metadata, and the extrinsics and runtime events it
+//! lets us read.
 //!
 //! SCALE, the encoding a Substrate chain uses, carries no field names and no
 //! type tags. The bytes of an extrinsic make sense only next to the metadata
 //! of the runtime that built the block: it lists every type, and so says how
-//! to read the call an extrinsic makes. Reading through the metadata needs no
-//! code per runtime version, so a runtime upgrade needs no new Oura.
+//! to read the call an extrinsic makes, and the events the runtime recorded.
+//! Reading through the metadata needs no code per runtime version, so a
+//! runtime upgrade needs no new Oura.
 
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
 use parity_scale_codec::{Compact, Decode};
@@ -13,6 +15,10 @@ use scale_value::{Composite, Primitive, Value, ValueDef};
 use serde_json::{json, Map, Value as Json};
 
 use super::{bounds, DecodeError};
+
+mod events;
+
+pub use events::{Event, Phase};
 
 /// The format version of an extrinsic, in the low 6 bits of its first byte.
 const FORMAT_VERSION: u8 = 0b0011_1111;
@@ -37,6 +43,9 @@ pub struct Metadata {
     call_type: u32,
     /// What a signed extrinsic carries before its call.
     signature: Signature,
+    /// The type of `System.Events`, the runtime events of a block, when the
+    /// metadata lists it.
+    events_type: Option<u32>,
 }
 
 /// The types of what a signed extrinsic carries before its call: who signed
@@ -53,8 +62,7 @@ struct Signature {
 pub struct Call {
     pub pallet: String,
     pub name: String,
-    /// The arguments by name, as JSON. See [`Metadata::extrinsic`] for how
-    /// each kind of value is written.
+    /// The arguments, as [`Metadata::extrinsic`] writes them.
     pub args: Map<String, Json>,
 }
 
@@ -65,6 +73,23 @@ pub struct Extrinsic {
     /// the node's own inherents do not.
     pub signed: bool,
     pub call: Call,
+}
+
+/// The type of the `System.Events` storage value in a metadata version's
+/// list of pallets.
+macro_rules! events_type {
+    ($metadata:expr) => {
+        $metadata
+            .pallets
+            .iter()
+            .find(|pallet| pallet.name == "System")
+            .and_then(|pallet| pallet.storage.as_ref())
+            .and_then(|storage| storage.entries.iter().find(|entry| entry.name == "Events"))
+            .and_then(|entry| match &entry.ty {
+                frame_metadata::v14::StorageEntryType::Plain(ty) => Some(ty.id),
+                _ => None,
+            })
+    };
 }
 
 fn unreadable(what: &str, error: impl std::fmt::Display) -> DecodeError {
@@ -86,6 +111,25 @@ fn type_param(types: &PortableRegistry, id: u32, name: &str) -> Result<u32, Deco
         })
 }
 
+/// The pallet, the variant and the variant's fields, of a value of an enum
+/// of pallets each wrapping its own enum, as the runtime's call and event
+/// enums are.
+fn pallet_variant(value: &Value<u32>) -> Option<(&str, &str, &Composite<u32>)> {
+    let ValueDef::Variant(pallet) = &value.value else {
+        return None;
+    };
+
+    let Composite::Unnamed(inner) = &pallet.values else {
+        return None;
+    };
+
+    let ValueDef::Variant(variant) = &inner.first()?.value else {
+        return None;
+    };
+
+    Some((&pallet.name, &variant.name, &variant.values))
+}
+
 impl Metadata {
     /// Reads the bytes a node gives for `state_getMetadata`. Metadata
     /// versions 14 and 15 are read.
@@ -101,6 +145,7 @@ impl Metadata {
                 let extrinsic = metadata.extrinsic.ty.id;
 
                 Ok(Self {
+                    events_type: events_type!(metadata),
                     call_type: type_param(&types, extrinsic, "Call")?,
                     signature: Signature {
                         address: type_param(&types, extrinsic, "Address")?,
@@ -111,6 +156,7 @@ impl Metadata {
                 })
             }
             RuntimeMetadata::V15(metadata) => Ok(Self {
+                events_type: events_type!(metadata),
                 call_type: metadata.extrinsic.call_ty.id,
                 signature: Signature {
                     address: metadata.extrinsic.address_ty.id,
@@ -129,7 +175,11 @@ impl Metadata {
     /// Reads an extrinsic as a block holds it: its length, then the
     /// extrinsic.
     ///
-    /// The call's arguments are written as JSON this way:
+    /// The call's arguments, like a runtime event's fields, are always an
+    /// object: named ones by their names, unnamed ones by their place from
+    /// `"0"`, and none at all an empty object. So a runtime upgrade that adds
+    /// an argument adds a key and moves none. Each value is written as JSON
+    /// this way:
     ///
     /// - bytes, as a list or a fixed array of `u8`, are hex;
     /// - integers of up to 64 bits are numbers, wider ones are decimal text;
@@ -196,16 +246,7 @@ impl Metadata {
             }
         };
 
-        let call = self
-            .value(&mut input, self.call_type)
-            .map_err(|error| unreadable("cannot read an extrinsic's call", error))?;
-
-        if !input.is_empty() {
-            return Err(DecodeError(format!(
-                "{} bytes are left over after an extrinsic's call",
-                input.len()
-            )));
-        }
+        let call = self.last_value(input, self.call_type, "an extrinsic's call")?;
 
         Ok(Extrinsic {
             signed,
@@ -224,41 +265,51 @@ impl Metadata {
             .map_err(|error| DecodeError(error.to_string()))
     }
 
+    /// Reads a value of type `ty` that takes all of `input`. `what` names
+    /// the value in errors.
+    fn last_value(&self, mut input: &[u8], ty: u32, what: &str) -> Result<Value<u32>, DecodeError> {
+        let value = self
+            .value(&mut input, ty)
+            .map_err(|error| unreadable(&format!("cannot read {what}"), error))?;
+
+        if !input.is_empty() {
+            return Err(DecodeError(format!(
+                "{} bytes are left over after {what}",
+                input.len()
+            )));
+        }
+
+        Ok(value)
+    }
+
     /// The call in a value of the runtime's call enum: an enum of pallets,
     /// each wrapping that pallet's own enum of calls.
     fn call(&self, value: Value<u32>) -> Result<Call, DecodeError> {
-        let malformed = || DecodeError("an extrinsic's call is not a pallet's call".into());
+        let (pallet, name, args) = pallet_variant(&value)
+            .ok_or_else(|| DecodeError("an extrinsic's call is not a pallet's call".into()))?;
 
-        let ValueDef::Variant(pallet) = value.value else {
-            return Err(malformed());
-        };
+        Ok(Call {
+            pallet: pallet.to_owned(),
+            name: name.to_owned(),
+            args: self.by_name(args),
+        })
+    }
 
-        let Composite::Unnamed(inner) = pallet.values else {
-            return Err(malformed());
-        };
-
-        let Some(ValueDef::Variant(call)) = inner.into_iter().next().map(|value| value.value)
-        else {
-            return Err(malformed());
-        };
-
-        let args = match &call.values {
-            Composite::Named(args) => args
+    /// The fields of a call or a runtime event as an object, as
+    /// [`Metadata::extrinsic`] describes: named fields by their names,
+    /// unnamed ones by their place, from `"0"`.
+    fn by_name(&self, fields: &Composite<u32>) -> Map<String, Json> {
+        match fields {
+            Composite::Named(fields) => fields
                 .iter()
                 .map(|(name, value)| (name.clone(), self.json(value)))
                 .collect(),
-            Composite::Unnamed(args) => args
+            Composite::Unnamed(fields) => fields
                 .iter()
                 .enumerate()
                 .map(|(i, value)| (i.to_string(), self.json(value)))
                 .collect(),
-        };
-
-        Ok(Call {
-            pallet: pallet.name,
-            name: call.name,
-            args,
-        })
+        }
     }
 
     fn type_def(&self, id: u32) -> Option<&TypeDef<PortableForm>> {
@@ -302,7 +353,7 @@ impl Metadata {
         }
     }
 
-    /// The fields of a struct or of an enum variant.
+    /// The fields of a struct or of an enum variant inside a value.
     fn fields(&self, composite: &Composite<u32>) -> Json {
         match composite {
             Composite::Named(fields) => Json::Object(
@@ -379,6 +430,7 @@ impl Metadata {
     }
 }
 
+/// Fixtures and helpers the tests of this module and of [`events`] share.
 #[cfg(test)]
 mod tests {
     use serde_json::Value as Json;
@@ -387,13 +439,14 @@ mod tests {
     use crate::midnight::{parse_hash, Block};
 
     /// The metadata of the Midnight preprod runtime, spec version 2001100.
-    fn preprod_metadata() -> Metadata {
+    pub(super) fn preprod_metadata() -> Metadata {
         let hex = include_str!("../../tests/midnight/preprod_metadata.hex");
         let bytes = hex::decode(hex.trim().trim_start_matches("0x")).unwrap();
 
         Metadata::decode(&bytes).unwrap()
     }
 
+    /// The fixture entry of the preprod block at `height`.
     fn fixture(height: u64) -> Json {
         let blocks: Vec<Json> =
             serde_json::from_str(include_str!("../../tests/midnight/preprod_blocks.json")).unwrap();
@@ -402,6 +455,18 @@ mod tests {
             .into_iter()
             .find(|block| block["height"] == height)
             .unwrap()
+    }
+
+    /// The value of `System.Events` in the state of the preprod block at
+    /// `height`, as a preprod node gives it.
+    pub(super) fn preprod_events(height: u64) -> Vec<u8> {
+        hex::decode(
+            fixture(height)["events"]
+                .as_str()
+                .unwrap()
+                .trim_start_matches("0x"),
+        )
+        .unwrap()
     }
 
     /// The preprod block at `height`, as the chain stores it.
@@ -729,6 +794,7 @@ mod tests {
 
         Metadata {
             types: types.finish(),
+            events_type: None,
             call_type: runtime_call,
             // Only unsigned extrinsics are read with it.
             signature: Signature {
@@ -775,7 +841,9 @@ mod tests {
 
     /// Runs `read` on a thread with 2 MiB of stack, what Rust gives a thread
     /// by default and so what each pipeline stage runs on.
-    fn on_a_default_stack<T: Send + 'static>(read: impl FnOnce() -> T + Send + 'static) -> T {
+    pub(super) fn on_a_default_stack<T: Send + 'static>(
+        read: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
         std::thread::Builder::new()
             .stack_size(2 * 1024 * 1024)
             .spawn(read)
@@ -895,6 +963,58 @@ mod tests {
         let error = metadata.extrinsic(&extrinsic).unwrap_err();
 
         assert!(error.to_string().contains("values"), "{error}");
+    }
+
+    /// An unsigned extrinsic of `call`, a call's bytes.
+    fn unsigned(call: &[u8]) -> Vec<u8> {
+        let mut extrinsic = vec![];
+        Compact(call.len() as u32 + 1).encode_to(&mut extrinsic);
+        extrinsic.push(0x04);
+        extrinsic.extend_from_slice(call);
+        extrinsic
+    }
+
+    #[test]
+    fn a_call_s_unnamed_arguments_are_an_object_of_them_by_place() {
+        // `Utility.pair` takes two unnamed `u32`.
+        let metadata = hand_made(|types, _| {
+            let call = types.next_type_id();
+            let number = call + 1;
+
+            types.register_type(named("Call").variant(Variants::new().variant(
+                "pair".into(),
+                |variant| {
+                    variant.index(0).fields(
+                        Fields::unnamed()
+                            .field_portable(|field| field.ty(number))
+                            .field_portable(|field| field.ty(number)),
+                    )
+                },
+            )));
+            types.register_type(Type::new(
+                Path::default(),
+                vec![],
+                TypeDefPrimitive::U32,
+                vec![],
+            ));
+        });
+
+        let extrinsic = metadata
+            .extrinsic(&unsigned(&[0x00, 0x00, 1, 0, 0, 0, 2, 0, 0, 0]))
+            .unwrap();
+
+        assert_eq!(json!(extrinsic.call.args), json!({ "0": 1, "1": 2 }));
+    }
+
+    #[test]
+    fn a_call_without_arguments_has_an_empty_object_of_them() {
+        // `Utility.leaf`.
+        let extrinsic = nesting_metadata()
+            .extrinsic(&unsigned(&[0x00, 0x01]))
+            .unwrap();
+
+        assert_eq!(extrinsic.call.name, "leaf");
+        assert_eq!(json!(extrinsic.call.args), json!({}));
     }
 
     #[test]

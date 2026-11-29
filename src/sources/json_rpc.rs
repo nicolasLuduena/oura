@@ -8,11 +8,12 @@
 //!
 //! A raw block can be read only with the metadata of the runtime version that
 //! built it, and only the source talks to the node. So each raw block carries
-//! its runtime version, and the source sends the metadata as its own record,
-//! at the point of the block before, ahead of the first block that needs it:
-//! the first block sent, the first block of each new version, and the first
-//! block after a reset. The source fetches each version's metadata once and
-//! keeps it.
+//! its runtime version, and its runtime events, which are in the chain's
+//! state rather than in the block, and the source sends the metadata as its
+//! own record, at the point of the block before, ahead of the first block
+//! that needs it: the first block sent, the first block of each new version,
+//! and the first block after a reset. The source fetches each version's
+//! metadata once and keeps it.
 
 use std::collections::HashMap;
 
@@ -158,10 +159,26 @@ impl Stage {
                 .or_panic()?;
         }
 
+        let sent = block.header.block_ref();
+
         let runtime_version = client
             .block_runtime_version(&block.header)
             .await
             .map_err(read_failed)?;
+
+        // Read before anything about the block is sent, so that a node that
+        // cannot give them leaves nothing half sent.
+        let events = client
+            .events(&sent.hash)
+            .await
+            .inspect_err(|error| {
+                warn!(
+                    %error,
+                    height = sent.height,
+                    "cannot read the runtime events of a block from the Midnight node"
+                )
+            })
+            .map_err(on_node_error)?;
 
         if self.metadata_sent != Some(runtime_version) {
             let bytes = self
@@ -181,10 +198,10 @@ impl Stage {
             self.metadata_sent = Some(runtime_version);
         }
 
-        let sent = block.header.block_ref();
         let record = midnight::Record::RawBlock(midnight::RawBlock {
             runtime_version,
             bytes: block.encode(),
+            events,
         });
 
         self.output

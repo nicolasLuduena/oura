@@ -7,7 +7,10 @@ mod common;
 
 use std::time::Duration;
 
-use common::midnight::{metadata, point, preprod_block, raw_block, unhex, PREPROD_VERSION};
+use common::midnight::{
+    metadata, point, preprod_block, preprod_events, raw_block, raw_block_with_events, unhex,
+    PREPROD_VERSION,
+};
 use common::{run_stage_live, run_stage_on};
 use oura::filters;
 use oura::framework::midnight::{RawBlock, RuntimeMetadata};
@@ -207,6 +210,7 @@ async fn a_block_that_cannot_be_read_stops_the_filter() {
             midnight::Record::RawBlock(RawBlock {
                 runtime_version: PREPROD_VERSION,
                 bytes,
+                events: preprod_events(3379902),
             })
             .into(),
         ),
@@ -231,6 +235,7 @@ fn with_extrinsic(height: u64, index: usize, extrinsic: Vec<u8>) -> midnight::Re
     midnight::Record::RawBlock(RawBlock {
         runtime_version: PREPROD_VERSION,
         bytes: block.encode(),
+        events: preprod_events(height),
     })
 }
 
@@ -305,5 +310,414 @@ async fn a_block_at_another_block_s_point_stops_the_filter() {
     assert_eq!(
         end_of(&running.tether).await,
         Some(gasket::runtime::EndCause::Errored)
+    );
+}
+
+/// The JSON of each runtime event of a parsed block, as the sink gets it.
+fn events_json(event: &ChainEvent) -> Vec<Value> {
+    let json = event.clone().into_json(Chain::Midnight);
+
+    json["record"]["events"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no events: {json}"))
+        .clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parsed_block_lists_its_runtime_events_in_the_order_the_chain_recorded_them() {
+    let out = parse(metadata_then_block(3379902)).await;
+    let events = events_json(&out[0]);
+
+    let summary: Vec<_> = events
+        .iter()
+        .map(|event| {
+            (
+                event["index"].clone(),
+                event["phase"].clone(),
+                event["extrinsic"].clone(),
+                format!("{}.{}", event["pallet"], event["event"]).replace('"', ""),
+            )
+        })
+        .collect();
+
+    let apply = json!("ApplyExtrinsic");
+
+    assert_eq!(
+        summary,
+        [
+            (
+                json!(0),
+                apply.clone(),
+                json!(0),
+                "System.ExtrinsicSuccess".into()
+            ),
+            (
+                json!(1),
+                apply.clone(),
+                json!(1),
+                "System.ExtrinsicSuccess".into()
+            ),
+            (
+                json!(2),
+                apply.clone(),
+                json!(2),
+                "System.ExtrinsicSuccess".into()
+            ),
+            (
+                json!(3),
+                apply.clone(),
+                json!(3),
+                "Midnight.ContractCall".into()
+            ),
+            (
+                json!(4),
+                apply.clone(),
+                json!(3),
+                "Midnight.ContractCall".into()
+            ),
+            (
+                json!(5),
+                apply.clone(),
+                json!(3),
+                "Midnight.TxApplied".into()
+            ),
+            (
+                json!(6),
+                apply.clone(),
+                json!(3),
+                "System.ExtrinsicSuccess".into()
+            ),
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_runtime_event_carries_its_decoded_fields() {
+    let out = parse(metadata_then_block(3379902)).await;
+    let events = events_json(&out[0]);
+
+    assert_eq!(
+        events[5],
+        json!({
+            "index": 5,
+            "phase": "ApplyExtrinsic",
+            "extrinsic": 3,
+            "pallet": "Midnight",
+            "event": "TxApplied",
+            "fields": {
+                "0": { "tx_hash": "48ed7dc287694fc23c78ab54ecbbb21a6ccc837275ab9395ebbfe1f0aa300a45" }
+            },
+            "topics": []
+        })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_events_of_an_extrinsic_are_those_that_name_its_index() {
+    let out = parse(metadata_then_block(3379902)).await;
+    let json = out[0].clone().into_json(Chain::Midnight);
+
+    let transaction = &json["record"]["extrinsics"][3];
+    assert_eq!(transaction["call"], "send_mn_transaction");
+
+    let its_events: Vec<_> = json["record"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["extrinsic"] == transaction["index"])
+        .map(|event| event["event"].as_str().unwrap())
+        .collect();
+
+    assert_eq!(
+        its_events,
+        [
+            "ContractCall",
+            "ContractCall",
+            "TxApplied",
+            "ExtrinsicSuccess"
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn runtime_events_that_cannot_be_read_leave_the_block_with_why() {
+    // 2^60 - 1 events, in compact form, and nothing after.
+    let events = vec![
+        ChainEvent::Apply(point(3379901), metadata(PREPROD_VERSION).into()),
+        ChainEvent::Apply(
+            point(3379902),
+            raw_block_with_events(3379902, PREPROD_VERSION, unhex("13ffffffffffffff0f")).into(),
+        ),
+        // The filter goes on with the next block.
+        ChainEvent::Apply(point(3379903), raw_block(3379903, PREPROD_VERSION).into()),
+    ];
+
+    let out = parse(events).await;
+    assert_eq!(out.len(), 2, "{out:?}");
+
+    let block = parsed(&out[0]);
+    assert!(block.extrinsics.iter().all(|x| x.call.is_ok()));
+
+    let json = out[0].clone().into_json(Chain::Midnight);
+
+    assert_eq!(json["record"]["events"], Value::Null);
+    assert_eq!(
+        json["record"]["events_error"],
+        "cannot read the runtime events: a list says it holds 1152921504606846975 items, but \
+         only 0 bytes are left"
+    );
+
+    assert_eq!(events_json(&out[1]).len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_runtime_events_for_a_block_with_extrinsics_are_not_taken_for_none() {
+    // Every extrinsic records at least one event, so an empty list for a
+    // block with extrinsics is the node's answer for a state without them.
+    let events = vec![
+        ChainEvent::Apply(point(3379901), metadata(PREPROD_VERSION).into()),
+        ChainEvent::Apply(
+            point(3379902),
+            raw_block_with_events(3379902, PREPROD_VERSION, vec![0x00]).into(),
+        ),
+    ];
+
+    let out = parse(events).await;
+    let json = out[0].clone().into_json(Chain::Midnight);
+
+    assert_eq!(json["record"]["events"], Value::Null);
+    assert_eq!(
+        json["record"]["events_error"],
+        "the node gave no runtime events for a block with 4 extrinsics"
+    );
+    assert_eq!(json["record"]["extrinsics"].as_array().unwrap().len(), 4);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_runtime_events_for_a_block_without_extrinsics_are_an_empty_list() {
+    // As the genesis block: no extrinsics, and so no events.
+    let raw = unhex(preprod_block(3379902)["raw"].as_str().unwrap());
+    let mut block = oura::midnight::Block::decode(&raw).unwrap();
+    block.extrinsics.clear();
+
+    let events = vec![
+        ChainEvent::Apply(point(3379901), metadata(PREPROD_VERSION).into()),
+        ChainEvent::Apply(
+            point(3379902),
+            midnight::Record::RawBlock(RawBlock {
+                runtime_version: PREPROD_VERSION,
+                bytes: block.encode(),
+                events: vec![0x00],
+            })
+            .into(),
+        ),
+    ];
+
+    let out = parse(events).await;
+    let json = out[0].clone().into_json(Chain::Midnight);
+
+    assert_eq!(json["record"]["events"], json!([]));
+    assert!(json["record"].get("events_error").is_none(), "{json}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn readable_runtime_events_have_no_error_key() {
+    let out = parse(metadata_then_block(3379902)).await;
+    let json = out[0].clone().into_json(Chain::Midnight);
+
+    assert!(json["record"].get("events_error").is_none(), "{json}");
+}
+
+/// A pallet no Midnight runtime has, with its events, and the types of
+/// Substrate's `System.Events` around them, to make metadata from.
+mod made_up {
+    use parity_scale_codec::Encode;
+    use scale_info::TypeInfo;
+
+    /// Substrate's `frame_system::Phase`.
+    #[derive(TypeInfo, Encode)]
+    #[allow(dead_code)]
+    pub enum Phase {
+        ApplyExtrinsic(u32),
+        Finalization,
+        Initialization,
+    }
+
+    #[derive(TypeInfo, Encode)]
+    pub enum GizmoEvent {
+        Sprocketed { who: [u8; 32], teeth: u128 },
+        Jammed,
+    }
+
+    /// The runtime's event enum, with only the made-up pallet, at index 42.
+    #[derive(TypeInfo, Encode)]
+    pub enum RuntimeEvent {
+        #[codec(index = 42)]
+        Gizmo(GizmoEvent),
+    }
+
+    /// Substrate's `frame_system::EventRecord`.
+    #[derive(TypeInfo, Encode)]
+    pub struct EventRecord {
+        pub phase: Phase,
+        pub event: RuntimeEvent,
+        pub topics: Vec<[u8; 32]>,
+    }
+}
+
+/// Metadata, version 15, of a runtime with `System.Events` and the made-up
+/// `Gizmo` pallet, as a node gives it for `state_getMetadata`.
+fn made_up_metadata() -> Vec<u8> {
+    use frame_metadata::v15::*;
+    use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed, META_RESERVED};
+    use parity_scale_codec::Encode;
+    use scale_info::meta_type;
+
+    let system = PalletMetadata {
+        name: "System",
+        storage: Some(PalletStorageMetadata {
+            prefix: "System",
+            entries: vec![StorageEntryMetadata {
+                name: "Events",
+                modifier: StorageEntryModifier::Default,
+                ty: StorageEntryType::Plain(meta_type::<Vec<made_up::EventRecord>>()),
+                default: vec![0],
+                docs: vec![],
+            }],
+        }),
+        calls: None,
+        event: None,
+        constants: vec![],
+        error: None,
+        index: 0,
+        docs: vec![],
+    };
+
+    let gizmo = PalletMetadata {
+        name: "Gizmo",
+        storage: None,
+        calls: None,
+        event: Some(PalletEventMetadata {
+            ty: meta_type::<made_up::GizmoEvent>(),
+        }),
+        constants: vec![],
+        error: None,
+        index: 42,
+        docs: vec![],
+    };
+
+    let extrinsic = ExtrinsicMetadata {
+        version: 4,
+        address_ty: meta_type::<()>(),
+        call_ty: meta_type::<()>(),
+        signature_ty: meta_type::<()>(),
+        extra_ty: meta_type::<()>(),
+        signed_extensions: vec![],
+    };
+
+    let outer_enums = OuterEnums {
+        call_enum_ty: meta_type::<()>(),
+        event_enum_ty: meta_type::<made_up::RuntimeEvent>(),
+        error_enum_ty: meta_type::<()>(),
+    };
+
+    let metadata = RuntimeMetadataV15::new(
+        vec![system, gizmo],
+        extrinsic,
+        meta_type::<()>(),
+        vec![],
+        outer_enums,
+        CustomMetadata {
+            map: Default::default(),
+        },
+    );
+
+    RuntimeMetadataPrefixed(META_RESERVED, RuntimeMetadata::V15(metadata)).encode()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_event_of_a_pallet_oura_has_never_seen_reads_with_the_metadata() {
+    use made_up::*;
+    use parity_scale_codec::Encode;
+
+    let events = vec![
+        EventRecord {
+            phase: Phase::Initialization,
+            event: RuntimeEvent::Gizmo(GizmoEvent::Jammed),
+            topics: vec![[0x77; 32]],
+        },
+        EventRecord {
+            phase: Phase::ApplyExtrinsic(0),
+            event: RuntimeEvent::Gizmo(GizmoEvent::Sprocketed {
+                who: [0xaa; 32],
+                teeth: 1 << 100,
+            }),
+            topics: vec![],
+        },
+        EventRecord {
+            phase: Phase::Finalization,
+            event: RuntimeEvent::Gizmo(GizmoEvent::Jammed),
+            topics: vec![],
+        },
+    ];
+
+    // The block's extrinsics are left out: the made-up runtime has no calls.
+    let raw = unhex(preprod_block(3379902)["raw"].as_str().unwrap());
+    let mut block = oura::midnight::Block::decode(&raw).unwrap();
+    block.extrinsics.clear();
+
+    let input = vec![
+        ChainEvent::Apply(
+            point(3379901),
+            midnight::Record::Metadata(RuntimeMetadata {
+                runtime_version: 7,
+                bytes: made_up_metadata(),
+            })
+            .into(),
+        ),
+        ChainEvent::Apply(
+            point(3379902),
+            midnight::Record::RawBlock(RawBlock {
+                runtime_version: 7,
+                bytes: block.encode(),
+                events: events.encode(),
+            })
+            .into(),
+        ),
+    ];
+
+    let out = parse(input).await;
+
+    assert_eq!(
+        events_json(&out[0]),
+        [
+            json!({
+                "index": 0,
+                "phase": "Initialization",
+                "extrinsic": null,
+                "pallet": "Gizmo",
+                "event": "Jammed",
+                "fields": {},
+                "topics": ["77".repeat(32)]
+            }),
+            json!({
+                "index": 1,
+                "phase": "ApplyExtrinsic",
+                "extrinsic": 0,
+                "pallet": "Gizmo",
+                "event": "Sprocketed",
+                "fields": { "who": "aa".repeat(32), "teeth": "1267650600228229401496703205376" },
+                "topics": []
+            }),
+            json!({
+                "index": 2,
+                "phase": "Finalization",
+                "extrinsic": null,
+                "pallet": "Gizmo",
+                "event": "Jammed",
+                "fields": {},
+                "topics": []
+            }),
+        ]
     );
 }

@@ -4,6 +4,8 @@ use serde_json::{json, Map, Value as JsonValue};
 
 use crate::midnight::Hash;
 
+pub use crate::midnight::{Event, Phase};
+
 #[derive(Debug, Clone)]
 pub enum Record {
     /// A block as the chain stores it, with the runtime version that built
@@ -20,15 +22,20 @@ pub enum Record {
     ParsedBlock(Block),
 }
 
-/// A block as the chain stores it.
+/// A block as the chain stores it, and the runtime events it recorded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawBlock {
     /// The spec version of the runtime that built the block: the metadata of
-    /// this version reads it.
+    /// this version reads it, and its events.
     pub runtime_version: u32,
     /// The SCALE-encoded header, the number of extrinsics, then each
     /// extrinsic with its length in front.
     pub bytes: Vec<u8>,
+    /// The block's runtime events: the SCALE-encoded value of
+    /// `System.Events` in the chain's state after the block. They are not in
+    /// the block's bytes. A state that holds no events is an empty list,
+    /// `[0x00]`.
+    pub events: Vec<u8>,
 }
 
 /// The metadata of one runtime version, as the node gives it for
@@ -45,6 +52,12 @@ pub struct Block {
     pub header: Header,
     /// The block's extrinsics, in block order.
     pub extrinsics: Vec<Extrinsic>,
+    /// The block's runtime events, in the order the chain recorded them, or
+    /// why there are none: they could not be read, or the node gave none for
+    /// a block with extrinsics. They are read all at once, so events that
+    /// cannot be read give none, and the block still comes with its header
+    /// and extrinsics. An event's place in the list is its `index` in JSON.
+    pub events: Result<Vec<Event>, String>,
 }
 
 /// The header fields of a block.
@@ -127,25 +140,71 @@ impl From<Extrinsic> for JsonValue {
     }
 }
 
+/// The event at `index` among its block's events. `phase` names the phase as
+/// Substrate does, and `extrinsic` is the index of the extrinsic the event
+/// belongs to, or `null` for an event recorded as the block starts or ends.
+fn event_json(index: usize, event: Event) -> JsonValue {
+    let (phase, extrinsic) = match event.phase {
+        Phase::Initialization => ("Initialization", None),
+        Phase::ApplyExtrinsic(index) => ("ApplyExtrinsic", Some(index)),
+        Phase::Finalization => ("Finalization", None),
+    };
+
+    json!({
+        "index": index,
+        "phase": phase,
+        "extrinsic": extrinsic,
+        "pallet": event.pallet,
+        "event": event.name,
+        "fields": event.fields,
+        "topics": event.topics.into_iter().map(hex::encode).collect::<Vec<_>>(),
+    })
+}
+
+/// Events the filter could not give are `null`, with why under `events_error`.
+/// Readable ones have no `events_error`.
+impl From<Block> for JsonValue {
+    fn from(block: Block) -> Self {
+        let mut json = json!({
+            "header": JsonValue::from(block.header),
+            "extrinsics": block
+                .extrinsics
+                .into_iter()
+                .map(JsonValue::from)
+                .collect::<Vec<_>>(),
+        });
+
+        match block.events {
+            Ok(events) => {
+                json["events"] = events
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, e)| event_json(i, e))
+                    .collect();
+            }
+            Err(error) => {
+                json["events"] = JsonValue::Null;
+                json["events_error"] = error.into();
+            }
+        }
+
+        json
+    }
+}
+
 impl From<Record> for JsonValue {
     fn from(value: Record) -> Self {
         match value {
             Record::RawBlock(x) => json!({
                 "runtime_version": x.runtime_version,
                 "hex": hex::encode(x.bytes),
+                "events": hex::encode(x.events),
             }),
             Record::Metadata(x) => json!({
                 "runtime_version": x.runtime_version,
                 "metadata": hex::encode(x.bytes),
             }),
-            Record::ParsedBlock(x) => json!({
-                "header": JsonValue::from(x.header),
-                "extrinsics": x
-                    .extrinsics
-                    .into_iter()
-                    .map(JsonValue::from)
-                    .collect::<Vec<_>>(),
-            }),
+            Record::ParsedBlock(x) => x.into(),
         }
     }
 }

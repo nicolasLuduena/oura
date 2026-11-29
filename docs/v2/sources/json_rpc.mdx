@@ -7,8 +7,9 @@ sidebar:
 
 The JSON-RPC source follows a [Midnight](https://midnight.network/) node. It connects to the
 node's JSON-RPC API over a **WebSocket**, subscribes to the node's new blocks, and sends each
-block down the pipeline as a raw Midnight block. Ahead of the blocks it sends the runtime
-metadata they are read with: see [Runtime metadata](#runtime-metadata). When the node changes to
+block down the pipeline as a raw Midnight block, with the block's
+[runtime events](#runtime-events). Ahead of the blocks it sends the runtime metadata they are
+read with: see [Runtime metadata](#runtime-metadata). When the node changes to
 another fork, the source sends a `reset`, as the Cardano sources do: see [Rollbacks](#rollbacks).
 
 :::caution[Requires a custom build]
@@ -186,13 +187,40 @@ them. The record is large: the Midnight preprod runtime's metadata is about 118 
 of hex in JSON. It comes once per start, runtime upgrade and rollback, not once per block. With
 `ParseBlock` in the pipeline, the filter keeps the metadata and the sink never sees it.
 
+## Runtime events
+
+A runtime event is a fact the chain records while it runs a block, such as "transaction
+applied" or "contract called". The events are not inside the block's bytes: the chain keeps them
+in its state after the block, under the storage key of `System.Events`. So for each block it
+sends, the source also asks the node for that value, with `state_getStorage` at the block's
+hash, and sends it with the raw block, as SCALE bytes in hex under `events`. The
+[`ParseBlock`](/oura/v2/filters/parse_block#runtime-events) filter reads them with the runtime
+metadata.
+
+- **One more request per block.** While catching up, the source asks for each block's hash,
+  the block and now its events: three requests per block instead of two. Following new heads,
+  it asks for the block and its events. The events are read before anything about the block is
+  sent, so a block always goes out with its events.
+- **A block that recorded no events**, such as the genesis block, has no value under that key.
+  The source sends an empty list, `00`, which is how the runtime reads it too. Every extrinsic
+  records at least one event, so only a block without extrinsics records none:
+  [`ParseBlock`](/oura/v2/filters/parse_block#how-it-reads-a-block) reports no events for a
+  block with extrinsics as missing, not as an empty list.
+- **The node must still have the block's state.** A node that prunes old state keeps only the
+  state of its recent blocks (a Substrate node keeps the last 256 by default), and rejects the
+  request for an older one.
+  The source does not send the block without its events: it asks again as often as the
+  [`[retries]` policy](/oura/v2/advanced/retry_policy) allows, then stops the pipeline with the
+  node's error. **To start more than a few hundred blocks behind the head, use an archive
+  node.**
+
 ## What it checks
 
 For each block, the source rebuilds the header from the node's answer and checks that it
 hashes to the block's hash, so the header and the chain of parents are verified. When it fills
 a gap through parents, each parent must be one block lower than its child. The extrinsics are
-not checked against the header's extrinsics root: they are trusted from the node, so connect to
-a node you trust.
+not checked against the header's extrinsics root, nor the runtime events against its state root:
+they are trusted from the node, so connect to a node you trust.
 
 The metadata of a runtime version is read from the state the first block of that version was
 built on, and that state must hold the version the block's header names.
@@ -200,15 +228,16 @@ built on, and that state must hold the version the block's header names.
 When the node gives an answer the source cannot use, the source asks again on the same
 connection, as often as the [`[retries]` policy](/oura/v2/advanced/retry_policy) allows, and
 then stops the pipeline with the error. Such answers are a block that fails one of the checks
-above, a block or metadata the node cannot give although it knows the block's hash (a pruned
-node, for instance), and a request the node rejects. Asking again starts from the last block sent, so no block is
+above, a block, its runtime events or metadata the node cannot give although it knows the
+block's hash (a pruned node, for instance), and a request the node rejects. Asking again starts from the last block sent, so no block is
 skipped or sent twice.
 
 ## Output
 
 Each block becomes an `apply` event. Its point names the block by `height` and `hash`, and its
-record holds the runtime version that built the block and the block as the chain stores it, in
-hex: the SCALE-encoded header, then the extrinsics. The metadata is an `apply` event too, with
+record holds the runtime version that built the block, the block as the chain stores it, in
+hex under `hex`: the SCALE-encoded header, then the extrinsics; and the block's runtime events
+as SCALE bytes in hex under `events`. The metadata is an `apply` event too, with
 the metadata in hex under `metadata`. A rollback becomes a `reset` event, whose point names the
 block to go back to.
 
@@ -221,7 +250,7 @@ block to go back to.
 {
   "event": "apply",
   "point": { "height": 3379899, "hash": "81e8780b1ce0b918795de74db31d92ff0416bb257066dd9febd43f83d697c354" },
-  "record": { "runtime_version": 2001100, "hex": "1e3783ce10e7ee77…" }
+  "record": { "runtime_version": 2001100, "hex": "1e3783ce10e7ee77…", "events": "18000000000000000238422b…" }
 }
 ```
 
