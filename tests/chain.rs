@@ -418,6 +418,47 @@ mod midnight {
     }
 
     #[test]
+    fn the_parse_block_filter_loads_under_midnight() {
+        let config = load(&with_filters(
+            "midnight",
+            "[[filters]]\ntype = \"ParseBlock\"",
+        ));
+
+        assert!(matches!(
+            config.filters.unwrap().as_slice(),
+            [oura::filters::Config::Midnight(
+                oura::filters::midnight::Config::ParseBlock(_)
+            )]
+        ));
+    }
+
+    #[test]
+    fn the_parse_block_filter_under_cardano_is_refused_when_the_file_loads() {
+        let error = load_error(&with_filters(
+            "cardano",
+            "[[filters]]\ntype = \"ParseBlock\"",
+        ));
+
+        assert!(error.contains("cardano"), "{error}");
+        assert!(error.contains("[[filters]]"), "{error}");
+        assert!(error.contains("ParseBlock"), "{error}");
+        assert!(error.contains("ParseCbor"), "{error}");
+    }
+
+    #[test]
+    fn the_parse_block_filter_set_in_code_under_cardano_fails_at_start() {
+        let mut config = load(&with_filters("cardano", ""));
+        config.filters = Some(vec![oura::filters::Config::Midnight(
+            oura::filters::midnight::Config::ParseBlock(Default::default()),
+        )]);
+
+        let message = start_error(config);
+
+        assert!(message.contains("ParseBlock"), "{message}");
+        assert!(message.contains("cardano"), "{message}");
+    }
+
+    #[test]
     fn a_cardano_filter_set_in_code_under_midnight_fails_at_start() {
         let mut config = load(JSON_RPC_UNDER_MIDNIGHT);
         config.filters = Some(vec![oura::filters::Config::SplitBlock(Default::default())]);

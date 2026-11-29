@@ -95,10 +95,38 @@ impl LogLine {
                 log
             }
             #[cfg(feature = "midnight")]
-            Record::Midnight(midnight::Record::RawBlock(bytes)) => {
+            Record::Midnight(midnight::Record::RawBlock(block)) => {
                 let mut log = LogLine::new("BLOCK", Color::Magenta);
                 log.max_width = max_width;
-                log.content = format!("raw Midnight block, {} bytes", bytes.len());
+                log.content = format!(
+                    "raw Midnight block, {} bytes, runtime version {}",
+                    block.bytes.len(),
+                    block.runtime_version
+                );
+
+                log
+            }
+            #[cfg(feature = "midnight")]
+            Record::Midnight(midnight::Record::Metadata(metadata)) => {
+                let mut log = LogLine::new("METADATA", Color::DarkMagenta);
+                log.max_width = max_width;
+                log.content = format!(
+                    "Midnight runtime version {}, {} bytes",
+                    metadata.runtime_version,
+                    metadata.bytes.len()
+                );
+
+                log
+            }
+            #[cfg(feature = "midnight")]
+            Record::Midnight(midnight::Record::ParsedBlock(block)) => {
+                let mut log = LogLine::new("BLOCK", Color::Magenta);
+                log.max_width = max_width;
+                log.content = format!(
+                    "hash: {}, {} extrinsics",
+                    hex::encode(block.header.hash),
+                    block.extrinsics.len()
+                );
 
                 log
             }

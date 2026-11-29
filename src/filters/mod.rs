@@ -31,6 +31,9 @@ pub enum Bootstrapper {
 
     #[cfg(feature = "wasm")]
     WasmPlugin(wasm_plugin::Stage),
+
+    #[cfg(feature = "midnight")]
+    ParseBlock(midnight::parse_block::Stage),
 }
 
 impl Bootstrapper {
@@ -47,6 +50,9 @@ impl Bootstrapper {
 
             #[cfg(feature = "wasm")]
             Bootstrapper::WasmPlugin(p) => &mut p.input,
+
+            #[cfg(feature = "midnight")]
+            Bootstrapper::ParseBlock(p) => &mut p.input,
         }
     }
 
@@ -63,6 +69,9 @@ impl Bootstrapper {
 
             #[cfg(feature = "wasm")]
             Bootstrapper::WasmPlugin(p) => &mut p.output,
+
+            #[cfg(feature = "midnight")]
+            Bootstrapper::ParseBlock(p) => &mut p.output,
         }
     }
 
@@ -79,6 +88,9 @@ impl Bootstrapper {
 
             #[cfg(feature = "wasm")]
             Bootstrapper::WasmPlugin(x) => gasket::runtime::spawn_stage(x, policy),
+
+            #[cfg(feature = "midnight")]
+            Bootstrapper::ParseBlock(x) => gasket::runtime::spawn_stage(x, policy),
         }
     }
 }
@@ -90,9 +102,10 @@ impl Bootstrapper {
 /// filters, looked up by the `type` key: the filters that read any chain, and
 /// the chain's own. The filters that read any chain and the Cardano ones sit
 /// directly in this enum, as they did before Oura followed other chains, so
-/// deserializing a `Config` reads a filter of the Cardano list.
-/// `daemon::ConfigRoot` reads `[chain]` first and looks `type` up in that
-/// chain's list.
+/// deserializing a `Config` reads a filter of the Cardano list. Another
+/// chain's own filters sit under that chain's variant and are never read from
+/// here: `daemon::ConfigRoot` reads `[chain]` first and looks `type` up in
+/// that chain's list. Two chains may each have a filter of the same name.
 #[derive(Deserialize)]
 #[serde(tag = "type")]
 pub enum Config {
@@ -107,6 +120,10 @@ pub enum Config {
 
     #[cfg(feature = "wasm")]
     WasmPlugin(wasm_plugin::Config),
+
+    #[cfg(feature = "midnight")]
+    #[serde(skip)]
+    Midnight(midnight::Config),
 }
 
 impl ChainStage for Config {
@@ -129,6 +146,9 @@ impl ChainStage for Config {
 
             #[cfg(feature = "wasm")]
             Config::WasmPlugin(_) => "WasmPlugin",
+
+            #[cfg(feature = "midnight")]
+            Config::Midnight(c) => c.name(),
         }
     }
 
@@ -148,6 +168,9 @@ impl ChainStage for Config {
 
             #[cfg(feature = "wasm")]
             Config::WasmPlugin(_) => None,
+
+            #[cfg(feature = "midnight")]
+            Config::Midnight(_) => Some(Chain::Midnight),
         }
     }
 }
@@ -170,6 +193,9 @@ impl Config {
 
             #[cfg(feature = "wasm")]
             Config::WasmPlugin(c) => Ok(Bootstrapper::WasmPlugin(c.bootstrapper(ctx)?)),
+
+            #[cfg(feature = "midnight")]
+            Config::Midnight(c) => c.bootstrapper(ctx),
         }
     }
 }
