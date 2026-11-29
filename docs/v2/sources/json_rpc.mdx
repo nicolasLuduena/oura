@@ -179,5 +179,5 @@ extrinsics. A rollback becomes a `reset` event, whose point names the block to g
 ```
 
 The Cardano filters (`SplitBlock`, `ParseCbor`, `Select`, `LegacyV1`) cannot read a Midnight
-block. Use sinks and the filters that do not look inside a record, such as `IntoJson`,
-`RollbackBuffer` and `WorkStats`.
+block, so under `name = "midnight"` a file that names one does not load. Use sinks and the
+filters that do not look inside a record, such as `IntoJson`, `RollbackBuffer` and `WorkStats`.

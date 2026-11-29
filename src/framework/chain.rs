@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use serde::{de, Deserialize, Deserializer};
+use serde::{de, de::DeserializeOwned, Deserialize, Deserializer};
 use serde_json::{json, Value as JsonValue};
 
 use super::{cardano, Error, Point};
@@ -55,6 +55,45 @@ impl Chain {
         match point {
             Point::Origin => JsonValue::from("origin"),
             point => json!({ self.index_name(): point.index(), "hash": hex::encode(point.id()) }),
+        }
+    }
+}
+
+/// The settings of a kind of stage whose names each chain lists on its own,
+/// such as a source or a filter.
+///
+/// `daemon.toml` names the stage by its `type` key, which is looked up in the
+/// list of the chain named in `[chain]`. Deserializing the type itself reads
+/// Cardano's list, as before Oura followed other chains. Each other chain's
+/// list is a type of its own that converts into this one.
+pub trait ChainStage: DeserializeOwned {
+    /// What the stage is called in an error, such as `source`.
+    const KIND: &'static str;
+
+    /// Where `daemon.toml` sets the stage, such as `[source]`.
+    const SECTION: &'static str;
+
+    /// Midnight's list.
+    #[cfg(feature = "midnight")]
+    type Midnight: DeserializeOwned + Into<Self>;
+
+    /// The stage's name, as written in its `type` key.
+    fn name(&self) -> &'static str;
+
+    /// The chain whose records the stage reads, or `None` for a stage that
+    /// reads records of any chain.
+    fn reads(&self) -> Option<Chain>;
+
+    /// Checks that the stage can run on `chain`. A loaded `daemon.toml`
+    /// always passes this check; settings put together in code may not.
+    fn check_chain(&self, chain: Chain) -> Result<(), Error> {
+        match self.reads() {
+            Some(reads) if reads != chain => Err(Error::config(format!(
+                "the {} {} reads a {reads} chain, but [chain] name is \"{chain}\"",
+                self.name(),
+                Self::KIND,
+            ))),
+            _ => Ok(()),
         }
     }
 }

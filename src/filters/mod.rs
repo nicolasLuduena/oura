@@ -15,6 +15,9 @@ pub mod work_stats;
 #[cfg(feature = "wasm")]
 pub mod wasm_plugin;
 
+#[cfg(feature = "midnight")]
+pub mod midnight;
+
 #[allow(clippy::large_enum_variant)]
 pub enum Bootstrapper {
     Noop(noop::Stage),
@@ -80,6 +83,16 @@ impl Bootstrapper {
     }
 }
 
+/// A filter, as set in `[[filters]]`.
+///
+/// Some filters read records of any chain, and the others read one chain's
+/// records: [`ChainStage::reads`] tells which. Each chain has its own list of
+/// filters, looked up by the `type` key: the filters that read any chain, and
+/// the chain's own. The filters that read any chain and the Cardano ones sit
+/// directly in this enum, as they did before Oura followed other chains, so
+/// deserializing a `Config` reads a filter of the Cardano list.
+/// `daemon::ConfigRoot` reads `[chain]` first and looks `type` up in that
+/// chain's list.
 #[derive(Deserialize)]
 #[serde(tag = "type")]
 pub enum Config {
@@ -96,8 +109,55 @@ pub enum Config {
     WasmPlugin(wasm_plugin::Config),
 }
 
+impl ChainStage for Config {
+    const KIND: &'static str = "filter";
+    const SECTION: &'static str = "[[filters]]";
+
+    #[cfg(feature = "midnight")]
+    type Midnight = midnight::Listed;
+
+    fn name(&self) -> &'static str {
+        match self {
+            Config::Noop(_) => "Noop",
+            Config::SplitBlock(_) => "SplitBlock",
+            Config::IntoJson(_) => "IntoJson",
+            Config::LegacyV1(_) => "LegacyV1",
+            Config::ParseCbor(_) => "ParseCbor",
+            Config::Select(_) => "Select",
+            Config::RollbackBuffer(_) => "RollbackBuffer",
+            Config::WorkStats(_) => "WorkStats",
+
+            #[cfg(feature = "wasm")]
+            Config::WasmPlugin(_) => "WasmPlugin",
+        }
+    }
+
+    /// A filter that reads records of any chain must also be in each other
+    /// chain's list, such as `midnight::Listed`.
+    fn reads(&self) -> Option<Chain> {
+        match self {
+            Config::SplitBlock(_)
+            | Config::LegacyV1(_)
+            | Config::ParseCbor(_)
+            | Config::Select(_) => Some(Chain::Cardano),
+
+            Config::Noop(_)
+            | Config::IntoJson(_)
+            | Config::RollbackBuffer(_)
+            | Config::WorkStats(_) => None,
+
+            #[cfg(feature = "wasm")]
+            Config::WasmPlugin(_) => None,
+        }
+    }
+}
+
 impl Config {
+    /// Prepares the filter, after checking that it reads the chain named in
+    /// `[chain]`.
     pub fn bootstrapper(self, ctx: &Context) -> Result<Bootstrapper, Error> {
+        self.check_chain(ctx.chain.chain())?;
+
         match self {
             Config::Noop(c) => Ok(Bootstrapper::Noop(c.bootstrapper(ctx)?)),
             Config::SplitBlock(c) => Ok(Bootstrapper::SplitBlock(c.bootstrapper(ctx)?)),

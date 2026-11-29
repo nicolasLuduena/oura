@@ -134,9 +134,14 @@ pub enum Config {
     Midnight(midnight::Config),
 }
 
-impl Config {
-    /// The source's name, as written in the `type` key of `[source]`.
-    pub fn name(&self) -> &'static str {
+impl ChainStage for Config {
+    const KIND: &'static str = "source";
+    const SECTION: &'static str = "[source]";
+
+    #[cfg(feature = "midnight")]
+    type Midnight = midnight::Config;
+
+    fn name(&self) -> &'static str {
         match self {
             Config::N2N(_) => "N2N",
 
@@ -160,29 +165,29 @@ impl Config {
         }
     }
 
-    /// The chain the source reads.
-    pub fn chain(&self) -> Chain {
+    /// Every source reads one chain.
+    fn reads(&self) -> Option<Chain> {
         match self {
             #[cfg(feature = "midnight")]
-            Config::Midnight(_) => Chain::Midnight,
+            Config::Midnight(_) => Some(Chain::Midnight),
 
-            _ => Chain::Cardano,
+            _ => Some(Chain::Cardano),
         }
     }
+}
 
+#[cfg(feature = "midnight")]
+impl From<midnight::Config> for Config {
+    fn from(value: midnight::Config) -> Self {
+        Config::Midnight(value)
+    }
+}
+
+impl Config {
     /// Prepares the source, after checking that it reads the chain named in
-    /// `[chain]`. A loaded `daemon.toml` always passes this check; a config
-    /// put together in code may not.
+    /// `[chain]`.
     pub fn bootstrapper(self, ctx: &Context) -> Result<Bootstrapper, Error> {
-        let chain = ctx.chain.chain();
-
-        if self.chain() != chain {
-            return Err(Error::config(format!(
-                "the {} source reads a {} chain, but [chain] name is \"{chain}\"",
-                self.name(),
-                self.chain(),
-            )));
-        }
+        self.check_chain(ctx.chain.chain())?;
 
         match self {
             Config::N2N(c) => Ok(Bootstrapper::N2N(c.bootstrapper(ctx)?)),
