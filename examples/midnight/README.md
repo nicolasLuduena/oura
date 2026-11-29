@@ -54,8 +54,9 @@ transaction with the Midnight ledger into a transaction record: its `hash`, the
 `contract_actions` it takes (each contract called, deployed or maintained, and a call's
 `entry_point`), the `unshielded_inputs` and `unshielded_outputs` it spends and creates, how many
 shielded coins it touches (`shielded_offers`), what its `dust_actions` offer towards its fees,
-and its `ttl`. It reads Ledger 9 transactions; one it cannot read, such as one of an older
-ledger version, goes on with its `hex` and why, under `error`. The record says what the
+and its `ttl`. It reads Ledger 8 and Ledger 9 transactions, and `ledger_version` says which;
+one it cannot read, such as one of another ledger version, goes on with its `hex` and why,
+under `error`. The record says what the
 transaction asks for, not whether the chain applied it.
 
 ```mermaid

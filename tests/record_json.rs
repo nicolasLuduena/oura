@@ -122,7 +122,7 @@ mod midnight_records {
         parse_block, point, preprod_metadata, split_block, PREPROD, PREPROD_VERSION,
     };
     use common::run_stage_on;
-    use oura::framework::midnight::RuntimeMetadata;
+    use oura::framework::midnight::{RawTransaction, RuntimeMetadata};
 
     fn raw_block(height: u64) -> midnight::Record {
         common::midnight::raw_block(height, PREPROD_VERSION)
@@ -244,5 +244,34 @@ mod midnight_records {
 
         assert_eq!(txs.len(), 2);
         assert_golden_on(Chain::Midnight, "midnight_transaction.jsonl", txs);
+    }
+
+    /// A Ledger 8 transaction from preprod, read from a raw transaction
+    /// record: there is no block fixture from before preprod's Ledger 9 fork,
+    /// so its point, extrinsic and block time are stand-ins.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn midnight_transaction_ledger_8_json() {
+        let raw = midnight::Record::RawTransaction(RawTransaction {
+            extrinsic: 1,
+            block_time: None,
+            bytes: common::midnight::preprod_ledger_8_transaction(),
+        });
+
+        let parse_transaction = filters::Config::Midnight(
+            filters::midnight::Config::ParseTransaction(Default::default()),
+        );
+        let txs = run_stage_on(
+            PREPROD,
+            parse_transaction,
+            vec![ChainEvent::Apply(
+                Point::Specific(3348427, vec![0; 32]),
+                raw.into(),
+            )],
+            Some(1),
+        )
+        .await;
+
+        assert_eq!(txs.len(), 1);
+        assert_golden_on(Chain::Midnight, "midnight_transaction_ledger_8.jsonl", txs);
     }
 }

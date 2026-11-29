@@ -44,9 +44,17 @@ heavy C-crypto toolchain, so it is slow and best avoided unless you need it.
 
 ### The `midnight` feature
 
-The `midnight` feature reads Midnight transactions with the Midnight ledger's own crates,
-pinned to the versions the Midnight node uses. They bring a zero-knowledge proof stack with them,
-so a build with `midnight` compiles about 125 more crates, takes longer, and gives a larger
-binary. They need Rust 1.95, which the repository's `rust-toolchain.toml` selects for you when
-you build with `rustup`. The feature is built and tested on Linux only: on Windows and macOS it
-may not build.
+The `midnight` feature reads Midnight transactions with the Midnight ledger's own crates: one
+set for Ledger 9 and one for Ledger 8, which older blocks hold. Each set's own crates are pinned
+to exact versions in `Cargo.toml`. The crates the two sets share (`midnight-base-crypto`,
+`midnight-serialize`, `midnight-storage-core` and their macro crates) are built once, at the
+versions the Ledger 9 set pins, which the Ledger 8 crates' version ranges accept. Nothing shows
+that these are the versions the Midnight node built Ledger 8 with. What the tests check is that
+a real Ledger 8 transaction from preprod decodes, and reads to its hash, the SHA-256 of its
+bytes, with the contract, entry point, fee and expiry that its bytes hold.
+
+The crates bring a zero-knowledge proof stack with them, so a build with `midnight` compiles
+about 135 more crates, takes longer, and gives a larger binary: the Ledger 8 set alone adds about
+5 MB. They need Rust 1.95, which the repository's `rust-toolchain.toml` selects for you when you
+build with `rustup`. The feature is built and tested on Linux only: on Windows and macOS it may
+not build.

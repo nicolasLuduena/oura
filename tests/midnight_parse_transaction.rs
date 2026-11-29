@@ -6,8 +6,8 @@
 mod common;
 
 use common::midnight::{
-    metadata, parse_block, point, preprod_transaction, raw_block, split_block, PREPROD,
-    PREPROD_VERSION,
+    metadata, parse_block, point, preprod_ledger_8_transaction, preprod_transaction, raw_block,
+    split_block, PREPROD, PREPROD_VERSION,
 };
 use common::run_stage_on;
 use oura::filters;
@@ -64,6 +64,52 @@ async fn a_raw_transaction_becomes_the_transaction_it_holds() {
     let details = tx.details.as_ref().unwrap();
     assert_eq!(hex::encode(details.hash), HASH);
     assert_eq!(details.ledger_version, 9);
+}
+
+/// A stand-in point for the Ledger 8 fixture transaction: the tests have no
+/// block from before preprod's Ledger 9 fork, so this one starts from the raw
+/// transaction record, not from a block.
+fn ledger_8_point() -> Point {
+    Point::Specific(3348427, vec![0; 32])
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_raw_ledger_8_transaction_becomes_the_transaction_it_holds() {
+    let raw = midnight::Record::RawTransaction(RawTransaction {
+        extrinsic: 1,
+        block_time: None,
+        bytes: preprod_ledger_8_transaction(),
+    });
+
+    let out = parse(vec![
+        ChainEvent::Apply(ledger_8_point(), raw.clone().into()),
+        ChainEvent::Undo(ledger_8_point(), raw.into()),
+    ])
+    .await;
+
+    assert_eq!(out.len(), 2, "{out:?}");
+    assert!(matches!(&out[0], ChainEvent::Apply(..)), "{:?}", out[0]);
+    assert!(matches!(&out[1], ChainEvent::Undo(..)), "{:?}", out[1]);
+
+    for event in &out {
+        assert_eq!(event.point(), &ledger_8_point());
+
+        let tx = transaction(event);
+        assert_eq!(tx.extrinsic, 1);
+        assert_eq!(tx.block_time, None);
+        assert_eq!(tx.bytes, preprod_ledger_8_transaction());
+
+        let details = tx.details.as_ref().unwrap();
+        assert_eq!(
+            hex::encode(details.hash),
+            "ab764653a595a0c67ada025c9cb89d1759bd111f0a5d717cb0aa69c56beafaf9"
+        );
+        assert_eq!(details.ledger_version, 8);
+        assert_eq!(
+            details.contract_actions[0].entry_point.as_deref(),
+            Some("attest")
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
