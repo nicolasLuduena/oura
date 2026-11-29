@@ -1,67 +1,152 @@
-use std::collections::{HashMap, VecDeque};
+//! Holds whole blocks back until they are deep enough in the chain, so that a
+//! rollback that lands among them never reaches the sink.
+//!
+//! The buffer counts blocks, not records: the records that share a point
+//! form one block. It holds the newest `min_depth` blocks and sends a block
+//! on, all its records together and in order, once `min_depth` newer blocks
+//! have arrived after it. It remembers where the sink is: the point of the
+//! last block it sent on, or of the last rollback it sent on. Everything the
+//! sink has received is at or before that point.
+//!
+//! A rollback is a reset to a point, which stays on the chain while every
+//! other block at its number or after it leaves, or an undo of a point, which
+//! takes that block and every block after it off the chain. Its rule:
+//!
+//! - Held blocks the rollback takes off the chain are dropped. Held blocks
+//!   older than it stay, even when the target is a block the buffer never
+//!   held (one that had no records, for example).
+//! - If the rollback does not take off the point where the sink is, the sink
+//!   has received nothing it takes off, so it is absorbed: nothing is sent
+//!   on. This covers a target the buffer holds, a target newer than the last
+//!   block sent, a reset to the last block sent itself, and the further undos
+//!   of a block the buffer already dropped.
+//! - If it does, the buffer drops all it holds, sends the rollback on, and
+//!   remembers the rollback's point as where the sink is, so the undos of
+//!   that block's other records are sent on too. A reset to `Origin` takes
+//!   off every block, so it is sent on once anything has been sent.
+//! - Before anything has been sent or held, a reset is sent on, so that the
+//!   reset a source opens with still reaches the sink.
+//!
+//! With `min_depth = d`, a fork that takes back up to `d` blocks is hidden
+//! from the sink: the block both forks share is held, or it is the last
+//! block sent. A deeper fork reaches the sink. A `min_depth` of 0 sends every
+//! event on unchanged.
+//!
+//! Memory stays bounded: at most `min_depth + 1` blocks are held at once, and
+//! one point is remembered.
+
+use std::collections::VecDeque;
 
 use gasket::framework::*;
 use serde::Deserialize;
-use tracing::info;
+use tracing::{debug, info};
 
 use crate::framework::*;
 
-/// What a rollback did to the buffer.
-enum RollbackEffect {
-    /// The point was in the buffer. Only newer points were dropped.
-    Handled,
-    /// The point was not in the buffer. The whole buffer was dropped.
-    OutOfScope,
+/// A rollback, by what it takes off the chain.
+enum Rollback {
+    /// The chain now ends at this point.
+    Reset(Point),
+    /// This block is off the chain, with every block after it.
+    Undo(Point),
 }
 
-/// Points waiting to reach a minimum depth, oldest first.
-///
-/// It tracks points only. The worker keeps the records next to it, keyed by
-/// point.
-#[derive(Debug, Default)]
+impl Rollback {
+    /// Whether the rollback takes the block at `point` off the chain.
+    fn removes(&self, point: &Point) -> bool {
+        match self {
+            Rollback::Reset(to) => point != to && point.index() >= to.index(),
+            Rollback::Undo(off) => point == off || point.index() > off.index(),
+        }
+    }
+
+    fn point(&self) -> &Point {
+        match self {
+            Rollback::Reset(point) | Rollback::Undo(point) => point,
+        }
+    }
+}
+
+/// The blocks held back and where the sink is, and what to send on for each
+/// event that arrives. The module docs give the rule.
 struct Buffer {
-    points: VecDeque<Point>,
+    min_depth: usize,
+    /// Whole blocks, oldest first, each with its records in order.
+    held: VecDeque<(Point, Vec<Record>)>,
+    /// Where the sink is: the point of the last block or rollback sent on.
+    sent: Option<Point>,
 }
 
 impl Buffer {
-    /// Adds a point as the newest one.
-    fn roll_forward(&mut self, point: Point) {
-        self.points.push_back(point);
-    }
-
-    /// Removes and returns the oldest points, leaving the newest `min_depth`.
-    fn pop_with_depth(&mut self, min_depth: usize) -> Vec<Point> {
-        match self.points.len().checked_sub(min_depth) {
-            Some(ready) => self.points.drain(..ready).collect(),
-            None => vec![],
+    fn new(min_depth: usize) -> Self {
+        Self {
+            min_depth,
+            held: VecDeque::new(),
+            sent: None,
         }
     }
 
-    /// Drops every point newer than `point`. If `point` is not in the buffer,
-    /// drops everything.
-    fn roll_back(&mut self, point: &Point) -> RollbackEffect {
-        match self.points.iter().position(|p| p == point) {
-            Some(i) => {
-                self.points.truncate(i + 1);
-                RollbackEffect::Handled
+    /// Takes one event from upstream and gives the events to send
+    /// downstream, in order.
+    fn take(&mut self, event: ChainEvent) -> Vec<ChainEvent> {
+        if self.min_depth == 0 {
+            return vec![event];
+        }
+
+        match event {
+            ChainEvent::Apply(point, record) => self.apply(point, record),
+            ChainEvent::Reset(point) => {
+                let rollback = Rollback::Reset(point.clone());
+                self.roll_back(rollback, ChainEvent::Reset(point))
             }
-            None => {
-                self.points.clear();
-                RollbackEffect::OutOfScope
+            ChainEvent::Undo(point, record) => {
+                let rollback = Rollback::Undo(point.clone());
+                self.roll_back(rollback, ChainEvent::Undo(point, record))
             }
         }
     }
 
-    fn size(&self) -> usize {
-        self.points.len()
+    fn apply(&mut self, point: Point, record: Record) -> Vec<ChainEvent> {
+        match self.held.back_mut() {
+            Some((newest, records)) if *newest == point => records.push(record),
+            _ => self.held.push_back((point, vec![record])),
+        }
+
+        let ready = self.held.len().saturating_sub(self.min_depth);
+        let mut out = vec![];
+
+        for (point, records) in self.held.drain(..ready) {
+            out.extend(
+                records
+                    .into_iter()
+                    .map(|record| ChainEvent::Apply(point.clone(), record)),
+            );
+            self.sent = Some(point);
+        }
+
+        out
     }
 
-    fn oldest(&self) -> Option<&Point> {
-        self.points.front()
-    }
+    fn roll_back(&mut self, rollback: Rollback, event: ChainEvent) -> Vec<ChainEvent> {
+        let opening = self.sent.is_none() && self.held.is_empty();
 
-    fn latest(&self) -> Option<&Point> {
-        self.points.back()
+        self.held.retain(|(point, _)| !rollback.removes(point));
+
+        let reaches_sink = match &self.sent {
+            Some(sent) => rollback.removes(sent),
+            None => opening && matches!(rollback, Rollback::Reset(_)),
+        };
+
+        if !reaches_sink {
+            debug!(point = ?rollback.point(), "rollback within the buffer");
+            return vec![];
+        }
+
+        info!(point = ?rollback.point(), "rollback beyond the buffer, sending it on");
+        self.held.clear();
+        self.sent = Some(rollback.point().clone());
+
+        vec![event]
     }
 }
 
@@ -77,16 +162,16 @@ pub struct Stage {
     ops_count: gasket::metrics::Counter,
 }
 
-#[derive(Default)]
 pub struct Worker {
     buffer: Buffer,
-    events: HashMap<Point, Record>,
 }
 
 #[async_trait::async_trait(?Send)]
 impl gasket::framework::Worker<Stage> for Worker {
-    async fn bootstrap(_: &Stage) -> Result<Self, WorkerError> {
-        Ok(Default::default())
+    async fn bootstrap(stage: &Stage) -> Result<Self, WorkerError> {
+        Ok(Self {
+            buffer: Buffer::new(stage.min_depth),
+        })
     }
 
     async fn schedule(
@@ -98,63 +183,9 @@ impl gasket::framework::Worker<Stage> for Worker {
     }
 
     async fn execute(&mut self, unit: &ChainEvent, stage: &mut Stage) -> Result<(), WorkerError> {
-        match unit {
-            ChainEvent::Apply(point, record) => {
-                self.events.insert(point.clone(), record.clone());
-                self.buffer.roll_forward(point.clone());
-
-                let ready = self.buffer.pop_with_depth(stage.min_depth);
-                for point in ready {
-                    if let Some(record) = self.events.remove(&point) {
-                        stage
-                            .output
-                            .send(ChainEvent::apply(point, record))
-                            .await
-                            .or_panic()?;
-                    }
-                }
-            }
-            ChainEvent::Undo(point, record) => match self.buffer.roll_back(point) {
-                RollbackEffect::Handled => {
-                    info!(?point, "handled rollback within buffer");
-                    self.events.retain(|x, _| x.index() <= point.index());
-                }
-                RollbackEffect::OutOfScope => {
-                    info!("rollback out of buffer scope, sending event down the pipeline");
-                    self.events.clear();
-                    stage
-                        .output
-                        .send(ChainEvent::undo(point.clone(), record.clone()))
-                        .await
-                        .or_panic()?;
-                }
-            },
-            ChainEvent::Reset(point) => {
-                match self.buffer.roll_back(point) {
-                    RollbackEffect::Handled => {
-                        info!(?point, "handled reset rollback within buffer");
-                        self.events.retain(|x, _| x.index() < point.index());
-                    }
-                    RollbackEffect::OutOfScope => {
-                        info!("reset rollback out of buffer scope");
-                        self.events.clear();
-                    }
-                };
-
-                stage
-                    .output
-                    .send(ChainEvent::reset(point.clone()))
-                    .await
-                    .or_panic()?;
-            }
-        };
-
-        info!(
-            "rollback buffer state, size: {}, oldest: {:?}, latest: {:?}",
-            self.buffer.size(),
-            self.buffer.oldest(),
-            self.buffer.latest(),
-        );
+        for event in self.buffer.take(unit.clone()) {
+            stage.output.send(event.into()).await.or_panic()?;
+        }
 
         stage.ops_count.inc(1);
 
@@ -184,80 +215,359 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
-    fn point(index: u64) -> Point {
-        Point::Specific(index, index.to_be_bytes().to_vec())
+    /// The block at `height` on `fork`.
+    fn block(height: u64, fork: char) -> Point {
+        Point::Specific(height, format!("{height}{fork}").into_bytes())
     }
 
-    fn filled(n: u64) -> Buffer {
-        let mut buffer = Buffer::default();
-
-        for i in 0..n {
-            buffer.roll_forward(point(i));
-        }
-
-        buffer
+    fn apply(height: u64, fork: char) -> ChainEvent {
+        apply_record(height, fork, "")
     }
 
-    #[test]
-    fn rolling_forward_keeps_points_until_they_are_deep_enough() {
-        let mut buffer = filled(5);
-
-        assert_eq!(buffer.size(), 5);
-        assert_eq!(buffer.oldest(), Some(&point(0)));
-        assert_eq!(buffer.latest(), Some(&point(4)));
-
-        assert_eq!(buffer.pop_with_depth(3), vec![point(0), point(1)]);
-        assert_eq!(buffer.size(), 3);
-        assert_eq!(buffer.oldest(), Some(&point(2)));
-
-        assert_eq!(buffer.pop_with_depth(3), vec![]);
-        assert_eq!(buffer.pop_with_depth(10), vec![]);
-        assert_eq!(buffer.size(), 3);
+    /// One of several records of the block at `height` on `fork`.
+    fn apply_record(height: u64, fork: char, part: &str) -> ChainEvent {
+        let label = format!("{height}{fork}{part}");
+        ChainEvent::Apply(block(height, fork), Record::GenericJson(json!(label)))
     }
 
-    #[test]
-    fn rollback_inside_the_buffer_drops_only_the_newer_points() {
-        let mut buffer = filled(5);
-
-        assert!(matches!(
-            buffer.roll_back(&point(2)),
-            RollbackEffect::Handled
-        ));
-        assert_eq!(buffer.size(), 3);
-        assert_eq!(buffer.oldest(), Some(&point(0)));
-        assert_eq!(buffer.latest(), Some(&point(2)));
-
-        buffer.roll_forward(point(7));
-        assert_eq!(buffer.pop_with_depth(1), vec![point(0), point(1), point(2)]);
-        assert_eq!(buffer.latest(), Some(&point(7)));
+    fn undo(height: u64, fork: char) -> ChainEvent {
+        undo_record(height, fork, "")
     }
 
-    #[test]
-    fn rollback_outside_the_buffer_clears_it() {
-        let mut buffer = filled(5);
-        buffer.pop_with_depth(3);
+    /// The undo of one of several records of the block at `height` on `fork`.
+    fn undo_record(height: u64, fork: char, part: &str) -> ChainEvent {
+        let label = format!("{height}{fork}{part}");
+        ChainEvent::Undo(block(height, fork), Record::GenericJson(json!(label)))
+    }
 
-        assert!(matches!(
-            buffer.roll_back(&point(1)),
-            RollbackEffect::OutOfScope
-        ));
-        assert_eq!(buffer.size(), 0);
-        assert_eq!(buffer.oldest(), None);
-        assert_eq!(buffer.latest(), None);
+    fn reset(height: u64, fork: char) -> ChainEvent {
+        ChainEvent::Reset(block(height, fork))
+    }
+
+    /// Feeds `events` to a filter with `min_depth` and gives what it sends
+    /// on, each as its action and its record's label, or its point for a
+    /// reset.
+    fn run(min_depth: usize, events: Vec<ChainEvent>) -> Vec<String> {
+        let mut buffer = Buffer::new(min_depth);
+
+        events
+            .into_iter()
+            .flat_map(|event| buffer.take(event))
+            .map(|event| match event {
+                ChainEvent::Apply(_, Record::GenericJson(label)) => {
+                    format!("apply {}", label.as_str().unwrap())
+                }
+                ChainEvent::Undo(_, Record::GenericJson(label)) => {
+                    format!("undo {}", label.as_str().unwrap())
+                }
+                ChainEvent::Reset(Point::Origin) => "reset origin".to_owned(),
+                ChainEvent::Reset(point) => {
+                    format!("reset {}", String::from_utf8_lossy(point.id()))
+                }
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect()
     }
 
     #[test]
-    fn rollback_to_a_point_with_a_known_number_but_another_id_is_out_of_scope() {
-        let mut buffer = filled(5);
+    fn records_are_sent_once_they_are_min_depth_deep() {
+        let events = (1..=5).map(|height| apply(height, 'a')).collect();
 
-        let fork = Point::Specific(2, vec![0xff]);
+        assert_eq!(run(3, events), ["apply 1a", "apply 2a"]);
+    }
 
-        assert!(matches!(
-            buffer.roll_back(&fork),
-            RollbackEffect::OutOfScope
-        ));
-        assert_eq!(buffer.size(), 0);
+    #[test]
+    fn a_reset_inside_the_buffer_keeps_the_block_both_forks_share() {
+        let mut events: Vec<_> = (1..=5).map(|height| apply(height, 'a')).collect();
+        events.push(reset(3, 'a'));
+        events.extend((4..=7).map(|height| apply(height, 'b')));
+
+        let sent = run(3, events);
+
+        assert!(sent.contains(&"apply 3a".to_owned()), "{sent:?}");
+    }
+
+    #[test]
+    fn a_reset_inside_the_buffer_is_not_sent_on() {
+        let mut events: Vec<_> = (1..=5).map(|height| apply(height, 'a')).collect();
+        events.push(reset(3, 'a'));
+
+        assert_eq!(run(3, events), ["apply 1a", "apply 2a"]);
+    }
+
+    #[test]
+    fn after_a_reset_inside_the_buffer_the_final_chain_is_sent_once_and_in_order() {
+        let mut events: Vec<_> = (1..=5).map(|height| apply(height, 'a')).collect();
+        events.push(reset(3, 'a'));
+        events.extend((4..=7).map(|height| apply(height, 'b')));
+
+        assert_eq!(
+            run(3, events),
+            ["apply 1a", "apply 2a", "apply 3a", "apply 4b"]
+        );
+    }
+
+    #[test]
+    fn a_reset_to_the_last_block_sent_is_not_sent_on() {
+        let mut events: Vec<_> = (1..=4).map(|height| apply(height, 'a')).collect();
+        events.push(reset(2, 'a'));
+        events.extend((3..=5).map(|height| apply(height, 'b')));
+
+        assert_eq!(run(2, events), ["apply 1a", "apply 2a", "apply 3b"]);
+    }
+
+    #[test]
+    fn a_reset_older_than_the_last_block_sent_is_sent_on_and_empties_the_buffer() {
+        let mut events: Vec<_> = (1..=4).map(|height| apply(height, 'a')).collect();
+        events.push(reset(1, 'a'));
+        events.extend((2..=4).map(|height| apply(height, 'b')));
+
+        assert_eq!(
+            run(2, events),
+            ["apply 1a", "apply 2a", "reset 1a", "apply 2b"]
+        );
+    }
+
+    #[test]
+    fn a_reset_to_a_block_the_buffer_never_saw_older_than_the_last_block_sent_is_sent_on() {
+        let mut events: Vec<_> = [10, 20, 30, 40].map(|height| apply(height, 'a')).into();
+        events.push(reset(15, 'a'));
+        events.extend([20, 30, 40].map(|height| apply(height, 'b')));
+
+        assert_eq!(
+            run(2, events),
+            ["apply 10a", "apply 20a", "reset 15a", "apply 20b"]
+        );
+    }
+
+    #[test]
+    fn an_undo_inside_the_buffer_takes_the_undone_block_out() {
+        let mut events: Vec<_> = (1..=4).map(|height| apply(height, 'a')).collect();
+        events.push(undo(4, 'a'));
+        events.push(undo(3, 'a'));
+        events.extend((3..=6).map(|height| apply(height, 'b')));
+
+        assert_eq!(run(3, events), ["apply 1a", "apply 2a", "apply 3b"]);
+    }
+
+    #[test]
+    fn an_undo_older_than_the_buffer_is_sent_on_and_empties_the_buffer() {
+        let mut events: Vec<_> = (1..=3).map(|height| apply(height, 'a')).collect();
+        events.push(undo(1, 'a'));
+        events.extend((2..=4).map(|height| apply(height, 'b')));
+
+        assert_eq!(run(2, events), ["apply 1a", "undo 1a", "apply 2b"]);
+    }
+
+    #[test]
+    fn several_records_of_one_block_are_all_sent_in_order() {
+        let events = vec![
+            apply_record(1, 'a', "-tx1"),
+            apply_record(1, 'a', "-tx2"),
+            apply(2, 'a'),
+            apply(3, 'a'),
+        ];
+
+        assert_eq!(run(1, events), ["apply 1a-tx1", "apply 1a-tx2", "apply 2a"]);
+    }
+
+    #[test]
+    fn per_record_undos_of_held_blocks_keep_the_older_blocks_and_send_nothing() {
+        // Held: 1a, then b and c of block 2, then d of block 3.
+        let mut events = vec![
+            apply(1, 'a'),
+            apply_record(2, 'a', "b"),
+            apply_record(2, 'a', "c"),
+            apply_record(3, 'a', "d"),
+            undo_record(3, 'a', "d"),
+            undo_record(2, 'a', "b"),
+            undo_record(2, 'a', "c"),
+        ];
+        events.extend((2..=5).map(|height| apply(height, 'x')));
+
+        assert_eq!(run(4, events), ["apply 1a"]);
+    }
+
+    #[test]
+    fn a_block_is_held_whole_so_its_undos_never_reach_the_sink_half_sent() {
+        let mut events = vec![
+            apply_record(2, 'a', "b"),
+            apply_record(2, 'a', "c"),
+            undo_record(2, 'a', "b"),
+            undo_record(2, 'a', "c"),
+        ];
+        events.extend((2..=3).map(|height| apply(height, 'x')));
+
+        assert_eq!(run(1, events), ["apply 2x"]);
+    }
+
+    #[test]
+    fn a_reset_to_a_block_that_never_reached_the_buffer_keeps_the_older_blocks() {
+        // Block 11 had no record, so the buffer never saw it.
+        let mut events = vec![
+            apply(10, 'a'),
+            apply(12, 'b'),
+            apply(13, 'c'),
+            reset(11, 'a'),
+        ];
+        events.extend((12..=14).map(|height| apply(height, 'x')));
+
+        assert_eq!(run(3, events), ["apply 10a"]);
+    }
+
+    /// What a filter with `min_depth` 3 sends after blocks 1a to 10a, when
+    /// the source then takes back the newest `depth` blocks with `rollback`
+    /// and sends a new fork.
+    fn fork_of_depth(depth: u64, rollback: fn(u64, u64) -> Vec<ChainEvent>) -> Vec<String> {
+        let mut events: Vec<_> = (1..=10).map(|height| apply(height, 'a')).collect();
+        events.extend(rollback(10 - depth, 10));
+        events.extend((11 - depth..=13).map(|height| apply(height, 'b')));
+
+        run(3, events).split_off(7)
+    }
+
+    /// A reset to the block both forks share.
+    fn by_reset(shared: u64, _tip: u64) -> Vec<ChainEvent> {
+        vec![reset(shared, 'a')]
+    }
+
+    /// An undo of each block taken back, newest first.
+    fn by_undos(shared: u64, tip: u64) -> Vec<ChainEvent> {
+        (shared + 1..=tip)
+            .rev()
+            .map(|height| undo(height, 'a'))
+            .collect()
+    }
+
+    #[test]
+    fn a_fork_up_to_min_depth_blocks_deep_is_hidden_from_the_sink() {
+        // One block less than min_depth: the shared block is held.
+        assert_eq!(
+            fork_of_depth(2, by_reset),
+            ["apply 8a", "apply 9b", "apply 10b"]
+        );
+        assert_eq!(
+            fork_of_depth(2, by_undos),
+            ["apply 8a", "apply 9b", "apply 10b"]
+        );
+
+        // Exactly min_depth: the shared block is the last block sent.
+        assert_eq!(
+            fork_of_depth(3, by_reset),
+            ["apply 8b", "apply 9b", "apply 10b"]
+        );
+        assert_eq!(
+            fork_of_depth(3, by_undos),
+            ["apply 8b", "apply 9b", "apply 10b"]
+        );
+    }
+
+    #[test]
+    fn a_fork_deeper_than_min_depth_reaches_the_sink() {
+        assert_eq!(
+            fork_of_depth(4, by_reset),
+            ["reset 6a", "apply 7b", "apply 8b", "apply 9b", "apply 10b"]
+        );
+        assert_eq!(
+            fork_of_depth(4, by_undos),
+            ["undo 7a", "apply 7b", "apply 8b", "apply 9b", "apply 10b"]
+        );
+    }
+
+    #[test]
+    fn the_reset_a_source_opens_with_reaches_the_sink() {
+        let mut events = vec![reset(5, 'a')];
+        events.extend((6..=8).map(|height| apply(height, 'a')));
+
+        assert_eq!(run(2, events), ["reset 5a", "apply 6a"]);
+    }
+
+    #[test]
+    fn an_opening_reset_to_origin_reaches_the_sink() {
+        let mut events = vec![ChainEvent::Reset(Point::Origin)];
+        events.extend((0..=2).map(|height| apply(height, 'a')));
+
+        assert_eq!(run(2, events), ["reset origin", "apply 0a"]);
+    }
+
+    #[test]
+    fn a_reset_to_origin_after_blocks_were_sent_reaches_the_sink() {
+        let mut events: Vec<_> = (0..=3).map(|height| apply(height, 'a')).collect();
+        events.push(ChainEvent::Reset(Point::Origin));
+        events.extend((0..=2).map(|height| apply(height, 'b')));
+
+        assert_eq!(
+            run(2, events),
+            ["apply 0a", "apply 1a", "reset origin", "apply 0b"]
+        );
+    }
+
+    #[test]
+    fn a_reset_to_origin_before_any_block_was_sent_drops_the_held_blocks_only() {
+        let mut events: Vec<_> = (0..=1).map(|height| apply(height, 'a')).collect();
+        events.push(ChainEvent::Reset(Point::Origin));
+        events.extend((0..=2).map(|height| apply(height, 'b')));
+
+        assert_eq!(run(2, events), ["apply 0b"]);
+    }
+
+    #[test]
+    fn every_undo_of_a_block_already_sent_reaches_the_sink() {
+        let events = vec![
+            apply_record(1, 'a', "x"),
+            apply_record(1, 'a', "y"),
+            apply(2, 'a'),
+            undo(2, 'a'),
+            undo_record(1, 'a', "x"),
+            undo_record(1, 'a', "y"),
+        ];
+
+        assert_eq!(
+            run(1, events),
+            ["apply 1ax", "apply 1ay", "undo 1ax", "undo 1ay"]
+        );
+    }
+
+    #[test]
+    fn after_undos_reach_the_sink_the_undos_of_a_new_fork_it_never_saw_do_not() {
+        let mut events: Vec<_> = (1..=5).map(|height| apply(height, 'a')).collect();
+        // 1a to 3a are sent; 5a and 4a are dropped, the undos of 3a and 2a go on.
+        events.extend([undo(5, 'a'), undo(4, 'a'), undo(3, 'a'), undo(2, 'a')]);
+        // A new fork from 1a, taken back before any of it is sent.
+        events.extend([
+            apply_record(2, 'b', "x"),
+            apply_record(2, 'b', "y"),
+            apply(3, 'b'),
+            undo(3, 'b'),
+            undo_record(2, 'b', "x"),
+            undo_record(2, 'b', "y"),
+        ]);
+        events.extend((2..=4).map(|height| apply(height, 'c')));
+
+        assert_eq!(
+            run(2, events),
+            ["apply 1a", "apply 2a", "apply 3a", "undo 3a", "undo 2a", "apply 2c"]
+        );
+    }
+
+    #[test]
+    fn a_min_depth_of_zero_sends_every_event_on_unchanged() {
+        let events = vec![
+            reset(1, 'a'),
+            apply(2, 'a'),
+            apply(3, 'a'),
+            undo(3, 'a'),
+            reset(2, 'a'),
+            apply(3, 'b'),
+        ];
+
+        assert_eq!(
+            run(0, events),
+            ["reset 1a", "apply 2a", "apply 3a", "undo 3a", "reset 2a", "apply 3b"]
+        );
     }
 }
