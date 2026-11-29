@@ -16,12 +16,36 @@ sits in the chain. Without buffering, every rollback forces your sink to clear t
 records before writing new ones — the cost of which varies by storage engine, and can be
 prohibitive.
 
-With the buffer in place, only blocks past the `min_depth` threshold are sent downstream:
+With the buffer in place, a block is sent downstream once `min_depth` newer blocks have arrived
+after it. Until then it waits in memory, where a rollback can still remove it.
 
-- If a rollback lands **within** the buffer, it's resolved in memory and your sink never sees
-  it.
-- If a rollback lands **outside** the buffer, Oura falls back to the normal behavior and emits
-  a rollback event for the sink to handle manually.
+The buffer works on whole blocks. Records that share a point belong to one block, such as the
+transactions [`SplitBlock`](/oura/v2/filters/split_block) makes from a block, so the filter can sit before or after such a
+filter: a block's records are held together and sent together, in order. A block none of whose
+records reach the filter, because it was empty or a filter removed them all, is not counted.
+
+## What happens on a rollback
+
+A source reports a rollback as a `reset` to the last block both forks share, or as an `undo`
+for each block it takes back, newest first. The buffer remembers the newest point your sink
+has received, and decides from that alone:
+
+- **Your sink has received nothing the rollback takes off the chain.** The rollback is resolved
+  in memory: the held blocks it takes off are dropped, the older held blocks stay, and the
+  `reset` or `undo` is not sent on. This is the case when the rollback goes back to a block the
+  buffer still holds, to the last block it sent, or to a newer block it never saw. The new
+  fork's blocks then flow through the buffer like any other, so your sink sees each block of the
+  final chain once, in order.
+- **Your sink has received a block the rollback takes off.** The `reset` or `undo` is sent on
+  for your sink to handle, and every block the buffer held is dropped. The source sends the new
+  fork's blocks next.
+
+The first `reset` a source sends, before any block, still reaches the sink.
+
+With `min_depth = d`, a fork that takes back up to `d` blocks never reaches your sink: the block
+both forks share is either still held or the last block sent. A fork that takes back more than
+`d` blocks can reach the sink, so a sink that keeps state still needs to handle `reset` and
+`undo`, even if it rarely sees them.
 
 ## Configuration
 
@@ -32,12 +56,17 @@ min_depth = 6
 ```
 
 - `type` (required): the literal value `RollbackBuffer`.
-- `min_depth` (required): how many confirmations a block needs before it's forwarded. Higher
-  values mean fewer rollback events, at the cost of more latency.
+- `min_depth` (required): how many newer blocks must arrive after a block before it's forwarded,
+  and so the deepest fork, in blocks, that the buffer hides. Higher values mean fewer rollback
+  events, at the cost of more latency. `0` forwards every event as it arrives.
 
 :::caution[Trade-off: latency]
 The pipeline won't emit anything until the buffer fills, and each event reaches the sink a
 fixed delay later (proportional to `min_depth`). Throughput is unaffected once the buffer is
-primed, thanks to Oura's pipelining — but a rollback empties the buffer and adds the warm-up
-delay again.
+primed, thanks to Oura's pipelining — but a rollback that reaches the sink empties the buffer
+and adds the warm-up delay again.
 :::
+
+The buffer lives in memory only. When Oura stops, the blocks it held are lost, but they were
+never delivered, so the cursor never moved past them: with a
+[cursor](/oura/v2/advanced/stateful_cursor) that saves to disk, a restart reads them again.
