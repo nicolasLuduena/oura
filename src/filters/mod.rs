@@ -41,6 +41,10 @@ pub enum Bootstrapper {
 
     #[cfg(feature = "midnight")]
     ParseTransaction(midnight::parse_transaction::Stage),
+
+    /// Midnight's `Select`. Cardano's is [`Bootstrapper::Select`].
+    #[cfg(feature = "midnight")]
+    MidnightSelect(midnight::select::Stage),
 }
 
 impl Bootstrapper {
@@ -66,6 +70,9 @@ impl Bootstrapper {
 
             #[cfg(feature = "midnight")]
             Bootstrapper::ParseTransaction(p) => &mut p.input,
+
+            #[cfg(feature = "midnight")]
+            Bootstrapper::MidnightSelect(p) => &mut p.input,
         }
     }
 
@@ -91,6 +98,9 @@ impl Bootstrapper {
 
             #[cfg(feature = "midnight")]
             Bootstrapper::ParseTransaction(p) => &mut p.output,
+
+            #[cfg(feature = "midnight")]
+            Bootstrapper::MidnightSelect(p) => &mut p.output,
         }
     }
 
@@ -116,6 +126,9 @@ impl Bootstrapper {
 
             #[cfg(feature = "midnight")]
             Bootstrapper::ParseTransaction(x) => gasket::runtime::spawn_stage(x, policy),
+
+            #[cfg(feature = "midnight")]
+            Bootstrapper::MidnightSelect(x) => gasket::runtime::spawn_stage(x, policy),
         }
     }
 }

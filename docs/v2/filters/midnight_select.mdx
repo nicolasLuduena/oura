@@ -1,0 +1,247 @@
+---
+title: Midnight Select filter
+sidebar:
+  label: Midnight Select
+  order: 12
+---
+
+On a [Midnight](https://midnight.network/) chain, the `Select` filter keeps only the records you
+care about and drops the rest, so the sink gets, say, the one event your contract emits and
+nothing else. It selects by record kind, by contract, and by the type or name of a contract
+event. The records it keeps go on unchanged.
+
+:::caution[Requires a custom build]
+The filter isn't in the default binary. Build Oura with the `midnight` feature — see
+[Install from source](/oura/v2/installation/from_source). The `midnight` feature is built and
+tested on Linux only.
+:::
+
+## Configuration
+
+Filter names are looked up among the filters of the chain `[chain]` names. Cardano has a
+[`Select`](/oura/v2/filters/select) filter too: under `name = "midnight"` the name means this
+filter, and under Cardano it means Cardano's. The two read different settings: this one has no
+`predicate` and no `skip_uncertain`, and refuses them.
+
+```toml title="daemon.toml"
+[[filters]]
+type = "Select"
+kinds = ["contract_event"]
+contracts = ["798e602d58ca65bae159464f43091bd790b3ef23f10abb49d962bc0efeb00c5e"]
+events = ["SignBidirectionalEvent"]
+```
+
+- `type` (required): the literal value `Select`.
+- `kinds`: the kinds of record to keep: `block`, `transaction`, `contract_event`.
+- `contracts`: keep the transactions that act on one of these contracts, and the contract events
+  they emit. An address is 32 bytes in hex, as a record's `contract` writes it, with or without
+  `0x`, in either case.
+- `events`: keep the contract events whose `event_type` or `name` is one of these. An entry is
+  compared with both, so a `misc` event that names itself like a type, such as `paused`, is kept
+  by that entry too.
+
+Set one of the three at least. Each is a list, and a record passes it when it matches one entry.
+A record is kept when it passes every one that is set. So entries of one list widen the
+selection, and each list you add narrows it.
+
+The settings are checked when the file loads. Oura refuses to start with an unknown key, an
+unknown kind, an address that is not 32 bytes of hex, an empty list, or an entry that can never
+match:
+
+- a kind the other lists rule out, such as `transaction` in `kinds` with `events`, which keeps
+  only contract events, or `block` with `contracts`, which keeps only transactions and contract
+  events. The error names the kind and the list;
+- an `events` entry that is empty, longer than 32 bytes, the most a name can be, or starts or ends
+  with whitespace.
+
+## Examples
+
+One event from one contract:
+
+```toml
+[[filters]]
+type = "Select"
+contracts = ["798e602d58ca65bae159464f43091bd790b3ef23f10abb49d962bc0efeb00c5e"]
+events = ["SignBidirectionalEvent"]
+```
+
+Everything about two contracts: each transaction that calls, deploys or maintains either of them,
+and each event they emit:
+
+```toml
+[[filters]]
+type = "Select"
+contracts = [
+    "798e602d58ca65bae159464f43091bd790b3ef23f10abb49d962bc0efeb00c5e",
+    "68fd36c0f59c3850185ffcf631e885a963f1931093b5497c9b01c0134843b7b7",
+]
+```
+
+Only the transactions of those two contracts, without their events:
+
+```toml
+[[filters]]
+type = "Select"
+kinds = ["transaction"]
+contracts = [
+    "798e602d58ca65bae159464f43091bd790b3ef23f10abb49d962bc0efeb00c5e",
+    "68fd36c0f59c3850185ffcf631e885a963f1931093b5497c9b01c0134843b7b7",
+]
+```
+
+Only transactions, of any contract or none:
+
+```toml
+[[filters]]
+type = "Select"
+kinds = ["transaction"]
+```
+
+Only contract events, of any contract:
+
+```toml
+[[filters]]
+type = "Select"
+kinds = ["contract_event"]
+```
+
+Contract events by type, of any contract. The
+[Data Dictionary](/oura/v2/reference/data_dictionary#contract-event) lists the types under
+`event_type`:
+
+```toml
+[[filters]]
+type = "Select"
+events = ["paused", "unpaused"]
+```
+
+Contract events by name, the name a `misc` event gives itself, of any contract:
+
+```toml
+[[filters]]
+type = "Select"
+events = ["SignBidirectionalEvent"]
+```
+
+## What it keeps
+
+| Record | Kind in `kinds` | Passes `contracts` when | Passes `events` when |
+| :----- | :-------------- | :---------------------- | :------------------- |
+| raw block, parsed block | `block` | never | never |
+| raw transaction | `transaction` | never: it has not been read (see [Where it goes](#where-it-goes)) | never |
+| transaction | `transaction` | one of its `contract_actions` names a contract listed, or it could not be read | never |
+| contract event | `contract_event` | its `contract` is listed | its `event_type` or its `name` is listed |
+| runtime metadata | always kept | | |
+| reset | always kept | | |
+| a record of another chain, or JSON | always kept | | |
+
+- **A kind is a block, a transaction or a contract event, however far it has been read.**
+  `block` keeps raw and parsed blocks, and `transaction` keeps raw transactions and those
+  `ParseTransaction` has read. So a `Select` that keeps transactions can sit before
+  `ParseTransaction`, which then reads the ones it keeps.
+- **A transaction acts on a contract when one of its contract actions names it**: a call of one
+  of its entry points, its deployment, or a maintenance update of it. The events a contract
+  emits are those of its calls.
+- **`events` compares each entry with the event's type and with its name**, as written, case
+  included: `paused` is the type, and `Paused` would be a name. An entry that is no type and no
+  name of any event keeps nothing, and Oura cannot tell it from a name it has not seen yet, so
+  check the spelling against a record's `name`. Only `misc` events of version 1 have a name; see
+  [Contract events](/oura/v2/filters/midnight_parse_transaction#contract-events).
+- **The runtime metadata always passes.** `ParseBlock` needs it to read raw blocks, so a `Select`
+  before `ParseBlock` must not drop it. After `ParseBlock` there is none: that filter drops it.
+- **Resets always pass.** The sink and the cursor need each one.
+- **Records the filter does not read pass untouched**: those of another chain, and JSON, such as
+  [`IntoJson`](/oura/v2/filters/into_json) makes. Put `IntoJson` after `Select`, or `Select`
+  passes everything.
+- **An `undo` is selected as the `apply` it undoes**, as both carry the same record: the sink
+  gets an `undo` for each record it got, and only for those.
+- **The runtime events inside a parsed block or a raw transaction are not selected.** `Select`
+  keeps or drops a record whole, and never changes what is in it.
+- **A transaction's `contract_event_count` counts the event records `ParseTransaction` sent after
+  it**, also when `Select` drops some or all of them.
+
+### A transaction the filter could not read
+
+A transaction `ParseTransaction` could not read comes out with `null` for its contract actions
+and why under `error`. Nothing says which contracts it acts on, so it may act on yours, and
+**`contracts` keeps it**. `kinds` and `events` judge it as any transaction: `events` and
+`kinds = ["contract_event"]` drop it.
+
+This keeps "could not read" from passing for "does not concern you". Unreadable transactions are
+rare, but they are what a ledger version Oura does not read yet looks like: after a network
+upgrade every transaction can be one, and a filter that dropped them would go silent with no
+sign of why. `ParseTransaction` logs a warning for each. To keep them out of the sink, skip
+records that have an `error` there.
+
+## Where it goes
+
+Each kind of selection needs the filters that make its records earlier in the chain:
+
+| To select | Put before `Select` |
+| :-------- | :------------------ |
+| blocks | nothing, or [`ParseBlock`](/oura/v2/filters/parse_block) for parsed blocks |
+| transactions | `ParseBlock`, then [`SplitBlock`](/oura/v2/filters/midnight_split_block) |
+| by contract, or contract events | `ParseBlock`, `SplitBlock`, then [`ParseTransaction`](/oura/v2/filters/midnight_parse_transaction) |
+
+```toml title="daemon.toml"
+[[filters]]
+type = "ParseBlock"
+
+[[filters]]
+type = "SplitBlock"
+
+[[filters]]
+type = "ParseTransaction"
+
+[[filters]]
+type = "Select"
+contracts = ["798e602d58ca65bae159464f43091bd790b3ef23f10abb49d962bc0efeb00c5e"]
+events = ["SignBidirectionalEvent"]
+```
+
+**In the wrong place, `Select` drops everything.** Before `ParseTransaction`, a `contracts` or
+`events` selection gets only raw transactions, which have not been read, so it keeps none of
+them; after `SplitBlock`, a `kinds = ["block"]` selection gets no blocks. The filter cannot see
+the filters around it, so it cannot tell when Oura starts. It tells from the first record that
+shows it, and logs a warning, once, that names every filter that must come before it, in order,
+or says to move it before `SplitBlock`. The pipeline goes on, and the sink gets little but resets. A rule that is right
+but rare gives no warning, so if nothing comes out for a long time, look for that warning first.
+
+Keep [`RollbackBuffer`](/oura/v2/filters/rollback_buffer), if you use it, before `ParseBlock`, so
+that it counts every block.
+
+## With a cursor
+
+:::caution[A dropped record does not move the cursor]
+The [cursor](/oura/v2/advanced/stateful_cursor) saves the position of an event only once the sink
+has handled it, and a record `Select` drops never reaches the sink. So only the blocks of the
+records it keeps, and resets, move the cursor. A narrow selection, such as one rare event of one
+contract, can keep nothing for days.
+
+After a restart, the source reads again every block since the last record the sink got, and
+needs the node to still hold their state: on a node that prunes old state, a long enough quiet
+stretch makes every restart fail. `SplitBlock`'s
+[With a cursor](/oura/v2/filters/midnight_split_block#with-a-cursor) explains this and what to do,
+and `Select` makes it more likely: with a cursor that persists, use an archive node.
+:::
+
+## Known limits
+
+- **One condition on a value is not possible.** The filter selects by kind, contract and event
+  type or name only: not by a field of a record, such as an amount, nor by `status` or
+  `applied`, nor by an event's `data`.
+- **Lists combine one way.** Each list widens and each added list narrows, with no "or" across
+  lists: "the events of contract A, or the transactions of contract B" takes two pipelines.
+- **The runtime events are not selected**: see [What it keeps](#what-it-keeps).
+- **A stop in the middle of a block can lose the rest of it**, as after `SplitBlock`: see its
+  [known limits](/oura/v2/filters/midnight_split_block#known-limits).
+- **Oura does not check the order of the filters when it starts.** A Midnight filter placed
+  before the filter it needs, or without it, passes the records it cannot read on unread, and
+  nothing reports it. `Select`'s own warning, above, is the one exception.
+
+## Output
+
+The records the filter keeps go on as they came: see
+[`ParseTransaction`'s output](/oura/v2/filters/midnight_parse_transaction#output) for
+transactions and contract events, and the
+[Data Dictionary](/oura/v2/reference/data_dictionary#midnight-records) for every Midnight record.

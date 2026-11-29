@@ -9,6 +9,9 @@ The `Select` filter keeps only the events that match a **predicate** and drops t
 sink downstream sees just the transactions you care about (by address, asset, datum, or
 metadata). It's the workhorse for "tell me when _X_ happens on chain".
 
+On a Midnight chain, `Select` is Midnight's own filter, with its own settings: see
+[Midnight Select](/oura/v2/filters/midnight_select).
+
 :::note
 `Select` works on structured records, so it needs the
 [ParseCbor](/oura/v2/filters/parse_cbor) filter earlier in the chain (usually preceded by

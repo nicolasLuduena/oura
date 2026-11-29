@@ -527,15 +527,18 @@ mod midnight {
     }
 
     /// Each Cardano filter, as a `[[filters]]` entry that loads under Cardano,
-    /// but for `SplitBlock`, which Midnight has too.
-    const CARDANO_FILTERS: [(&str, &str); 3] = [
+    /// but for `SplitBlock` and `Select`, which Midnight has too.
+    const CARDANO_FILTERS: [(&str, &str); 2] = [
         ("ParseCbor", "[[filters]]\ntype = \"ParseCbor\""),
         ("LegacyV1", "[[filters]]\ntype = \"LegacyV1\""),
-        (
-            "Select",
-            "[[filters]]\ntype = \"Select\"\nskip_uncertain = false\npredicate = \"addr1qx2fxv2umyhttkxyxp8x0dlpdt3k6cwng5pxj3jhsydzer3n0d3vllmyqwsx5wktcd8cc3sq835lu7drv2xwl2wywfgse35a3x\"",
-        ),
     ];
+
+    /// Cardano's `Select`, as a `[[filters]]` entry that loads under Cardano.
+    const CARDANO_SELECT: &str = "[[filters]]\ntype = \"Select\"\nskip_uncertain = false\npredicate = \"addr1qx2fxv2umyhttkxyxp8x0dlpdt3k6cwng5pxj3jhsydzer3n0d3vllmyqwsx5wktcd8cc3sq835lu7drv2xwl2wywfgse35a3x\"";
+
+    /// Midnight's `Select`, as a `[[filters]]` entry that loads under
+    /// Midnight.
+    const MIDNIGHT_SELECT: &str = "[[filters]]\ntype = \"Select\"\nkinds = [\"transaction\"]";
 
     #[test]
     fn each_cardano_filter_entry_loads_under_cardano() {
@@ -612,6 +615,58 @@ mod midnight {
             built_filter(&with_filters("midnight", split_block)),
             oura::filters::Bootstrapper::MidnightSplitBlock(_)
         ));
+    }
+
+    #[test]
+    fn select_builds_each_chain_s_own_filter() {
+        let cardano = load(&with_filters("cardano", CARDANO_SELECT));
+        assert!(matches!(
+            cardano.filters.unwrap().as_slice(),
+            [oura::filters::Config::Select(_)]
+        ));
+        assert!(matches!(
+            built_filter(&with_filters("cardano", CARDANO_SELECT)),
+            oura::filters::Bootstrapper::Select(_)
+        ));
+
+        let midnight = load(&with_filters("midnight", MIDNIGHT_SELECT));
+        assert!(matches!(
+            midnight.filters.unwrap().as_slice(),
+            [oura::filters::Config::Midnight(
+                oura::filters::midnight::Config::Select(_)
+            )]
+        ));
+        assert!(matches!(
+            built_filter(&with_filters("midnight", MIDNIGHT_SELECT)),
+            oura::filters::Bootstrapper::MidnightSelect(_)
+        ));
+    }
+
+    #[test]
+    fn cardano_s_select_settings_under_midnight_are_refused_with_midnight_s_keys() {
+        let error = load_error(&with_filters("midnight", CARDANO_SELECT));
+
+        // It names the first of Cardano's keys it reads.
+        assert!(error.contains("midnight"), "{error}");
+        assert!(
+            error.contains("`predicate`") || error.contains("`skip_uncertain`"),
+            "{error}"
+        );
+        assert!(error.contains("kinds"), "{error}");
+        assert!(error.contains("contracts"), "{error}");
+    }
+
+    #[test]
+    fn midnight_s_select_settings_are_checked_when_the_file_loads() {
+        let kind = "[[filters]]\ntype = \"Select\"\nkinds = [\"blocks\"]";
+        let error = load_error(&with_filters("midnight", kind));
+        assert!(error.contains("blocks"), "{error}");
+        assert!(error.contains("contract_event"), "{error}");
+
+        let contract = "[[filters]]\ntype = \"Select\"\ncontracts = [\"0x1234\"]";
+        let error = load_error(&with_filters("midnight", contract));
+        assert!(error.contains("`0x1234`"), "{error}");
+        assert!(error.contains("32 bytes in hex"), "{error}");
     }
 
     #[test]
