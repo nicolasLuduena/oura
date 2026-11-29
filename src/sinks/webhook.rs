@@ -163,7 +163,7 @@ mod tests {
 
     #[test]
     fn apply_events_post_their_record() {
-        let record = Record::CborBlock(vec![1, 2]);
+        let record = Record::GenericJson(serde_json::json!({ "hex": "0102" }));
         let (action, point_header, body) = request_for(ChainEvent::Apply(point(), record.clone()));
 
         assert_eq!(action, "apply");
@@ -173,7 +173,7 @@ mod tests {
 
     #[test]
     fn undo_events_are_not_reported_as_apply() {
-        let record = Record::CborBlock(vec![1, 2]);
+        let record = Record::GenericJson(serde_json::json!({ "hex": "0102" }));
         let (action, _, body) = request_for(ChainEvent::Undo(point(), record.clone()));
 
         assert_eq!(action, "undo");

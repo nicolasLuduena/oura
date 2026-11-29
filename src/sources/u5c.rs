@@ -32,9 +32,9 @@ impl Worker {
         let parsed = block.parsed.as_ref().ok_or(WorkerError::Panic)?;
 
         let record = if stage.config.use_parsed_blocks {
-            Record::ParsedBlock(parsed.clone())
+            cardano::Record::ParsedBlock(parsed.clone())
         } else {
-            Record::CborBlock(block.native.to_vec())
+            cardano::Record::CborBlock(block.native.to_vec())
         };
 
         let point = parsed
@@ -43,7 +43,7 @@ impl Worker {
             .map(|h| Point::Specific(h.slot, h.hash.to_vec()))
             .ok_or(WorkerError::Panic)?;
 
-        Ok((point, record))
+        Ok((point, record.into()))
     }
 
     async fn process_next(

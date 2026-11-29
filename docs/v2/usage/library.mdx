@@ -50,3 +50,44 @@ fn describe(point: &Point) -> String {
 
 Oura's sources convert from Pallas's own point type before an event leaves them. If you write
 a Cardano source of your own on top of Pallas, use `Point::from` to do the same.
+
+## Records
+
+The data in an event is a `Record`. It is either `Record::Cardano(..)`, which holds one of
+the Cardano record kinds, or `Record::GenericJson(..)`, which holds plain JSON. The Cardano
+kinds live in `oura::framework::cardano`:
+
+| kind | what it holds |
+|---|---|
+| `cardano::Record::CborBlock` | a block's raw CBOR |
+| `cardano::Record::CborTx` | a transaction's raw CBOR |
+| `cardano::Record::ParsedBlock` | a block parsed into the UTxORPC structure |
+| `cardano::Record::ParsedTx` | a transaction parsed into the UTxORPC structure |
+| `cardano::Record::OuraV1Event` | an event in the Oura v1 format, from `cardano::legacy_v1` |
+
+A stage that reads Cardano data matches on the kind it needs:
+
+```rust
+use oura::framework::*;
+
+fn tx_hash(record: &Record) -> Option<String> {
+    match record {
+        Record::Cardano(cardano::Record::ParsedTx(tx)) => Some(hex::encode(&tx.hash)),
+        _ => None,
+    }
+}
+```
+
+A stage that builds a Cardano record converts the kind with `.into()`. `ChainEvent::apply`
+and `ChainEvent::undo` take anything that converts, so the kind can go in directly:
+
+```rust
+use oura::framework::*;
+
+fn tx_event(point: Point, cbor: Vec<u8>) -> ChainEvent {
+    ChainEvent::Apply(point, cardano::Record::CborTx(cbor).into())
+}
+```
+
+A stage that only needs JSON does not look inside the record. `serde_json::Value::from`
+turns any record into the JSON that Oura's own sinks write.

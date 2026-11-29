@@ -28,7 +28,7 @@ fn block_point() -> Point {
 }
 
 fn block_event() -> ChainEvent {
-    ChainEvent::Apply(block_point(), Record::CborBlock(block()))
+    ChainEvent::Apply(block_point(), cardano::Record::CborBlock(block()).into())
 }
 
 fn context() -> Context {

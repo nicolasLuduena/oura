@@ -8,15 +8,11 @@ use std::path::PathBuf;
 
 pub use crate::cursor::Config as CursorConfig;
 
-// we use UtxoRpc as our canonical representation of a parsed Tx
-pub use pallas::interop::utxorpc::spec::cardano::Block as ParsedBlock;
-pub use pallas::interop::utxorpc::spec::cardano::Tx as ParsedTx;
-
 // we use GenesisValues from Pallas as our ChainConfig
 pub use pallas::ledger::traverse::wellknown::GenesisValues;
 
+pub mod cardano;
 pub mod errors;
-pub mod legacy_v1;
 pub mod point;
 
 pub use errors::*;
@@ -95,24 +91,29 @@ pub struct Context {
     pub breadcrumbs: Breadcrumbs,
 }
 
+/// The data carried by a chain event: one of a chain's own records, or plain
+/// JSON. Stages that only need JSON turn any record into it with
+/// `JsonValue::from`.
+// The Cardano group holds parsed blocks and is much larger than plain JSON.
+// Boxing it would add an allocation per record and make the group harder to
+// match on.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum Record {
-    CborBlock(Vec<u8>),
-    CborTx(Vec<u8>),
+    Cardano(cardano::Record),
     GenericJson(JsonValue),
-    OuraV1Event(legacy_v1::Event),
-    ParsedTx(ParsedTx),
-    ParsedBlock(ParsedBlock),
+}
+
+impl From<cardano::Record> for Record {
+    fn from(value: cardano::Record) -> Self {
+        Record::Cardano(value)
+    }
 }
 
 impl From<Record> for JsonValue {
     fn from(value: Record) -> Self {
         match value {
-            Record::CborBlock(x) => json!({ "hex": hex::encode(x) }),
-            Record::CborTx(x) => json!({ "hex": hex::encode(x) }),
-            Record::ParsedBlock(x) => json!(x),
-            Record::ParsedTx(x) => json!(x),
-            Record::OuraV1Event(x) => json!(x),
+            Record::Cardano(x) => x.into(),
             Record::GenericJson(x) => x,
         }
     }

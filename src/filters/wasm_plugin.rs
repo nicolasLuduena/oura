@@ -20,13 +20,17 @@ pub struct Stage {
 impl Stage {
     fn map_record(&mut self, r: Record) -> Result<Vec<Record>, Error> {
         let extism::convert::Json::<serde_json::Value>(output) = match r {
-            Record::CborBlock(x) => self.plugin.call("map_cbor_block", x).unwrap(),
-            Record::CborTx(x) => self.plugin.call("map_cbor_tx", x).unwrap(),
-            Record::ParsedTx(x) => self
+            Record::Cardano(cardano::Record::CborBlock(x)) => {
+                self.plugin.call("map_cbor_block", x).unwrap()
+            }
+            Record::Cardano(cardano::Record::CborTx(x)) => {
+                self.plugin.call("map_cbor_tx", x).unwrap()
+            }
+            Record::Cardano(cardano::Record::ParsedTx(x)) => self
                 .plugin
                 .call("map_u5c_tx", extism::convert::Json(x))
                 .unwrap(),
-            Record::ParsedBlock(x) => self
+            Record::Cardano(cardano::Record::ParsedBlock(x)) => self
                 .plugin
                 .call("map_u5c_block", extism::convert::Json(x))
                 .unwrap(),
@@ -34,7 +38,7 @@ impl Stage {
                 .plugin
                 .call("map_json", extism::convert::Json(x))
                 .unwrap(),
-            Record::OuraV1Event(x) => self
+            Record::Cardano(cardano::Record::OuraV1Event(x)) => self
                 .plugin
                 .call("map_json", extism::convert::Json(x))
                 .unwrap(),

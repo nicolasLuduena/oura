@@ -18,7 +18,7 @@ use pallas::ledger::traverse::{
 };
 use pallas::{codec::utils::KeepRaw, crypto::hash::Hash};
 
-use crate::framework::legacy_v1::*;
+use crate::framework::cardano::legacy_v1::*;
 use crate::framework::Point;
 
 use super::EventWriter;

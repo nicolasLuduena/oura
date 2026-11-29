@@ -106,7 +106,10 @@ impl gasket::framework::Worker<Stage> for Worker {
 
             let body = object.body.collect().await.or_retry()?;
 
-            let event = ChainEvent::Apply(point, Record::CborBlock(body.into_bytes().to_vec()));
+            let event = ChainEvent::Apply(
+                point,
+                cardano::Record::CborBlock(body.into_bytes().to_vec()).into(),
+            );
 
             stage.output.send(event.into()).await.or_panic()?;
         }

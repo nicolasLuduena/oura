@@ -180,7 +180,7 @@ impl Worker {
 
         // Apply CborTx events for any txs
         if let HydraMessagePayload::TxValid { tx } = next.payload {
-            let evt = ChainEvent::Apply(point.clone(), Record::CborTx(tx));
+            let evt = ChainEvent::Apply(point.clone(), cardano::Record::CborTx(tx).into());
             stage.output.send(evt.into()).await.or_panic()?;
             stage.ops_count.inc(1);
 
