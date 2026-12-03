@@ -2,7 +2,6 @@ use std::collections::HashMap;
 
 use gasket::framework::*;
 use pallas::interop::utxorpc::spec::sync::BlockRef;
-use pallas::network::miniprotocols::Point;
 use serde::Deserialize;
 use tracing::{debug, error};
 use utxorpc::{CardanoSyncClient, ChainBlock, ClientBuilder, TipEvent};
@@ -59,7 +58,7 @@ impl Worker {
                 let evt = ChainEvent::Apply(point.clone(), record);
 
                 stage.output.send(evt.into()).await.or_panic()?;
-                stage.chain_tip.set(point.slot_or_default() as i64);
+                stage.chain_tip.set(point.index() as i64);
             }
             TipEvent::Undo(block) => {
                 let (point, record) = self.block_to_record(stage, block)?;
@@ -67,12 +66,14 @@ impl Worker {
                 let evt = ChainEvent::Undo(point.clone(), record);
 
                 stage.output.send(evt.into()).await.or_panic()?;
-                stage.chain_tip.set(point.slot_or_default() as i64);
+                stage.chain_tip.set(point.index() as i64);
             }
             TipEvent::Reset(block) => {
                 stage
                     .output
-                    .send(ChainEvent::Reset(Point::new(block.slot, block.hash.to_vec())).into())
+                    .send(
+                        ChainEvent::Reset(Point::Specific(block.slot, block.hash.to_vec())).into(),
+                    )
                     .await
                     .or_panic()?;
 

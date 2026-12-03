@@ -1,6 +1,5 @@
 //! Internal pipeline framework
 
-use pallas::network::miniprotocols::Point;
 use serde::Deserialize;
 use serde_json::{json, Value as JsonValue};
 use std::collections::VecDeque;
@@ -17,6 +16,7 @@ pub use pallas::interop::utxorpc::spec::cardano::Tx as ParsedTx;
 pub use pallas::ledger::traverse::wellknown::GenesisValues;
 
 pub mod cardano;
+pub mod point;
 
 #[cfg(feature = "btc")]
 pub mod bitcoin;
@@ -31,6 +31,7 @@ pub mod errors;
 
 pub use cardano::ChainConfig;
 pub use errors::*;
+pub use point::Point;
 
 #[derive(Clone)]
 pub struct Breadcrumbs {
@@ -59,8 +60,7 @@ impl Breadcrumbs {
 
     pub fn track(&mut self, point: Point) {
         // if we have a rollback, retain only older points
-        self.state
-            .retain(|p| p.slot_or_default() < point.slot_or_default());
+        self.state.retain(|p| p.index() < point.index());
 
         // add the new point we're tracking
         self.state.push_front(point);
@@ -207,10 +207,8 @@ impl ChainEvent {
 
 fn point_to_json(point: Point) -> JsonValue {
     match &point {
-        pallas::network::miniprotocols::Point::Origin => JsonValue::from("origin"),
-        pallas::network::miniprotocols::Point::Specific(slot, hash) => {
-            json!({ "slot": slot, "hash": hex::encode(hash)})
-        }
+        Point::Origin => JsonValue::from("origin"),
+        point => json!({ "slot": point.index(), "hash": hex::encode(point.id())}),
     }
 }
 
@@ -294,13 +292,13 @@ pub struct FinalizeConfig {
 
 pub fn should_finalize(config: &FinalizeConfig, last_point: &Point, block_count: u64) -> bool {
     if let Some(expected) = &config.until_hash {
-        if let Point::Specific(_, current) = last_point {
-            return expected == &hex::encode(current);
+        if let Point::Specific(..) = last_point {
+            return expected == &hex::encode(last_point.id());
         }
     }
 
     if let Some(max) = config.max_block_slot {
-        if last_point.slot_or_default() >= max {
+        if last_point.index() >= max {
             return true;
         }
     }
