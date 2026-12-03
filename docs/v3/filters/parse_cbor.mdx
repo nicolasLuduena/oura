@@ -7,7 +7,7 @@ sidebar:
 The `parse_cbor` filter aims to map cbor blocks to structured blocks and cbor transactions to structured transactions.
 
 - When the record received in the stage is CborBlock, the filter will decode and map it to ParsedBlock, which is passed to the next stage.
-- When the record received in the stage is CborTx, the filter will decode and map it to ParsedTx, which is passed to the next stage. This will only happen when the record received in the stage is CborTx and therefore requires to enable the [split_cbor](/oura/v2/filters/split_block) filter before for the stage to receive the CborTx format.
+- When the record received in the stage is CborTx, the filter will decode and map it to ParsedTx, which is passed to the next stage. This will only happen when the record received in the stage is CborTx and therefore requires to enable the [split_cbor](/oura/v3/filters/split_block) filter before for the stage to receive the CborTx format.
 - Else, parse_cbor will ignore and pass the record to the next stage.
 
 ## Configuration

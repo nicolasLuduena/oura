@@ -15,4 +15,21 @@ wrap = true
 
 - `type` (required): the literal value `Terminal`.
 - `throttle_min_span_millis` (optional, default = `500`): the amount of time (milliseconds) to wait between printing each event into the console. This is used to facilitate the reading for human following the output.
-- `wrap` (optional, default = `false`): a true value indicates that long output text should break and continue in the following line. If false, lines will be truncated to fit in the available terminal width.
+- `wrap` (optional, default = `false`): when true, the sink reads the terminal width and cuts a line's content to the available width (after the fixed columns), appending `...` if truncated. When false, it does not read the terminal width, so lines are not cut to the terminal width; for Midnight records the unwrapped content is capped as described below.
+- `adahandle_policy` (optional): policy used when formatting Cardano ADA handles.
+
+## Midnight records
+
+With the `midnight` feature, the Terminal sink also formats every [Midnight record](/oura/v3/reference/data_dictionary#midnight-records):
+
+- `BLOCK` lines for raw blocks (size and runtime version), metadata (runtime version and size) and parsed blocks (hash and extrinsic count);
+- `TX` lines for raw transactions (extrinsic and byte count), parsed transactions (hash, extrinsic and contract action count, or the read error), system transactions (operation `variant`, ledger version, extrinsic, or the read error) and unreadable transactions (extrinsic and error);
+- `EVENT` lines for contract events: type, name when present, `guaranteed`/`fallible` part, whether the event was `applied`, `reverted` or `unknown`, contract address, entry point when present, data in hex, and the transaction hash.
+
+The block and transaction columns are filled from each Midnight record and its point: parsed blocks fill the block height, transaction-like records fill the transaction column with their `extrinsic`, and other Midnight records fill the block column from the point height. These extra columns and fields are intentional, as is displaying the part, applied state, data and transaction hash on a contract event so an event from a reverted transaction does not read like one that happened. An `UnreadableTransaction` is shown as an unread TX line, and a system transaction shows its ledger `variant`.
+
+### Escaping and truncation limits
+
+Text from chain data (contract event names, entry points, errors) is sanitized: control characters and characters that can reorder or hide terminal text are escaped as `\u{...}`. The escaped set is deliberately conservative and still **misses** U+180E, U+206A–U+206F, U+00AD, variation selectors, and the Unicode tag characters U+E0001 and U+E0020–U+E007F; widening it is a known limitation.
+
+Formatting is incremental so huge contract events are not fully hex-encoded only to be cut: unwrapped Midnight content is capped at 8 KiB (`MAX_MIDNIGHT_CONTENT_BYTES`), and contract event `data` at 1 KiB (`MAX_CONTRACT_EVENT_DATA_BYTES`, the ledger's log limit). A truncated line ends with `...`. When a terminal width is available, content is also cut to fit the available width; width accounting uses UTF-8 byte length before unicode truncation, so wide or multibyte characters can show the `...` marker earlier than expected.
