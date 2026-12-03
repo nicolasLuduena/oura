@@ -42,6 +42,7 @@
 use std::thread;
 
 mod events;
+mod v8;
 mod v9;
 
 pub use events::{ContractEvent, EventType};
@@ -385,6 +386,7 @@ pub fn read(bytes: &[u8]) -> Result<Transaction, ReadError> {
 
     let read: fn(&[u8]) -> Result<Transaction, String> = match tag {
         tag if tag == v9::tag() => v9::read,
+        tag if tag == v8::tag() => v8::read,
         other => return Err(ReadError::UnsupportedVersion(other.to_string())),
     };
 
