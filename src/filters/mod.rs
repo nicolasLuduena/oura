@@ -34,6 +34,9 @@ pub enum Bootstrapper {
 
     #[cfg(feature = "midnight")]
     MidnightParseBlock(midnight::parse_block::Stage),
+
+    #[cfg(feature = "midnight")]
+    MidnightSplitBlock(midnight::split_block::Stage),
 }
 
 impl Bootstrapper {
@@ -53,6 +56,9 @@ impl Bootstrapper {
 
             #[cfg(feature = "midnight")]
             Bootstrapper::MidnightParseBlock(p) => &mut p.input,
+
+            #[cfg(feature = "midnight")]
+            Bootstrapper::MidnightSplitBlock(p) => &mut p.input,
         }
     }
 
@@ -72,6 +78,9 @@ impl Bootstrapper {
 
             #[cfg(feature = "midnight")]
             Bootstrapper::MidnightParseBlock(p) => &mut p.output,
+
+            #[cfg(feature = "midnight")]
+            Bootstrapper::MidnightSplitBlock(p) => &mut p.output,
         }
     }
 
@@ -91,6 +100,9 @@ impl Bootstrapper {
 
             #[cfg(feature = "midnight")]
             Bootstrapper::MidnightParseBlock(x) => gasket::runtime::spawn_stage(x, policy),
+
+            #[cfg(feature = "midnight")]
+            Bootstrapper::MidnightSplitBlock(x) => gasket::runtime::spawn_stage(x, policy),
         }
     }
 }
@@ -112,6 +124,9 @@ pub enum Config {
 
     #[cfg(feature = "midnight")]
     MidnightParseBlock(midnight::parse_block::Config),
+
+    #[cfg(feature = "midnight")]
+    MidnightSplitBlock(midnight::split_block::Config),
 }
 
 impl Config {
@@ -132,6 +147,11 @@ impl Config {
             #[cfg(feature = "midnight")]
             Config::MidnightParseBlock(c) => {
                 Ok(Bootstrapper::MidnightParseBlock(c.bootstrapper(ctx)?))
+            }
+
+            #[cfg(feature = "midnight")]
+            Config::MidnightSplitBlock(c) => {
+                Ok(Bootstrapper::MidnightSplitBlock(c.bootstrapper(ctx)?))
             }
         }
     }
