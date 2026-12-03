@@ -106,6 +106,14 @@ pub enum Record {
     #[cfg(feature = "midnight")]
     Midnight(midnight::Record),
 }
+
+#[cfg(feature = "midnight")]
+impl From<midnight::Record> for Record {
+    fn from(value: midnight::Record) -> Self {
+        Record::Midnight(value)
+    }
+}
+
 impl From<Record> for JsonValue {
     fn from(value: Record) -> Self {
         match value {
