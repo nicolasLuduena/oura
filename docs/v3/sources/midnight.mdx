@@ -1,0 +1,327 @@
+---
+title: Midnight JSON-RPC
+sidebar:
+  label: Midnight JSON-RPC
+  order: 7
+---
+
+The JSON-RPC source follows a [Midnight](https://midnight.network/) node. It connects to the
+node's JSON-RPC API over a **WebSocket**, subscribes to the node's new blocks, and sends each
+block down the pipeline as a raw Midnight block, with the block's
+[runtime events](#runtime-events). Ahead of the blocks it sends the runtime metadata they are
+read with: see [Runtime metadata](#runtime-metadata). When the node changes to
+another fork, the source sends a `reset`, as the Cardano sources do: see [Rollbacks](#rollbacks).
+
+:::caution[Requires a custom build]
+The source isn't in the default binary. Build Oura with the `midnight` feature — see
+[Install from source](/oura/v3/installation/from_source). The `midnight` feature is built and
+tested on Linux only.
+:::
+
+## Configuration
+
+The source reads a Midnight chain. Its `type` is `midnight-rpc`, and its `network` names the network the node is on:
+
+```toml title="daemon.toml"
+[source]
+type = "midnight-rpc"
+network = "preprod"
+url = "ws://127.0.0.1:9944"
+
+[intersect]
+type = "Tip"
+```
+
+- `type` (required): the literal value `midnight-rpc`.
+- `url` (required): the node's WebSocket URL, `ws://` or `wss://`. A Midnight node serves
+  its RPC API on port 9944 by default.
+
+`[source] network` is `mainnet`, `preprod`, `preview`, or `custom` with the network's
+`genesis_hash`, for a local development network or one Oura does not know. It has no default. The source checks that the node is on that network: see
+[Network check](#network-check) and [Midnight networks](/oura/v3/advanced/custom_network#midnight-networks).
+
+The `midnight-rpc` source is one of Oura's source types, alongside the Cardano sources.
+
+## Network check
+
+Each time it connects to the node, before anything else, the source asks the node for the hash
+of its genesis block (`chain_getBlockHash(0)`) and compares it with the genesis block of the
+network `[source] network` names. Oura has the genesis blocks of mainnet, preprod and preview built
+in, read from real nodes; [Midnight networks](/oura/v3/advanced/custom_network#midnight-networks)
+lists them and says where each was read.
+
+- **The node is on another network.** The source stops the pipeline at once, without retrying,
+  and sends nothing. The error says what is wrong and what to change. When the node is on
+  another public Midnight network, it names both networks:
+
+  ```
+  the Midnight node is not on the network `[source] network` names: the node is on Midnight preview, not
+  Midnight preprod. Point the midnight-rpc source at a Midnight preprod node, or set [source] network =
+  "preview" to follow this one
+  ```
+
+  When the node is on a network Oura does not know, it gives both genesis hashes, and the
+  `[source]` settings that would follow that network:
+
+  ```
+  the Midnight node is not on the network `[source] network` names: the node's genesis block is <node's
+  hash>, not <preprod's hash>, the genesis block of Midnight preprod. Point the midnight-rpc source
+  at a Midnight preprod node. A network Oura does not know needs [source] network = "custom" with
+  genesis_hash = "<node's hash>"
+  ```
+
+  Each error is one line in the log; it is wrapped here to fit.
+- **The node cannot answer yet**, because it is not up, does not answer the request, or has no
+  block at height 0, the source asks again, from a new connection, as often as the
+  [`[retries]` policy](/oura/v3/advanced/retry_policy) allows, then stops.
+
+The check runs again after a dropped connection, since the new connection may reach another
+node, as behind a load balancer. It costs one request per connection.
+
+## Where it starts
+
+`[intersect]` sets where the source starts. See
+[Intersect Options](/oura/v3/advanced/intersect_options) for the format.
+
+| `type` | the first block sent |
+|---|---|
+| `Tip` | the newest block the node has when the pipeline starts |
+| `Origin` | the genesis block, at height 0 |
+| `Point` | the block right after the one given |
+| `Breadcrumbs` | the block right after the highest of the points given that the node has |
+
+On Midnight, a point's number is the block **height**, and its hash is the block hash in hex,
+with or without `0x` in front. The block named by the point is not sent again: the first block
+sent is the next one.
+
+```toml title="daemon.toml"
+[intersect]
+type = "Point"
+value = [
+    3379900,
+    "643c732bf76f363ea2268357de53f36e547d08c8ee775f6ae30c9551e47c42d6",
+]
+```
+
+Before it sends anything, the source asks the node for its block at the point's height:
+
+- If the node has another block there, the point is not on the node's chain: it belongs to
+  another fork or another network. The source stops the pipeline with an error that names the
+  height, the hash given, the hash the node has, and whether the point came from `[intersect]`
+  or from a saved cursor.
+- If the node has no block at that height yet, it may still be syncing. The source asks again
+  as often as the [`[retries]` policy](/oura/v3/advanced/retry_policy) allows, then stops.
+
+With `Breadcrumbs`, the source checks the highest point first. If the node has another block at
+that height, the point is on a fork the node left, and the source tries the next highest point,
+and so on. It starts after the highest point the node has, and first sends a `reset` to it, so
+that a sink drops what it kept from after that point. If the node has none of the points, the
+source stops with the error above, naming the highest one.
+
+### Resuming after a restart
+
+With a [cursor](/oura/v3/advanced/stateful_cursor) that persists, such as `File` or `Redis`, a
+restart continues right after the newest block the cursor saved. Once the cursor has saved a
+block, `[intersect]` is not used, as with the Cardano sources. The saved blocks are checked like
+`Breadcrumbs`: when the node changed fork while Oura was stopped and no longer has the newest
+saved block, the source falls back to the newest saved block it still has, and sends a `reset`
+to it first. If the node has none of the saved blocks, the source stops and says so: remove or
+fix the cursor to start from `[intersect]` again.
+
+If the node has no block yet at the height of the newest saved block, or of the highest
+`Breadcrumbs` point, because it is still syncing or its chain is shorter, the source does not
+fall back to an older one: a shorter chain does not show that the node left that block. It asks
+again as often as the [`[retries]` policy](/oura/v3/advanced/retry_policy) allows, then stops.
+
+The cursor saves its position every `flush_interval` seconds, so after a restart the source may
+send again the blocks that came after the last save.
+
+With Midnight's [`MidnightSplitBlock`](/oura/v3/filters/midnight_split_block#with-a-cursor), only blocks
+that hold a transaction move the cursor, so a restart can resume far behind the head and needs an
+archive node.
+
+### Catching up
+
+When the start is far behind the node's head, the source reads the blocks in between forward by
+height and sends each one as soon as it has read it, so a long catch-up does not hold blocks in
+memory. Once it is close to the head, it follows the node's new heads.
+
+From there it sends every block in order. When the node announces a block several blocks past
+the last one sent, the source fetches the blocks in between first.
+
+Only the newest head the node announced counts. The node announces each new best block, so the
+heads that pile up while the source is busy, during a catch-up or while a slow sink holds it
+back, are replaced by the newest one, and the source reaches the blocks before it through its
+parents. A head of a fork the node has left since is never followed once a newer head has come.
+When the node no longer has the block of the head the source takes, as a pruning node does not
+keep the blocks of a fork it left, the source skips that head with a warning and waits for the
+next one.
+
+If the node is not up yet, or the connection drops, the source connects again, as often as the
+[`[retries]` policy](/oura/v3/advanced/retry_policy) allows. After a dropped connection it
+carries on from the last block it sent, so the blocks made while it was away are sent too.
+
+## Rollbacks
+
+The source follows the node's newest blocks, so it sees forks that the chain later abandons.
+When the node changes to another fork, the source sends a `reset` to the last block both forks
+share, and then the new fork's blocks, in order. This is what the Cardano sources do. A sink
+that keeps state drops whatever it kept for blocks after the reset point.
+
+To find the shared block, the source walks back from the new fork's block through its parents
+until it meets one of the blocks it sent. A new head can show a fork, and so can a block read
+while [catching up](#catching-up). A new head at or below the height already sent is a rollback
+too, when it is not the block the source sent at that height. A head the source has already sent
+changes nothing.
+
+Such a lower head can only be compared with a block the source remembers at its height. Right
+after a restart it remembers only the saved cursor points, with gaps between them, so a lower
+head at a height it remembers no block for is skipped with a warning. The rollback is picked up
+once the new fork grows past the last block sent: the source walks back from that head to a
+block it remembers, sends a `reset` to it, and sends the new fork's blocks from there.
+
+The source remembers the last 100 blocks it sent. When the fork leaves the chain before the
+oldest of them, the source cannot tell which blocks to take back: it stops the pipeline with an
+error that says so, and sends nothing from the new fork. After a restart it remembers only the
+blocks the cursor saved, or the start block, until it has sent more.
+
+### Not seeing rollbacks
+
+There is no setting to follow only final blocks. If your sink cannot take back what it wrote,
+add the [`RollbackBuffer`](/oura/v3/filters/rollback_buffer) filter with a `min_depth`. It holds
+each block back until `min_depth` more blocks have come after it, so a fork that takes back up to
+`min_depth` blocks is resolved in the buffer and the sink sees only the blocks of the final
+chain, each once and in order. A fork that takes back more blocks still reaches the sink as a
+`reset`.
+
+```toml title="daemon.toml"
+[[filters]]
+type = "RollbackBuffer"
+min_depth = 6
+```
+
+## Runtime metadata
+
+A Midnight block is SCALE-encoded, and can be read only with the **runtime metadata** of the
+runtime version that built it. The metadata changes only with a runtime upgrade. Only the source
+talks to the node, so it sends the metadata down the pipeline for the
+[`MidnightParseBlock`](/oura/v3/filters/midnight_parse_block) filter, which reads the blocks:
+
+- Each raw block carries its `runtime_version`. A Midnight header names it, in a digest log of
+  the `MNSV` engine. For a header that does not, such as the genesis block's, the source asks the
+  node for the runtime version in the state the block was built on.
+- The source sends the metadata as its own record before the first block it sends, before the
+  first block of each new runtime version, and before the first block after a `reset`. So each
+  time Oura starts, and after each runtime upgrade and rollback, the metadata comes before the
+  block that needs it. A lost connection to the node does not send it again: the pipeline still
+  has it.
+- The metadata record's point is the **block before** the first block that needs it, or
+  `origin` before the genesis block. The cursor has already saved that block, so a cursor that
+  saves the metadata's point still resumes from the block that needs it. A
+  [`RollbackBuffer`](/oura/v3/filters/rollback_buffer) holds the metadata with the block before,
+  and sends it on with that block, ahead of the next one.
+- The source fetches the metadata of each runtime version once, with `state_getMetadata` at the
+  state the block was built on, after checking with `state_getRuntimeVersion` that this state
+  holds the version the header names. It keeps each version's metadata while it runs, so a
+  rollback across a runtime upgrade sends the older metadata again without asking the node.
+
+The node must still have that state. A node that prunes old state keeps only its recent blocks'
+state, so to start far behind the head, or to catch up across an old runtime upgrade, use an
+archive node. When the node cannot give the metadata, the source asks again as often as the
+[`[retries]` policy](/oura/v3/advanced/retry_policy) allows, then stops with the node's error.
+
+**Without `MidnightParseBlock`, the metadata record reaches the sink.** That is on purpose: the raw
+blocks cannot be read without it, so a sink that keeps raw blocks keeps what it needs to read
+them. The record is large: the Midnight preprod runtime's metadata is about 118 KB, about 236 KB
+of hex in JSON. It comes once per start, runtime upgrade and rollback, not once per block. With
+`MidnightParseBlock` in the pipeline, the filter keeps the metadata and the sink never sees it.
+
+## Runtime events
+
+A runtime event is a fact the chain records while it runs a block, such as "transaction
+applied" or "contract called". The events are not inside the block's bytes: the chain keeps them
+in its state after the block, under the storage key of `System.Events`. So for each block it
+sends, the source also asks the node for that value, with `state_getStorage` at the block's
+hash, and sends it with the raw block, as SCALE bytes in hex under `events`. The
+[`MidnightParseBlock`](/oura/v3/filters/midnight_parse_block#runtime-events) filter reads them with the runtime
+metadata.
+
+- **A request per block for its events.** While catching up, the source asks for each block's
+  hash, the block and its events: three requests per block. Following new heads, it asks for
+  the block and its events. The events are read before anything about the block is
+  sent, so a block always goes out with its events.
+- **A block that recorded no events**, such as the genesis block, has no value under that key.
+  The source sends an empty list, `00`, which is how the runtime reads it too. Every extrinsic
+  records at least one event, so only a block without extrinsics records none:
+  [`MidnightParseBlock`](/oura/v3/filters/midnight_parse_block#how-it-reads-a-block) reports no events for a
+  block with extrinsics as missing, not as an empty list.
+- **The node must still have the block's state.** A node that prunes old state keeps only the
+  state of its recent blocks (a Substrate node keeps the last 256 by default), and rejects the
+  request for an older one.
+  The source does not send the block without its events: it asks again as often as the
+  [`[retries]` policy](/oura/v3/advanced/retry_policy) allows, then stops the pipeline with the
+  node's error. **To start more than a few hundred blocks behind the head, use an archive
+  node.**
+
+## What it checks
+
+The node must be on the network `[source]` names: see [Network check](#network-check).
+
+For each block, the source rebuilds the header from the node's answer and checks that it
+hashes to the block's hash, so the header and the chain of parents are verified. When it fills
+a gap through parents, each parent must be one block lower than its child. The extrinsics are
+not checked against the header's extrinsics root, nor the runtime events against its state root:
+they are trusted from the node, so connect to a node you trust.
+
+The metadata of a runtime version is read from the state the first block of that version was
+built on, and that state must hold the version the block's header names.
+
+When the node gives an answer the source cannot use, the source asks again on the same
+connection, as often as the [`[retries]` policy](/oura/v3/advanced/retry_policy) allows, and
+then stops the pipeline with the error. Such answers are a block that fails one of the checks
+above, a block, its runtime events or metadata the node cannot give although it knows the
+block's hash (a pruned node, for instance), and a request the node rejects. Asking again starts
+from the last block sent, so no block is skipped or sent twice. Only the block of a head the
+node announced is not asked for again: the node may have left that head's fork, and its next
+head leads on.
+
+## Output
+
+Each block becomes an `apply` event. Its point names the block by `height` and `hash`, and its
+record holds the runtime version that built the block, the block as the chain stores it, in
+hex under `hex`: the SCALE-encoded header, then the extrinsics; and the block's runtime events
+as SCALE bytes in hex under `events`. The metadata is an `apply` event too, with
+the metadata in hex under `metadata`. A rollback becomes a `reset` event, whose point names the
+block to go back to.
+
+```json
+{
+  "event": "apply",
+  "point": { "height": 3379898, "hash": "1e3783ce10e7ee77ed60ee9e6f04d2c369596de905f893dc8e01cdd696094011" },
+  "record": { "runtime_version": 2001100, "metadata": "6d6574610e2105000c1c73705f636f72…" }
+}
+{
+  "event": "apply",
+  "point": { "height": 3379899, "hash": "81e8780b1ce0b918795de74db31d92ff0416bb257066dd9febd43f83d697c354" },
+  "record": { "runtime_version": 2001100, "hex": "1e3783ce10e7ee77…", "events": "18000000000000000238422b…" }
+}
+```
+
+The [Data Dictionary](/oura/v3/reference/data_dictionary#midnight-records) describes each
+record. To read the blocks, add the [`MidnightParseBlock`](/oura/v3/filters/midnight_parse_block) filter.
+
+The Cardano filters (`ParseCbor`, `MidnightSelect`, `LegacyV1`) cannot read a Midnight block, so under
+`type = "midnight-rpc"` a file that names one does not load. Use
+[`MidnightParseBlock`](/oura/v3/filters/midnight_parse_block), Midnight's own
+[`MidnightSplitBlock`](/oura/v3/filters/midnight_split_block), which `type = "MidnightSplitBlock"` names under
+`type = "midnight-rpc"`, [`MidnightParseTransaction`](/oura/v3/filters/midnight_parse_transaction), the filters that do not look inside a record (`Noop`, `IntoJson`,
+`RollbackBuffer`, `WorkStats` and `WasmPlugin`), and any sink.
+
+For the filters that do not look inside a record, the metadata record is an `apply` event like
+any other. `RollbackBuffer` holds it with the block before, which keeps it ahead of the block
+that needs it. [`WorkStats`](/oura/v3/filters/work_stats) counts it as a block, and reads its
+point as any block's: its `max_block_slot` compares the block height, and a limit reached on
+the metadata record stops the pipeline before the block that follows. With
+`max_block_quantity = 1` and no `MidnightParseBlock` before it, the pipeline stops after the opening
+metadata record and the sink gets no block. Put `WorkStats` after `MidnightParseBlock`, which drops the
+metadata, so that it counts blocks only.

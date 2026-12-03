@@ -1,0 +1,64 @@
+# The network the node is on: "mainnet", "preprod", "preview" or "custom". The
+# source checks it at start and stops if the node is on another network. For a
+# local development network or one Oura does not know, use type = "custom" with
+# genesis_hash = "<the node's block hash at height 0>".
+[source]
+type = "midnight-rpc"
+network = "preprod"
+url = "ws://127.0.0.1:9944"
+
+# Start at the node's newest block. To start at the genesis block instead, use
+# type = "Origin". To start right after a given block, give its height and hash:
+#
+# type = "Point"
+# value = [3379900, "643c732bf76f363ea2268357de53f36e547d08c8ee775f6ae30c9551e47c42d6"]
+[intersect]
+type = "Tip"
+
+# The node can change fork. The source then sends a reset to the last block
+# both forks share, and the new fork's blocks. To keep away from the sink any
+# fork that takes back up to 6 blocks, hold each block until 6 more have come.
+# A fork that takes back 7 or more still reaches the sink as a reset.
+#
+# [[filters]]
+# type = "RollbackBuffer"
+# min_depth = 6
+
+# Read each raw block, with the runtime metadata the source sends ahead of it,
+# into its header fields and its extrinsics. The filter keeps the metadata and
+# does not pass it on. Remove it to print raw blocks, and the metadata, instead.
+[[filters]]
+type = "MidnightParseBlock"
+
+# To print each Midnight transaction rather than whole blocks, send each parsed
+# block's transactions on in its place, one event each, in block order. It
+# needs ParseBlock before it. Each carries the runtime events of its extrinsic.
+#
+# [[filters]]
+# type = "MidnightSplitBlock"
+
+# To read each transaction with the Midnight ledger, into its hash, the
+# contracts it calls, the coins it moves, what it offers towards its fees and
+# when it expires, and how its extrinsic's runtime events report it fared, add
+# ParseTransaction after SplitBlock. After each transaction it sends a record
+# for each event the transaction's contracts emit. It reads Ledger 8 and
+# Ledger 9 transactions; one it cannot read, such as one of another ledger
+# version, goes on with its bytes and the reason.
+#
+# [[filters]]
+# type = "MidnightParseTransaction"
+
+# To keep only what you care about, add Select after ParseTransaction. Each
+# list set narrows the selection, and its entries widen it: here, only the
+# SignBidirectionalEvent events this contract emits. Use contracts alone for
+# every transaction that acts on the contract and every event it emits, or
+# kinds = ["transaction"] alone for transactions only. Records it drops do not
+# move a cursor.
+#
+# [[filters]]
+# type = "MidnightSelect"
+# contracts = ["798e602d58ca65bae159464f43091bd790b3ef23f10abb49d962bc0efeb00c5e"]
+# events = ["SignBidirectionalEvent"]
+
+[sink]
+type = "Stdout"
