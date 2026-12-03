@@ -6,7 +6,9 @@
 
 mod block;
 mod bounds;
+pub mod ledger;
 mod metadata;
+pub mod outcome;
 
 /// The node's pallet for Midnight transactions, as its runtime metadata names
 /// it: its `send_mn_transaction` call carries one, and its events say how the
