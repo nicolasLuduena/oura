@@ -275,6 +275,31 @@ async fn a_short_fork_sends_the_transaction_and_event_once() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_select_keeps_only_the_one_event() {
+    let select = r#"
+[[filters]]
+type = "MidnightSelect"
+contracts = ["798e602d58ca65bae159464f43091bd790b3ef23f10abb49d962bc0efeb00c5e"]
+events = ["SignBidirectionalEvent"]
+"#;
+
+    let (lines, cursor) = run_pipeline(select).await;
+
+    assert_eq!(lines.len(), 1, "the sink wrote {lines:?}");
+    assert_eq!(lines[0]["record"]["name"], "SignBidirectionalEvent");
+    assert_eq!(
+        lines[0]["record"]["contract"],
+        "798e602d58ca65bae159464f43091bd790b3ef23f10abb49d962bc0efeb00c5e"
+    );
+
+    assert_eq!(
+        cursor.first().map(|(height, _)| *height),
+        Some(3379902),
+        "the cursor does not end on the fork block"
+    );
+}
+
 /// Runs the daemon on the pipeline with `extra` after its filters, against the
 /// node above, and collects the lines the sink wrote and the points the cursor
 /// saved, newest first.
