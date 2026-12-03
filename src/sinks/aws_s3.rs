@@ -2,7 +2,6 @@ use aws_config::BehaviorVersion;
 use aws_sdk_s3::{primitives::ByteStream, Client};
 use aws_types::region::Region;
 use gasket::framework::*;
-use pallas::network::miniprotocols::Point;
 use serde::Deserialize;
 
 use crate::framework::*;
@@ -47,13 +46,13 @@ impl gasket::framework::Worker<Stage> for Worker {
         .or_panic()?;
 
         let key = match &point {
-            Point::Specific(slot, hash) => Ok(format!(
+            Point::Origin => Err(Error::Config(String::from("Invalid chain point"))),
+            point => Ok(format!(
                 "{}{}.{}",
                 stage.config.prefix,
-                slot,
-                hex::encode(hash)
+                point.index(),
+                hex::encode(point.id())
             )),
-            Point::Origin => Err(Error::Config(String::from("Invalid chain point"))),
         }
         .or_panic()?;
 
@@ -62,14 +61,14 @@ impl gasket::framework::Worker<Stage> for Worker {
             .bucket(&stage.config.bucket)
             .key(key)
             .body(ByteStream::from(cbor))
-            .metadata("slot", point.slot_or_default().to_string())
+            .metadata("slot", point.index().to_string())
             .content_type("application/cbor")
             .send()
             .await
             .or_retry()?;
 
         stage.ops_count.inc(1);
-        stage.latest_block.set(point.slot_or_default() as i64);
+        stage.latest_block.set(point.index() as i64);
         stage.cursor.send(point.clone().into()).await.or_panic()?;
 
         Ok(())

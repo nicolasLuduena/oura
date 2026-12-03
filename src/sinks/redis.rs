@@ -59,12 +59,12 @@ impl gasket::framework::Worker<Stage> for Worker {
 
         let _: () = command
             .arg("*")
-            .arg(&[point.slot_or_default().to_string(), payload])
+            .arg(&[point.index().to_string(), payload])
             .query(&mut conn)
             .or_retry()?;
 
         stage.ops_count.inc(1);
-        stage.latest_block.set(point.slot_or_default() as i64);
+        stage.latest_block.set(point.index() as i64);
         stage.cursor.send(point.clone().into()).await.or_panic()?;
 
         Ok(())

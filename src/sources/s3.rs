@@ -44,11 +44,11 @@ impl gasket::framework::Worker<Stage> for Worker {
             .last()
             .cloned()
             .or_else(|| intersect.and_then(|p| p.last().cloned()))
-            .unwrap_or(pallas::network::miniprotocols::Point::Origin);
+            .unwrap_or(Point::Origin);
 
         let key = match point {
-            pallas::network::miniprotocols::Point::Origin => "origin".to_owned(),
-            pallas::network::miniprotocols::Point::Specific(slot, _) => format!("{slot}"),
+            Point::Origin => "origin".to_owned(),
+            Point::Specific(slot, _) => format!("{slot}"),
         };
 
         Ok(Self {
@@ -102,10 +102,7 @@ impl gasket::framework::Worker<Stage> for Worker {
                 .ok_or("S3 object is missing block hash")
                 .or_panic()?;
 
-            let point = pallas::network::miniprotocols::Point::Specific(
-                slot.parse().or_panic()?,
-                hex::decode(hash).or_panic()?,
-            );
+            let point = Point::Specific(slot.parse().or_panic()?, hex::decode(hash).or_panic()?);
 
             let body = object.body.collect().await.or_retry()?;
 
