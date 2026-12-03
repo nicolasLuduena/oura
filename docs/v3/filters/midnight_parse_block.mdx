@@ -1,0 +1,246 @@
+---
+title: Midnight Parse Block filter
+sidebar:
+  label: Midnight Parse Block
+  order: 9
+---
+
+The `MidnightParseBlock` filter reads the raw blocks of a [Midnight](https://midnight.network/) chain
+into parsed blocks: the header fields; for each extrinsic the pallet and call it names, the
+call's arguments, and whether it is signed; and the block's [runtime events](#runtime-events).
+The [Data Dictionary](/oura/v3/reference/data_dictionary#decoded-values) says how the arguments
+and the events' fields are written: among other things, integers of 64 bits or more are decimal
+text.
+Add it when you want to read Midnight blocks; leave it out when you want them raw.
+
+:::caution[Requires a custom build]
+The filter isn't in the default binary. Build Oura with the `midnight` feature — see
+[Install from source](/oura/v3/installation/from_source). The `midnight` feature is built and
+tested on Linux only.
+:::
+
+## Configuration
+
+`MidnightParseBlock` is a Midnight filter. It takes no options. Put it after the source:
+
+```toml title="daemon.toml"
+[source]
+type = "midnight-rpc"
+network = "preprod"
+url = "ws://127.0.0.1:9944"
+
+[intersect]
+type = "Tip"
+
+[[filters]]
+type = "MidnightParseBlock"
+
+[sink]
+type = "Stdout"
+```
+
+This filter takes no additional options.
+
+## How it reads a block
+
+A Midnight block is SCALE-encoded, and SCALE carries no field names or type tags. Its bytes can
+be read only with the **runtime metadata** of the runtime version that built the block, which
+lists every type the runtime uses. Reading through the metadata needs no code per runtime
+version, so a runtime upgrade does not need a new Oura.
+
+Only the source talks to the node, so the [Midnight JSON-RPC](/oura/v3/sources/midnight#runtime-metadata)
+source sends the metadata down the pipeline as its own record, ahead of the first block that
+needs it. Each raw block carries the runtime version that built it. The filter:
+
+- keeps the metadata of each runtime version it receives, and **does not pass the metadata
+  on**: the sink never sees it, so it does not fill your output with a large record after each
+  start, runtime upgrade or rollback;
+- reads each raw block, and the runtime events that come with it, with the metadata of the
+  block's runtime version, and sends on the parsed block at the raw block's point. An `undo` of
+  a raw block becomes an `undo` of the parsed block;
+- passes every other record and every `reset` through untouched.
+
+The filter must come after the source with no filter in between that drops the metadata. A raw
+block whose runtime version's metadata the filter has not received stops the pipeline with an
+error that names the block and the version. Metadata that cannot be read stops it too, and so
+does a block that cannot be read at all: bytes that are not a block, a header that is not the
+block its event names, or extrinsics that cannot be told apart. Each time Oura starts, the
+source sends the metadata again before the first block, so the filter starts with nothing and
+still has what it needs.
+
+**One extrinsic the filter cannot read does not stop the pipeline.** It stays in the parsed
+block, in its place, with its `index` and its bytes in `hex`, `null` for its `pallet`, `call`,
+`args` and `signed`, and an `error` that says why. The filter logs a warning that names the block
+and the extrinsic's index. Otherwise the same block would stop the pipeline again after each
+restart, until a new Oura could read it. The filter cannot read:
+
+- a **general** extrinsic (format 5, the kind with transaction extensions and no signature):
+  metadata versions 14 and 15 do not say which extensions each extension version has, so these
+  are not supported yet;
+- a value nested more than 256 levels deep, such as a call wrapping a call wrapping a call, far
+  past what any real extrinsic needs;
+- a list that says it holds more items than the extrinsic has bytes left;
+- bytes that would make more than 3 values per byte, plus 1024, where real extrinsics and
+  events make about one;
+- more than 1024 values that take no bytes at all, such as empty tuples, which an array can
+  repeat as often as the metadata says.
+
+These limits keep a node that sends bad bytes or bad metadata from crashing Oura: the
+decoder trusts the length in front of a list to size it, follows nested types on the stack, and
+takes about 100 bytes of memory for each value it reads.
+
+**Runtime events the filter cannot read do not stop the pipeline either.** The same limits
+apply to them. The events are a list of records with nothing to mark where one ends, so a record
+that cannot be read leaves the ones after it unreadable too. The filter then gives no events at
+all rather than the first few, which would look like the whole list: the parsed block keeps its
+header and extrinsics, has `null` for `events`, and says why under `events_error`. The filter
+logs a warning that names the block.
+
+Every extrinsic records at least one event, whether it went through or failed, so every block
+but the genesis block has events. When the node gives none for a block with extrinsics, the
+filter does not take that for "no events": the block has `null` for `events` and says so under
+`events_error`. A block without extrinsics, such as the genesis block, has `[]`.
+
+## Runtime events
+
+A runtime event is a fact the chain records while it runs a block, such as "extrinsic applied",
+"contract called" or "transaction applied". Every node computes the same events, so they are
+chain data like the block itself, and they are the only place that says whether a Midnight
+transaction was applied.
+
+Runtime events are not inside the block's bytes: they are in the chain's state after the block.
+The [Midnight JSON-RPC](/oura/v3/sources/midnight#runtime-events) source reads them along with
+each block and sends them with the raw block. The filter reads them with the same metadata as
+the block, so an event of a pallet Oura has never heard of, such as one a runtime upgrade adds,
+reads like any other.
+
+The parsed block lists the events under `events`, in the order the chain recorded them. Each
+event has:
+
+- `index`: its place among the block's events, from 0;
+- `phase`: when it happened, as Substrate names it: `ApplyExtrinsic` while an extrinsic was
+  applied, `Initialization` as the block started, or `Finalization` as it ended;
+- `extrinsic`: the `index` of the extrinsic it belongs to, or `null` for an event of the
+  `Initialization` or `Finalization` phase. The events of an extrinsic are those whose
+  `extrinsic` is its `index`;
+- `pallet` and `event`: the pallet that recorded it and the event's name, such as `Midnight`
+  and `TxApplied`;
+- `fields`: the event's fields, read with the runtime metadata. Like an extrinsic's `args`, they
+  are always an object: named fields by their names, unnamed ones by their place from `"0"`. See
+  [Decoded values](/oura/v3/reference/data_dictionary#decoded-values);
+- `topics`: the topics the runtime indexed the event by, in hex. Most events have none.
+
+Events stay inside the parsed block. They do not come out as records of their own, and filters
+that select records do not look at them.
+
+### Other filters before `MidnightParseBlock`
+
+The metadata record is an `apply` event like any other for the filters that read any chain.
+[`RollbackBuffer`](/oura/v3/filters/rollback_buffer) holds it with the block before, and sends
+it on in order, which is what `MidnightParseBlock` needs. [`WorkStats`](/oura/v3/filters/work_stats)
+counts it as a block, though: with `max_block_quantity = 1` before `MidnightParseBlock`, the pipeline
+stops after the opening metadata record and no block gets through. Put `WorkStats` **after**
+`MidnightParseBlock`, where the metadata is gone and each event is a block.
+
+## Output
+
+The parsed block keeps the raw block's point. Its record has the header fields, the extrinsics
+in block order, and the runtime events in the order the chain recorded them:
+
+```json
+{
+  "event": "apply",
+  "point": { "height": 3379902, "hash": "700cf887f05e049f2a9ea70a9ac9db6188c3a3598384c67127f45cc48d15a414" },
+  "record": {
+    "header": {
+      "height": 3379902,
+      "hash": "700cf887f05e049f2a9ea70a9ac9db6188c3a3598384c67127f45cc48d15a414",
+      "parent_hash": "23413f57d5cd7fe9d6694901f3420ea60a1d062e7a0b7056abdd0cc3c71e9a15",
+      "state_root": "75af5c4a040769291d800cf943ddeca5c6f30bf32ca8bf6bc712869c12d08b05",
+      "extrinsics_root": "b1685348db4e2d44e6344309f61adac51aba2a621584e52e746f6f089c9ec23f",
+      "runtime_version": 2001100
+    },
+    "extrinsics": [
+      {
+        "index": 0,
+        "pallet": "Timestamp",
+        "call": "set",
+        "args": { "now": "1794420840000" },
+        "signed": false,
+        "hex": "280501000b4016d1cba101"
+      },
+      {
+        "index": 3,
+        "pallet": "Midnight",
+        "call": "send_mn_transaction",
+        "args": { "midnight_tx": "6d69646e696768743a7472616e73616374696f6e5b7631325d…" },
+        "signed": false,
+        "hex": "bdc4040500a9c46d69646e696768743a7472616e73616374696f6e5b7631325d…"
+      }
+    ],
+    "events": [
+      {
+        "index": 0,
+        "phase": "ApplyExtrinsic",
+        "extrinsic": 0,
+        "pallet": "System",
+        "event": "ExtrinsicSuccess",
+        "fields": {
+          "dispatch_info": {
+            "class": "Mandatory",
+            "pays_fee": "Yes",
+            "weight": { "proof_size": "1493", "ref_time": "181440000" }
+          }
+        },
+        "topics": []
+      },
+      {
+        "index": 5,
+        "phase": "ApplyExtrinsic",
+        "extrinsic": 3,
+        "pallet": "Midnight",
+        "event": "TxApplied",
+        "fields": { "0": { "tx_hash": "48ed7dc287694fc23c78ab54ecbbb21a6ccc837275ab9395ebbfe1f0aa300a45" } },
+        "topics": []
+      }
+    ]
+  }
+}
+```
+
+Only some of the extrinsics and events are shown.
+
+The header shows the fields above. Its digest logs, among them the consensus slot and the
+log that names the runtime version, are not shown, other than as `runtime_version`.
+
+An extrinsic the filter could not read comes out like this:
+
+```json
+{
+  "index": 3,
+  "pallet": null,
+  "call": null,
+  "args": null,
+  "signed": null,
+  "hex": "3005050013ffffffffffffff0f",
+  "error": "cannot read an extrinsic's call: a list says it holds 1152921504606846975 items, but only 0 bytes are left"
+}
+```
+
+A block whose runtime events the filter could not read has `null` for `events`, and says why:
+
+```json
+{
+  "header": { … },
+  "extrinsics": [ … ],
+  "events": null,
+  "events_error": "cannot read the runtime events: a list says it holds 1152921504606846975 items, but only 0 bytes are left"
+}
+```
+
+The [Data Dictionary](/oura/v3/reference/data_dictionary#midnight-records) describes each
+field. A Midnight transaction is the `midnight_tx` argument of a
+`Midnight.send_mn_transaction` extrinsic, as bytes in hex; this filter does not read inside it.
+To get each transaction as its own record, add Midnight's
+[`MidnightSplitBlock`](/oura/v3/filters/midnight_split_block) after this filter, and
+[`MidnightParseTransaction`](/oura/v3/filters/midnight_parse_transaction) after that to read them.

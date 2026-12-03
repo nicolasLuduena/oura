@@ -241,7 +241,7 @@ fn read_out(path: &std::path::Path) -> Vec<Value> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_short_fork_is_absorbed_and_the_cursor_ends_on_the_fork_block() {
+async fn a_short_fork_sends_the_transaction_and_event_once() {
     let _ = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::WARN)
         .try_init();
@@ -302,6 +302,12 @@ min_depth = 2
 [[filters]]
 type = "MidnightParseBlock"
 
+[[filters]]
+type = "MidnightSplitBlock"
+
+[[filters]]
+type = "MidnightParseTransaction"
+
 [sink]
 type = "FileRotate"
 output_path = "{out}"
@@ -350,14 +356,26 @@ flush_interval = 1
     };
 
     let lines = read_out(&out);
-    assert!(
-        lines.iter().any(|line| {
-            line["event"] == "apply"
-                && line["record"]["header"]["height"] == 3379902
-                && line["record"]["header"]["hash"] == fork_hash
-        }),
-        "the fork block did not reach the sink: {lines:?}"
+
+    let transaction = lines
+        .iter()
+        .find(|line| {
+            line["record"]["hash"]
+                == "48ed7dc287694fc23c78ab54ecbbb21a6ccc837275ab9395ebbfe1f0aa300a45"
+        })
+        .expect("the transaction did not reach the sink");
+    assert_eq!(transaction["record"]["status"], "applied");
+
+    let event = lines
+        .iter()
+        .find(|line| line["record"]["name"] == "SignBidirectionalEvent")
+        .expect("the contract event did not reach the sink");
+    assert_eq!(
+        event["record"]["contract"],
+        "798e602d58ca65bae159464f43091bd790b3ef23f10abb49d962bc0efeb00c5e"
     );
+
+    assert_eq!(lines.len(), 2, "the sink wrote {lines:?}");
     assert!(
         lines.iter().all(|line| line["event"] != "reset"),
         "the short fork reached the sink as a reset: {lines:?}"
@@ -380,4 +398,12 @@ flush_interval = 1
         .await
         .unwrap();
     server.abort();
+}
+
+#[test]
+fn the_midnight_example_config_loads() {
+    let path =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/midnight/daemon.toml");
+
+    oura::daemon::ConfigRoot::new(&Some(path)).unwrap();
 }
