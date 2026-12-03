@@ -1,0 +1,30 @@
+//! Reads Midnight blocks with the runtime metadata that built them.
+//!
+//! This is the chain-specific core, not the pipeline. It knows the shape of a
+//! block, how to read its extrinsics and runtime events with the runtime
+//! metadata, and nothing about Oura's stages or records.
+
+mod block;
+mod bounds;
+mod metadata;
+
+pub use block::{parse_hash, Block, BlockRef, Hash, Header};
+pub use metadata::{Call, Event, Extrinsic, Metadata, Phase};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("connection to the node failed: {0}")]
+    Connection(String),
+
+    #[error("the node rejected `{method}`: {message}")]
+    Rejected { method: String, message: String },
+
+    #[error("unexpected answer from the node: {0}")]
+    Shape(String),
+}
+
+/// Bytes that cannot be read as what they should be: a block, an extrinsic or
+/// the runtime metadata.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct DecodeError(pub String);
