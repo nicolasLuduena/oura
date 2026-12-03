@@ -141,3 +141,95 @@ pub async fn run_stage_live(
         _input: input,
     }
 }
+
+/// The Midnight preprod fixtures in `tests/midnight/`: real blocks and the
+/// metadata of the runtime that built them.
+#[cfg(feature = "midnight")]
+pub mod midnight {
+    use oura::filters;
+    use oura::framework::midnight::{RawBlock, RuntimeMetadata};
+    use oura::framework::*;
+    use serde_json::Value;
+
+    /// The runtime version that built the fixture blocks.
+    pub const PREPROD_VERSION: u32 = 2001100;
+
+    /// The chain settings of Midnight preprod, the network of the fixture
+    /// blocks.
+    /// The filter tests do not read the chain from the context; the source
+    /// config carries the network. A Cardano default is enough here.
+    pub const PREPROD: Chain = Chain::Cardano(cardano::ChainConfig::Mainnet);
+
+    /// The settings of Midnight's `ParseBlock` filter.
+    pub fn parse_block() -> filters::Config {
+        filters::Config::MidnightParseBlock(Default::default())
+    }
+
+    /// Bytes from hex, with or without `0x`.
+    pub fn unhex(text: &str) -> Vec<u8> {
+        hex::decode(text.trim().trim_start_matches("0x")).unwrap()
+    }
+
+    /// The fixture blocks. Each one has its `height`, its `hash`, the node's
+    /// answer to `chain_getBlock` for it, the block as the chain stores it
+    /// under `raw`, and its runtime events under `events`: the node's answer
+    /// to `state_getStorage` for `System.Events` in the block's state.
+    pub fn preprod_blocks() -> Vec<Value> {
+        serde_json::from_str(include_str!("../midnight/preprod_blocks.json")).unwrap()
+    }
+
+    /// The fixture block at `height`.
+    pub fn preprod_block(height: u64) -> Value {
+        preprod_blocks()
+            .into_iter()
+            .find(|block| block["height"] == height)
+            .unwrap()
+    }
+
+    /// The metadata of the runtime version that built the fixture blocks.
+    pub fn preprod_metadata() -> Vec<u8> {
+        unhex(include_str!("../midnight/preprod_metadata.hex"))
+    }
+
+    /// The fixture block at `height`, as a point.
+    pub fn point(height: u64) -> Point {
+        Point::Specific(
+            height,
+            unhex(preprod_block(height)["hash"].as_str().unwrap()),
+        )
+    }
+
+    /// The runtime events of the fixture block at `height`, as SCALE bytes.
+    pub fn preprod_events(height: u64) -> Vec<u8> {
+        unhex(preprod_block(height)["events"].as_str().unwrap())
+    }
+
+    /// The fixture block at `height` as a raw block record, with its runtime
+    /// events, said to be built by `runtime_version`.
+    pub fn raw_block(height: u64, runtime_version: u32) -> midnight::Record {
+        raw_block_with_events(height, runtime_version, preprod_events(height))
+    }
+
+    /// The fixture block at `height` as a raw block record, said to be built
+    /// by `runtime_version`, with `events` for its runtime events.
+    pub fn raw_block_with_events(
+        height: u64,
+        runtime_version: u32,
+        events: Vec<u8>,
+    ) -> midnight::Record {
+        midnight::Record::RawBlock(RawBlock {
+            runtime_version,
+            bytes: unhex(preprod_block(height)["raw"].as_str().unwrap()),
+            events,
+        })
+    }
+
+    /// The fixture metadata as a metadata record, said to be of
+    /// `runtime_version`.
+    pub fn metadata(runtime_version: u32) -> midnight::Record {
+        midnight::Record::Metadata(RuntimeMetadata {
+            runtime_version,
+            bytes: preprod_metadata(),
+        })
+    }
+}
