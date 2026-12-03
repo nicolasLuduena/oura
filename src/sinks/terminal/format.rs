@@ -2,8 +2,6 @@ use std::fmt::{Display, Write};
 
 use crossterm::style::{Attribute, Color, Stylize};
 use pallas::ledger::traverse as trv;
-#[cfg(feature = "midnight")]
-use serde_json::Value as JsonValue;
 use tracing::error;
 use unicode_truncate::UnicodeTruncateStr;
 
@@ -32,10 +30,14 @@ impl LogLine {
     }
 
     pub fn handle(
+        point: &Point,
         record: &Record,
         max_width: Option<usize>,
         adahandle_policy: &Option<String>,
     ) -> LogLine {
+        #[cfg(not(feature = "midnight"))]
+        let _ = point;
+
         match record {
             Record::Cardano(record) => match record {
                 cardano::Record::OuraV1Event(evt) => LogLine::handle_legacy_v1(
@@ -177,12 +179,7 @@ impl LogLine {
                 }
             },
             #[cfg(feature = "midnight")]
-            Record::Midnight(record) => {
-                let mut log = LogLine::new("RECORD", Color::Magenta);
-                log.max_width = max_width;
-                log.content = JsonValue::from(record.clone()).to_string();
-                log
-            }
+            Record::Midnight(record) => LogLine::handle_midnight(point, record, max_width),
             Record::GenericJson(_json) => {
                 todo!("GenericJson not implemented yet")
             }
@@ -221,6 +218,112 @@ impl LogLine {
             tx_idx: source.context.tx_idx,
             block_num: source.context.block_number,
         }
+    }
+
+    #[cfg(feature = "midnight")]
+    fn handle_midnight(
+        point: &Point,
+        source: &midnight::Record,
+        max_width: Option<usize>,
+    ) -> LogLine {
+        let mut log = match source {
+            midnight::Record::RawBlock(block) => {
+                let mut log = LogLine::new("BLOCK", Color::Magenta);
+                log.max_width = max_width;
+                log.content = format!(
+                    "raw Midnight block, {} bytes, runtime version {}",
+                    block.bytes.len(),
+                    block.runtime_version
+                );
+
+                log
+            }
+            midnight::Record::Metadata(metadata) => {
+                let mut log = LogLine::new("METADATA", Color::DarkMagenta);
+                log.max_width = max_width;
+                log.content = format!(
+                    "Midnight runtime version {}, {} bytes",
+                    metadata.runtime_version,
+                    metadata.bytes.len()
+                );
+
+                log
+            }
+            midnight::Record::ParsedBlock(block) => {
+                let mut log = LogLine::new("BLOCK", Color::Magenta);
+                log.max_width = max_width;
+                log.content = format!(
+                    "hash: {}, {} extrinsics",
+                    hex::encode(block.header.hash),
+                    block.extrinsics.len()
+                );
+
+                log
+            }
+            midnight::Record::RawTransaction(tx) => {
+                let mut log = LogLine::new("TX", Color::DarkBlue);
+                log.max_width = max_width;
+                log.content = format!(
+                    "raw Midnight transaction, extrinsic {}, {} bytes",
+                    tx.extrinsic,
+                    tx.bytes.len()
+                );
+
+                log
+            }
+            midnight::Record::Transaction(tx) => {
+                let mut log = LogLine::new("TX", Color::DarkBlue);
+                log.max_width = max_width;
+                log.content = match &tx.details {
+                    Ok(details) => format!(
+                        "hash: {}, extrinsic {}, {} contract actions",
+                        hex::encode(details.hash),
+                        tx.extrinsic,
+                        details.contract_actions.len()
+                    ),
+                    Err(error) => format!(
+                        "unread Midnight transaction, extrinsic {}: {error}",
+                        tx.extrinsic
+                    ),
+                };
+
+                log
+            }
+            midnight::Record::ContractEvent(record) => {
+                let event = record.event();
+                let action = record.action();
+                let mut log = LogLine::new("EVENT", Color::DarkCyan);
+                log.max_width = max_width;
+                let named = |label: &str, name: Option<&str>| {
+                    name.map(|name| format!(", {label} {name}"))
+                        .unwrap_or_default()
+                };
+                log.content = format!(
+                    "{}{}, contract: {}{}, transaction: {}",
+                    event.event_type.name(),
+                    named("name", event.name()),
+                    action
+                        .map(|action| hex::encode(action.contract))
+                        .unwrap_or_default(),
+                    named(
+                        "entry point",
+                        action.and_then(|action| action.entry_point.as_deref())
+                    ),
+                    hex::encode(record.transaction().hash),
+                );
+
+                log
+            }
+        };
+
+        log.block_num = match (source, point) {
+            (midnight::Record::ParsedBlock(block), _) => Some(block.header.height),
+            (_, Point::Specific(height, _)) => Some(*height),
+            (_, Point::Origin) => None,
+        };
+        log.content = escape_control(&log.content);
+
+        log
     }
 
     fn handle_legacy_v1(
@@ -522,6 +625,16 @@ impl LogLine {
             ),
         }
     }
+}
+
+#[cfg(feature = "midnight")]
+fn escape_control(text: &str) -> String {
+    text.chars()
+        .map(|c| match c.is_control() {
+            true => c.escape_unicode().to_string(),
+            false => c.to_string(),
+        })
+        .collect()
 }
 
 impl Display for LogLine {
