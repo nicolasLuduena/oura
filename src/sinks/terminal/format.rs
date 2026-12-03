@@ -2,6 +2,8 @@ use std::fmt::{Display, Write};
 
 use crossterm::style::{Attribute, Color, Stylize};
 use pallas::ledger::traverse as trv;
+#[cfg(feature = "midnight")]
+use serde_json::Value as JsonValue;
 use tracing::error;
 use unicode_truncate::UnicodeTruncateStr;
 
@@ -174,6 +176,13 @@ impl LogLine {
                     log
                 }
             },
+            #[cfg(feature = "midnight")]
+            Record::Midnight(record) => {
+                let mut log = LogLine::new("RECORD", Color::Magenta);
+                log.max_width = max_width;
+                log.content = JsonValue::from(record.clone()).to_string();
+                log
+            }
             Record::GenericJson(_json) => {
                 todo!("GenericJson not implemented yet")
             }
