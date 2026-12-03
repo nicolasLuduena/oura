@@ -2,8 +2,6 @@ use std::fmt::{Display, Write};
 
 use crossterm::style::{Attribute, Color, Stylize};
 use pallas::ledger::traverse as trv;
-#[cfg(feature = "midnight")]
-use serde_json::Value as JsonValue;
 use tracing::error;
 use unicode_truncate::UnicodeTruncateStr;
 
@@ -32,10 +30,14 @@ impl LogLine {
     }
 
     pub fn handle(
+        point: &Point,
         record: &Record,
         max_width: Option<usize>,
         adahandle_policy: &Option<String>,
     ) -> LogLine {
+        #[cfg(not(feature = "midnight"))]
+        let _ = point;
+
         match record {
             Record::Cardano(record) => match record {
                 cardano::Record::OuraV1Event(evt) => LogLine::handle_legacy_v1(
@@ -177,12 +179,7 @@ impl LogLine {
                 }
             },
             #[cfg(feature = "midnight")]
-            Record::Midnight(record) => {
-                let mut log = LogLine::new("RECORD", Color::Magenta);
-                log.max_width = max_width;
-                log.content = JsonValue::from(record.clone()).to_string();
-                log
-            }
+            Record::Midnight(record) => LogLine::handle_midnight(point, record, max_width),
             Record::GenericJson(_json) => {
                 todo!("GenericJson not implemented yet")
             }
@@ -221,6 +218,155 @@ impl LogLine {
             tx_idx: source.context.tx_idx,
             block_num: source.context.block_number,
         }
+    }
+
+    #[cfg(feature = "midnight")]
+    fn handle_midnight(
+        point: &Point,
+        source: &midnight::Record,
+        max_width: Option<usize>,
+    ) -> LogLine {
+        let mut log = match source {
+            midnight::Record::RawBlock(block) => {
+                let mut log = LogLine::new("BLOCK", Color::Magenta);
+                log.max_width = max_width;
+                log.content = format!(
+                    "raw Midnight block, {} bytes, runtime version {}",
+                    block.bytes.len(),
+                    block.runtime_version
+                );
+
+                log
+            }
+            midnight::Record::Metadata(metadata) => {
+                let mut log = LogLine::new("METADATA", Color::DarkMagenta);
+                log.max_width = max_width;
+                log.content = format!(
+                    "Midnight runtime version {}, {} bytes",
+                    metadata.runtime_version,
+                    metadata.bytes.len()
+                );
+
+                log
+            }
+            midnight::Record::ParsedBlock(block) => {
+                let mut log = LogLine::new("BLOCK", Color::Magenta);
+                log.max_width = max_width;
+                log.content = format!(
+                    "hash: {}, {} extrinsics",
+                    hex::encode(block.header.hash),
+                    block.extrinsics.len()
+                );
+
+                log
+            }
+            midnight::Record::RawTransaction(tx) => {
+                let mut log = LogLine::new("TX", Color::DarkBlue);
+                log.max_width = max_width;
+                log.content = format!(
+                    "raw Midnight transaction, extrinsic {}, {} bytes",
+                    tx.extrinsic,
+                    tx.bytes.len()
+                );
+
+                log
+            }
+            midnight::Record::Transaction(tx) => {
+                let mut log = LogLine::new("TX", Color::DarkBlue);
+                log.max_width = max_width;
+                log.content = match &tx.details {
+                    Ok(details) => format!(
+                        "hash: {}, extrinsic {}, {} contract actions",
+                        hex::encode(details.hash),
+                        tx.extrinsic,
+                        details.contract_actions.len()
+                    ),
+                    Err(error) => format!(
+                        "unread Midnight transaction, extrinsic {}: {error}",
+                        tx.extrinsic
+                    ),
+                };
+
+                log
+            }
+            midnight::Record::SystemTransaction(tx) => {
+                let mut log = LogLine::new("TX", Color::DarkBlue);
+                log.max_width = max_width;
+                log.content = match &tx.details {
+                    Ok(details) => format!(
+                        "system transaction {}, ledger {}, extrinsic {}",
+                        details.variant, details.ledger_version, tx.extrinsic
+                    ),
+                    Err(error) => format!(
+                        "unread Midnight system transaction, extrinsic {}: {error}",
+                        tx.extrinsic
+                    ),
+                };
+
+                log
+            }
+            midnight::Record::ContractEvent(record) => {
+                let event = record.event();
+                let action = record.action();
+
+                // Whether the event took effect, and in which part of its
+                // call: an event a reverted transaction logged reads like one
+                // that happened unless the line says so.
+                let part = match event.part {
+                    crate::midnight::ledger::Part::Guaranteed => "guaranteed",
+                    crate::midnight::ledger::Part::Fallible => "fallible",
+                };
+                let applied = match record.applied() {
+                    Some(true) => "applied",
+                    Some(false) => "reverted",
+                    None => "unknown",
+                };
+
+                let mut log = LogLine::new("EVENT", Color::DarkCyan);
+                log.max_width = max_width;
+                let named = |label: &str, name: Option<&str>| {
+                    name.map(|name| format!(", {label} {name}"))
+                        .unwrap_or_default()
+                };
+                log.content = format!(
+                    "{}{}, {part}, {applied}, contract: {}{}, data: {}, transaction: {}",
+                    event.event_type.name(),
+                    named("name", event.name()),
+                    action
+                        .map(|action| hex::encode(action.contract))
+                        .unwrap_or_default(),
+                    named(
+                        "entry point",
+                        action.and_then(|action| action.entry_point.as_deref())
+                    ),
+                    hex::encode(&event.data),
+                    hex::encode(record.transaction().hash),
+                );
+
+                log
+            }
+        };
+
+        // The transaction column, which LegacyV1 records fill from their
+        // context: a Midnight record names the extrinsic that carries it.
+        log.tx_idx = match source {
+            midnight::Record::RawTransaction(tx) => Some(tx.extrinsic as usize),
+            midnight::Record::SystemTransaction(tx) => Some(tx.extrinsic as usize),
+            midnight::Record::Transaction(tx) => Some(tx.extrinsic as usize),
+            midnight::Record::ContractEvent(event) => Some(event.extrinsic as usize),
+            midnight::Record::RawBlock(_)
+            | midnight::Record::Metadata(_)
+            | midnight::Record::ParsedBlock(_) => log.tx_idx,
+        };
+
+        log.block_num = match (source, point) {
+            (midnight::Record::ParsedBlock(block), _) => Some(block.header.height),
+            (_, Point::Specific(height, _)) => Some(*height),
+            (_, Point::Origin) => None,
+        };
+        log.content = escape_control(&log.content);
+
+        log
     }
 
     fn handle_legacy_v1(
@@ -524,6 +670,34 @@ impl LogLine {
     }
 }
 
+#[cfg(feature = "midnight")]
+fn escape_control(text: &str) -> String {
+    text.chars()
+        .map(|c| match c.is_control() || reorders_a_terminal(c) {
+            true => c.escape_unicode().to_string(),
+            false => c.to_string(),
+        })
+        .collect()
+}
+
+/// The characters that reorder or hide what follows on a terminal, so that a
+/// contract's log cannot make a line read as something else: the bidi
+/// controls, the zero-width and joiner characters, and the line and
+/// paragraph separators. Letters from right-to-left scripts are left alone:
+/// they are text, not control.
+fn reorders_a_terminal(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{FEFF}'
+    )
+}
+
 impl Display for LogLine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         format!(
@@ -567,5 +741,126 @@ impl Display for LogLine {
 
         f.write_str("\n")?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    /// The real Ledger 9 transaction of preprod block 3379902, as extrinsic 3
+    /// of the block holds it.
+    fn preprod_transaction() -> Vec<u8> {
+        let blocks: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../../../tests/midnight/preprod_blocks.json"))
+                .unwrap();
+
+        let extrinsic = hex::decode(
+            blocks
+                .iter()
+                .find(|block| block["height"] == 3379902)
+                .unwrap()["chain_getBlock"]["block"]["extrinsics"][3]
+                .as_str()
+                .unwrap()
+                .trim_start_matches("0x"),
+        )
+        .unwrap();
+
+        let tag = b"midnight:transaction[";
+        let start = extrinsic
+            .windows(tag.len())
+            .position(|window| window == tag)
+            .unwrap();
+
+        extrinsic[start..].to_vec()
+    }
+
+    fn contract_event(applied: Option<bool>) -> midnight::Record {
+        let bytes = preprod_transaction();
+        let details = Arc::new(crate::midnight::ledger::read(&bytes).unwrap());
+        let hash = details.hash;
+
+        let transaction = midnight::Transaction {
+            extrinsic: 3,
+            block_time: Some(1_794_420_840_000),
+            details: Ok(details),
+            bytes,
+            outcome: crate::midnight::outcome::Outcome {
+                status: crate::midnight::outcome::Status::Applied,
+                reported_hash: Some(hash),
+                contract_actions: vec![Some(true), Some(true)],
+                unshielded_inputs: vec![],
+                unshielded_outputs: vec![],
+                shielded_offers: vec![],
+                contract_events: vec![applied],
+            },
+        };
+
+        let mut events = transaction.contract_events();
+        assert_eq!(events.len(), 1, "the fixture transaction logs one event");
+
+        midnight::Record::ContractEvent(events.remove(0))
+    }
+
+    #[test]
+    fn a_contract_event_says_whether_it_took_effect() {
+        let point = Point::Specific(3379902, vec![0; 32]);
+
+        let applied = LogLine::handle_midnight(&point, &contract_event(Some(true)), None);
+        assert!(
+            applied.content.contains("guaranteed"),
+            "{}",
+            applied.content
+        );
+        assert!(applied.content.contains("applied"), "{}", applied.content);
+        assert!(!applied.content.contains("reverted"), "{}", applied.content);
+
+        let reverted = LogLine::handle_midnight(&point, &contract_event(Some(false)), None);
+        assert!(
+            reverted.content.contains("reverted"),
+            "a reverted transaction's event reads like one that happened: {}",
+            reverted.content
+        );
+    }
+
+    #[test]
+    fn a_contract_event_carries_its_name_data_and_transaction() {
+        let point = Point::Specific(3379902, vec![0; 32]);
+        let log = LogLine::handle_midnight(&point, &contract_event(Some(true)), None);
+
+        assert!(
+            log.content.contains("SignBidirectionalEvent"),
+            "{}",
+            log.content
+        );
+        // The event's data, which starts with its 32-byte name.
+        assert!(
+            log.content
+                .contains("5369676e4269646972656374696f6e616c4576656e74"),
+            "{}",
+            log.content
+        );
+        assert!(log.content.contains("48ed7dc2"), "{}", log.content);
+    }
+    #[test]
+    fn a_contract_event_fills_the_transaction_column() {
+        let point = Point::Specific(3379902, vec![0; 32]);
+        let log = LogLine::handle_midnight(&point, &contract_event(Some(true)), None);
+
+        assert_eq!(log.tx_idx, Some(3));
+        assert_eq!(log.block_num, Some(3379902));
+    }
+
+    #[test]
+    fn text_that_would_reorder_the_terminal_is_escaped() {
+        // A contract's log can hold a bidi override or a zero-width joiner;
+        // printed as they are, they make the line read as something else.
+        let escaped = escape_control("ab\u{202E}cd\u{200B}ef");
+
+        assert!(escaped.contains("\\u{202e}"), "{escaped}");
+        assert!(escaped.contains("\\u{200b}"), "{escaped}");
+        assert!(!escaped.contains('\u{202E}'), "{escaped}");
     }
 }
