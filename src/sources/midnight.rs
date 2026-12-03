@@ -1,0 +1,1041 @@
+//! Follows a Midnight node through its JSON-RPC API.
+//!
+//! On each connection, before anything else, the source checks that the node
+//! is on the network `[source] network` names, by the hash of its genesis
+//! block, and stops at once when it is not.
+//!
+//! The source subscribes to the node's new heads and sends each block down
+//! the pipeline as a raw block, in block order. It starts where `[intersect]`
+//! says: at the node's current head, at the genesis block, or right after a
+//! given block. When the node changes to another fork, the source sends a
+//! reset to the last block both forks share, then the new fork's blocks.
+//!
+//! A raw block can be read only with the metadata of the runtime version that
+//! built it, and only the source talks to the node. So each raw block carries
+//! its runtime version, and its runtime events, which are in the chain's
+//! state rather than in the block, and the source sends the metadata as its
+//! own record, at the point of the block before, ahead of the first block
+//! that needs it: the first block sent, the first block of each new version,
+//! and the first block after a reset. The source fetches each version's
+//! metadata once and keeps it.
+
+use std::collections::HashMap;
+
+use gasket::framework::*;
+use serde::Deserialize;
+use tracing::{debug, error, info, warn};
+
+use crate::framework::*;
+use crate::midnight::{
+    self as node, Block, BlockRef, Client, Error as NodeError, Found, Hash, Header, Network, Place,
+    RejoinError, StartOnNode, Trail, WrongNetwork,
+};
+
+/// Where the source starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Position {
+    /// The node's head, when it announces one.
+    Tip,
+    /// The genesis block, at height 0.
+    Origin,
+    /// The block right after this one.
+    After(BlockRef),
+}
+
+/// Where the start position was read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartFrom {
+    /// The blocks the cursor saved.
+    SavedCursor,
+    /// `[intersect]`, since the cursor saved no block.
+    Intersect,
+}
+
+#[derive(Stage)]
+#[stage(name = "source", unit = "Header", worker = "Worker")]
+pub struct Stage {
+    config: Config,
+
+    /// The network `[source] network` names, which the node must be on.
+    network: Network,
+
+    /// Where the source starts: the highest of the start blocks, when there
+    /// are several.
+    start: Position,
+
+    /// Where `start` was read from.
+    start_from: StartFrom,
+
+    /// The newest blocks sent, to find where a fork leaves them. Before
+    /// anything is sent, it holds the blocks the source may start after.
+    /// It lives in the stage, not the worker, so that a worker started again
+    /// after a lost connection carries on from the last block sent and sends
+    /// the blocks it missed.
+    trail: Trail,
+
+    /// Whether the source has sent anything yet.
+    sent_any: bool,
+
+    /// The metadata of each runtime version fetched so far.
+    metadata: HashMap<u32, Vec<u8>>,
+
+    /// The runtime version whose metadata was sent last, since the start or
+    /// the last reset. A block of another version needs its metadata sent
+    /// first.
+    metadata_sent: Option<u32>,
+
+    pub output: SourceOutputPort,
+
+    #[metric]
+    ops_count: gasket::metrics::Counter,
+
+    #[metric]
+    rollback_count: gasket::metrics::Counter,
+
+    #[metric]
+    current_height: gasket::metrics::Gauge,
+}
+
+/// The most blocks the source finds through their parents, from a head back
+/// to the last block sent. Further behind the head, it reads blocks forward by
+/// height, this many at a time, until it is that close.
+const MAX_GAP: u64 = 50;
+
+/// How many of the blocks it sent the source remembers. A fork whose last
+/// block shared with the blocks sent is older than all of them stops the
+/// source.
+pub const REMEMBERED_BLOCKS: usize = 100;
+
+fn point_of(block: &BlockRef) -> Point {
+    Point::Specific(block.height, block.hash.to_vec())
+}
+
+/// The point of the block before the one with `header`: its parent, or the
+/// origin for the genesis block.
+fn point_before(header: &Header) -> Point {
+    match header.number.checked_sub(1) {
+        Some(height) => Point::Specific(height, header.parent_hash.to_vec()),
+        None => Point::Origin,
+    }
+}
+
+impl Stage {
+    /// The metadata of runtime `version`, which built the block with
+    /// `header`: from the node the first time, and kept from then on.
+    async fn metadata_of(
+        &mut self,
+        client: &mut Client,
+        header: &Header,
+        version: u32,
+    ) -> Result<Vec<u8>, WorkerError> {
+        if let Some(bytes) = self.metadata.get(&version) {
+            return Ok(bytes.clone());
+        }
+
+        info!(
+            version,
+            height = header.number,
+            "fetching the metadata of a Midnight runtime version"
+        );
+
+        let bytes = client
+            .block_metadata(header, version)
+            .await
+            .inspect_err(|error| warn!(%error, version, "cannot read the runtime metadata"))
+            .map_err(on_node_error)?;
+
+        self.metadata.insert(version, bytes.clone());
+
+        Ok(bytes)
+    }
+
+    /// Sends `block` down the pipeline and moves past it. It must follow the
+    /// block sent before it. When the metadata of its runtime version is not
+    /// the last one sent, that metadata goes first, at the point of the block
+    /// before: a cursor that saves that point starts again from this block.
+    async fn send(&mut self, client: &mut Client, block: Block) -> Result<(), WorkerError> {
+        // Blocks of another fork are sent only after a reset to a block they
+        // follow, so this holds unless the source has a bug.
+        if let Some(last) = self.trail.last() {
+            block
+                .header
+                .check_follows(&last)
+                .map_err(|reason| {
+                    format!("the next block does not follow the last one sent: {reason}")
+                })
+                .or_panic()?;
+        }
+
+        let sent = block.header.block_ref();
+
+        let runtime_version = client
+            .block_runtime_version(&block.header)
+            .await
+            .map_err(read_failed)?;
+
+        // Read before anything about the block is sent, so that a node that
+        // cannot give them leaves nothing half sent.
+        let events = client
+            .events(&sent.hash)
+            .await
+            .inspect_err(|error| {
+                warn!(
+                    %error,
+                    height = sent.height,
+                    "cannot read the runtime events of a block from the Midnight node"
+                )
+            })
+            .map_err(on_node_error)?;
+
+        if self.metadata_sent != Some(runtime_version) {
+            let bytes = self
+                .metadata_of(client, &block.header, runtime_version)
+                .await?;
+
+            let record = midnight::Record::Metadata(midnight::RuntimeMetadata {
+                runtime_version,
+                bytes,
+            });
+
+            self.output
+                .send(ChainEvent::apply(point_before(&block.header), record))
+                .await
+                .or_panic()?;
+
+            self.metadata_sent = Some(runtime_version);
+        }
+
+        let record = midnight::Record::RawBlock(midnight::RawBlock {
+            runtime_version,
+            bytes: block.encode(),
+            events,
+        });
+
+        self.output
+            .send(ChainEvent::apply(point_of(&sent), record))
+            .await
+            .or_panic()?;
+
+        self.trail.push(sent);
+        self.sent_any = true;
+        self.ops_count.inc(1);
+        self.current_height.set(sent.height as i64);
+
+        Ok(())
+    }
+
+    /// Sends a reset to `block`, a block on the trail, and then forgets the
+    /// blocks sent after it. The next block sent is preceded by its
+    /// metadata again, since a stage downstream may have dropped the metadata
+    /// sent after `block` along with the blocks.
+    async fn roll_back(&mut self, block: BlockRef) -> Result<(), WorkerError> {
+        if !self.trail.contains(&block) {
+            return Err(format!(
+                "cannot roll back to {block}: it is not one of the blocks remembered"
+            ))
+            .or_panic();
+        }
+
+        info!(
+            height = block.height,
+            hash = hex::encode(block.hash),
+            "the Midnight node changed fork, rolling back"
+        );
+
+        self.output
+            .send(ChainEvent::reset(point_of(&block)))
+            .await
+            .or_panic()?;
+
+        self.trail.rewind(&block);
+        self.sent_any = true;
+        self.metadata_sent = None;
+        self.rollback_count.inc(1);
+        self.current_height.set(block.height as i64);
+
+        Ok(())
+    }
+
+    /// Sends the blocks a search found: a reset first, when they do not
+    /// follow the last block sent, then each block.
+    async fn follow(
+        &mut self,
+        client: &mut Client,
+        after: BlockRef,
+        blocks: Vec<Block>,
+    ) -> Result<(), WorkerError> {
+        if self.trail.last() != Some(after) {
+            self.roll_back(after).await?;
+        }
+
+        for block in blocks {
+            self.send(client, block).await?;
+        }
+
+        Ok(())
+    }
+}
+
+pub struct Worker {
+    client: Client,
+
+    /// A head the source has not reached yet, because it was too far ahead
+    /// to reach in one step. It is taken again unless the node has announced
+    /// a newer head since, which leads on from it.
+    unreached: Option<Header>,
+
+    /// A start block older than the highest one, found at start because the
+    /// node no longer has the higher ones. The source rolls back to it before
+    /// anything else.
+    fallback: Option<BlockRef>,
+}
+
+impl Worker {
+    /// Finds where `block` joins the blocks sent, through its parents. The
+    /// node's chain may have changed fork since the last block sent.
+    async fn rejoin(&mut self, trail: &Trail, block: Block) -> Result<Found, WorkerError> {
+        node::rejoin(&mut self.client, trail, block)
+            .await
+            .map_err(|error| match error {
+                RejoinError::Node(error) => read_failed(error),
+                RejoinError::TooDeep(error) => {
+                    error!("{error}, and the source stops here");
+                    WorkerError::Panic
+                }
+            })
+    }
+
+    /// Sends the [`MAX_GAP`] blocks after the last one sent, read forward by
+    /// height. Each one is sent as soon as it is read. Returns whether the
+    /// node's chain left the blocks sent on the way, so that the source
+    /// rolled back.
+    async fn catch_up(&mut self, stage: &mut Stage) -> Result<bool, WorkerError> {
+        let mut rolled_back = false;
+
+        for _ in 0..MAX_GAP {
+            let Some(last) = stage.trail.last() else {
+                break;
+            };
+
+            let block = self
+                .client
+                .block_at(last.height + 1)
+                .await
+                .map_err(read_failed)?;
+
+            if block.header.follows(&last) {
+                stage.send(&mut self.client, block).await?;
+                continue;
+            }
+
+            let Found { after, blocks } = self.rejoin(&stage.trail, block).await?;
+            stage.follow(&mut self.client, after, blocks).await?;
+            rolled_back = true;
+        }
+
+        Ok(rolled_back)
+    }
+
+    /// Sends the first block, when nothing was sent and the source starts at
+    /// the node's head or at the genesis block.
+    async fn send_first(&mut self, head: &Header, stage: &mut Stage) -> Result<(), WorkerError> {
+        let first = match stage.start {
+            Position::Origin => self.client.block_at(0).await.map_err(read_failed)?,
+            _ => match self.head_block(head).await? {
+                Some(block) => block,
+                None => return Ok(()),
+            },
+        };
+
+        stage.send(&mut self.client, first).await
+    }
+
+    /// The block of `head`, a head the node announced, or `None` when the
+    /// node no longer has it.
+    ///
+    /// The node may have left the head's fork since it announced it, and a
+    /// node that prunes keeps no block of a fork it left. Such a head leads
+    /// nowhere, so it is skipped with a warning, and the node's next head
+    /// leads on. A block the source needs to go on, such as one it reads by
+    /// height while catching up, is asked for again instead.
+    async fn head_block(&mut self, head: &Header) -> Result<Option<Block>, WorkerError> {
+        let block = self
+            .client
+            .block_if_kept(&head.hash())
+            .await
+            .map_err(read_failed)?;
+
+        if block.is_none() {
+            warn!(
+                height = head.number,
+                hash = hex::encode(head.hash()),
+                "the Midnight node no longer has the block of a head it announced, as when it \
+                 left that head's fork; skipping it"
+            );
+        }
+
+        Ok(block)
+    }
+}
+
+/// What the stage does about an error from the node while it follows it.
+///
+/// A lost connection is made again, from a fresh start of the worker. An
+/// answer the source cannot use, such as a block the node does not have or
+/// one that does not hash to the hash asked for, is asked for again on the
+/// same connection, as often as the retry policy allows, and then stops the
+/// pipeline. Asking again starts from the last block sent, which lives in the
+/// stage, so no block is skipped or sent twice.
+fn on_node_error(error: NodeError) -> WorkerError {
+    match error {
+        NodeError::Connection(_) => WorkerError::Restart,
+        NodeError::Rejected { .. } | NodeError::Shape(_) => WorkerError::Retry,
+    }
+}
+
+/// What the stage does about a block it could not read from the node, as
+/// [`on_node_error`] says, after a warning.
+fn read_failed(error: NodeError) -> WorkerError {
+    warn!(%error, "cannot read a block from the Midnight node");
+    on_node_error(error)
+}
+
+/// Checks that `node`, the hash of the node's block at the start height, is
+/// the hash of `start`, the block the source starts after, which was read
+/// from `from`.
+fn check_start(start: &BlockRef, from: StartFrom, node: &Hash) -> Result<(), String> {
+    if *node == start.hash {
+        return Ok(());
+    }
+
+    let height = start.height;
+
+    let (given, advice) = match from {
+        StartFrom::SavedCursor => (
+            "the newest block the saved cursor holds",
+            "The cursor holds a block the node does not have: remove or fix the cursor to start \
+             from [intersect]",
+        ),
+        StartFrom::Intersect => (
+            "set in [intersect]",
+            "The start block must be a block of the node's chain",
+        ),
+    };
+
+    Err(format!(
+        "the midnight-rpc source starts after {start}, {given}, but the node's block at height \
+         {height} is {}. {advice}",
+        hex::encode(node),
+    ))
+}
+
+/// The error for a node on another network than the one `[source] network`
+/// names, with the change to the source settings that would follow it.
+fn wrong_network(wrong: &WrongNetwork) -> String {
+    let node = hex::encode(wrong.node_genesis);
+
+    let advice = match (wrong.node_network(), wrong.expected) {
+        (Some(network), Network::Custom(_)) => format!(
+            "Point the midnight-rpc source at a node of that network, or set [source] network \
+             = \"{network}\", without genesis_hash, to follow this one"
+        ),
+        (Some(network), expected) => format!(
+            "Point the midnight-rpc source at a Midnight {expected} node, or set [source] \
+             network = \"{network}\" to follow this one"
+        ),
+        (None, Network::Custom(_)) => format!(
+            "Point the midnight-rpc source at a node of that network, or set [source] \
+             genesis_hash = \"{node}\" to follow this one"
+        ),
+        (None, expected) => format!(
+            "Point the midnight-rpc source at a Midnight {expected} node. A network Oura does \
+             not know needs [source] network = \"{}\" with genesis_hash = \"{node}\"",
+            Network::CUSTOM
+        ),
+    };
+
+    format!("the Midnight node is not on the network `[source] network` names: {wrong}. {advice}")
+}
+
+/// Checks that the node is on `network`, by the hash of its genesis block.
+///
+/// A node on another network stops the source at once: asking again cannot
+/// change its answer. A node that cannot answer yet is asked again, from a
+/// fresh connection, as often as the retry policy allows.
+async fn check_network(
+    client: &mut Client,
+    url: &str,
+    network: Network,
+) -> Result<(), WorkerError> {
+    let genesis = client
+        .block_hash(0)
+        .await
+        .inspect_err(|error| warn!(%error, "cannot ask the Midnight node for its genesis block"))
+        .or_retry()?;
+
+    let Some(genesis) = genesis else {
+        warn!("the Midnight node has no genesis block yet; is it still starting?");
+        return Err(WorkerError::Retry);
+    };
+
+    network.check(&genesis).map_err(|wrong| {
+        error!(%url, "{}", wrong_network(&wrong));
+
+        WorkerError::Panic
+    })
+}
+
+/// Finds the highest of the start blocks on `trail` that the node has.
+/// Returns `None` when it is the highest one, and stops the source when the
+/// node has none of them. A node with no block at a start height yet may
+/// still be syncing, so the start is tried again later.
+async fn find_start(
+    client: &mut Client,
+    trail: &Trail,
+    from: StartFrom,
+) -> Result<Option<BlockRef>, WorkerError> {
+    let found = node::find_start(client, trail)
+        .await
+        .inspect_err(|error| warn!(%error, "cannot ask the Midnight node for a block"))
+        .or_retry()?;
+
+    match found {
+        StartOnNode::Highest => Ok(None),
+        StartOnNode::Older(older) => {
+            warn!(
+                height = older.height,
+                hash = hex::encode(older.hash),
+                "the Midnight node no longer has the highest start block, starting after an \
+                 older one"
+            );
+
+            Ok(Some(older))
+        }
+        StartOnNode::NotReached(block) => {
+            warn!(
+                height = block.height,
+                "the Midnight node has no block at the start height yet; is it still syncing?"
+            );
+
+            Err(WorkerError::Retry)
+        }
+        StartOnNode::Missing { highest, node } => {
+            check_start(&highest, from, &node).or_panic()?;
+            Ok(None)
+        }
+    }
+}
+
+#[async_trait::async_trait(?Send)]
+impl gasket::framework::Worker<Stage> for Worker {
+    async fn bootstrap(stage: &Stage) -> Result<Self, WorkerError> {
+        let url = &stage.config.url;
+
+        let mut client = Client::connect(url)
+            .await
+            .inspect_err(|error| warn!(%error, %url, "cannot connect to the Midnight node"))
+            .or_retry()?;
+
+        // On each connection, since a connection made again may reach
+        // another node, as behind a load balancer.
+        check_network(&mut client, url, stage.network).await?;
+
+        // Until something is sent, the node must have one of the start
+        // blocks. Once something is sent, the source has moved past them.
+        let fallback = if stage.sent_any {
+            None
+        } else {
+            find_start(&mut client, &stage.trail, stage.start_from).await?
+        };
+
+        client
+            .subscribe_new_heads()
+            .await
+            .inspect_err(|error| warn!(%error, "cannot follow the Midnight node's new heads"))
+            .or_retry()?;
+
+        match (fallback.or(stage.trail.last()), stage.start) {
+            (Some(BlockRef { height, hash }), _) => info!(
+                %url,
+                height,
+                hash = hex::encode(hash),
+                "following the Midnight node after a block"
+            ),
+            (None, Position::Origin) => {
+                info!(%url, "following the Midnight node from its genesis block")
+            }
+            (None, _) => info!(%url, "following the Midnight node from its current head"),
+        }
+
+        Ok(Self {
+            client,
+            unreached: None,
+            fallback,
+        })
+    }
+
+    async fn schedule(&mut self, _: &mut Stage) -> Result<WorkSchedule<Header>, WorkerError> {
+        let on_error = |error: NodeError| {
+            warn!(%error, "cannot read a new head from the Midnight node");
+            on_node_error(error)
+        };
+
+        // Only the newest head the node announced counts: the blocks before
+        // it are reached through its parents, or by height when it is far.
+        if let Some(head) = self.client.newest_head().map_err(on_error)? {
+            self.unreached = None;
+            return Ok(WorkSchedule::Unit(head));
+        }
+
+        if let Some(head) = self.unreached.take() {
+            return Ok(WorkSchedule::Unit(head));
+        }
+
+        let head = self.client.next_head().await.map_err(on_error)?;
+
+        Ok(WorkSchedule::Unit(head))
+    }
+
+    async fn execute(&mut self, head: &Header, stage: &mut Stage) -> Result<(), WorkerError> {
+        if let Some(start) = self.fallback.take() {
+            stage.roll_back(start).await?;
+        }
+
+        if stage.trail.last().is_none() {
+            self.send_first(head, stage).await?;
+        }
+
+        let Some(last) = stage.trail.last() else {
+            return Ok(());
+        };
+
+        match stage.trail.place(head) {
+            Place::On => {
+                debug!(
+                    height = head.number,
+                    "the node announced a block already sent"
+                );
+                return Ok(());
+            }
+            _ if stage.trail.cannot_place(head) => {
+                warn!(
+                    head = head.number,
+                    hash = hex::encode(head.hash()),
+                    last = last.height,
+                    "the node's head is not past the last block sent, and the source remembers \
+                     no block at its height to compare it with, skipping it"
+                );
+                return Ok(());
+            }
+            _ => {}
+        }
+
+        if head.number.saturating_sub(last.height) > MAX_GAP {
+            // After a fork found on the way, the head may be of the fork the
+            // node left. The node's next head leads on instead.
+            if !self.catch_up(stage).await? {
+                self.unreached = Some(head.clone());
+            }
+
+            return Ok(());
+        }
+
+        let Some(block) = self.head_block(head).await? else {
+            return Ok(());
+        };
+
+        let Found { after, blocks } = self.rejoin(&stage.trail, block).await?;
+
+        stage.follow(&mut self.client, after, blocks).await
+    }
+}
+
+#[derive(Deserialize)]
+pub struct Config {
+    /// The node's WebSocket URL, such as `ws://localhost:9944`.
+    pub url: String,
+
+    /// The Midnight network the node must be on: `mainnet`, `preprod`,
+    /// `preview` or `custom`.
+    pub network: String,
+
+    /// The genesis block hash, in hex. Read only with `network = "custom"`.
+    pub genesis_hash: Option<String>,
+}
+
+impl Config {
+    /// The network the settings name.
+    fn network(&self) -> Result<Network, Error> {
+        let network = match self.network.as_str() {
+            "mainnet" => Network::Mainnet,
+            "preprod" => Network::Preprod,
+            "preview" => Network::Preview,
+            "custom" => {
+                let text = self.genesis_hash.as_deref().ok_or_else(|| {
+                    Error::config(
+                        "[source] network = \"custom\" needs [source] genesis_hash, the hash of \
+                         the network's genesis block in hex",
+                    )
+                })?;
+
+                let hash = node::parse_hash(text).ok_or_else(|| {
+                    Error::config(format!(
+                        "`{text}` in [source] genesis_hash is not a Midnight block hash: \
+                         expected 32 bytes in hex"
+                    ))
+                })?;
+
+                Network::Custom(hash)
+            }
+            other => {
+                return Err(Error::config(format!(
+                    "unknown Midnight network `{other}` in [source] network, expected \
+                     \"mainnet\", \"preprod\", \"preview\" or \"custom\""
+                )))
+            }
+        };
+
+        if !matches!(network, Network::Custom(_)) && self.genesis_hash.is_some() {
+            return Err(Error::config(format!(
+                "[source] genesis_hash is only read with network = \"custom\": Midnight \
+                 {network}'s genesis block is built in"
+            )));
+        }
+
+        Ok(network)
+    }
+}
+
+/// A block given in `[intersect]` by its height and its hash in hex.
+fn configured(height: u64, hash: &str) -> Result<BlockRef, Error> {
+    let hash = crate::midnight::parse_hash(hash).ok_or_else(|| {
+        Error::config(format!(
+            "`{hash}` is not a Midnight block hash: expected 32 bytes in hex"
+        ))
+    })?;
+
+    Ok(BlockRef { height, hash })
+}
+
+/// A saved point as a Midnight block's height and hash.
+fn saved_block(point: &Point) -> Result<Position, Error> {
+    match point {
+        Point::Origin => Ok(Position::Origin),
+        Point::Specific(height, id) => {
+            let hash = id.as_slice().try_into().map_err(|_| {
+                Error::config(format!(
+                    "the saved cursor holds {point:?}, which is not a Midnight block: \
+                     its hash is not 32 bytes"
+                ))
+            })?;
+
+            Ok(Position::After(BlockRef {
+                height: *height,
+                hash,
+            }))
+        }
+    }
+}
+
+/// Where the source starts: where to begin, where that was read from, and
+/// the blocks it may start after, of which `position` names the highest.
+struct Start {
+    position: Position,
+    from: StartFrom,
+    blocks: Vec<BlockRef>,
+}
+
+impl Start {
+    /// A start after the highest of `positions`, or at the first of them
+    /// when none is a block.
+    fn after(positions: Vec<Position>, from: StartFrom) -> Option<Self> {
+        let blocks: Vec<_> = positions
+            .iter()
+            .filter_map(|position| match position {
+                Position::After(block) => Some(*block),
+                _ => None,
+            })
+            .collect();
+
+        let position = match blocks.iter().max_by_key(|block| block.height) {
+            Some(highest) => Position::After(*highest),
+            None => *positions.first()?,
+        };
+
+        Some(Self {
+            position,
+            from,
+            blocks,
+        })
+    }
+}
+
+/// Where the source starts: after the newest point the cursor saved, or
+/// where `[intersect]` says when the cursor saved none. The other saved
+/// points are kept, to fall back to when the node no longer has the newest.
+fn start(ctx: &Context) -> Result<Start, Error> {
+    let saved = ctx.breadcrumbs.points();
+    let saved = saved.iter().map(saved_block).collect::<Result<_, _>>()?;
+
+    if let Some(start) = Start::after(saved, StartFrom::SavedCursor) {
+        return Ok(start);
+    }
+
+    let positions = match &ctx.intersect {
+        IntersectConfig::Tip => vec![Position::Tip],
+        IntersectConfig::Origin => vec![Position::Origin],
+        IntersectConfig::Point(height, hash) => vec![Position::After(configured(*height, hash)?)],
+        IntersectConfig::Breadcrumbs(points) => points
+            .iter()
+            .map(|(height, hash)| Ok(Position::After(configured(*height, hash)?)))
+            .collect::<Result<_, Error>>()?,
+    };
+
+    Start::after(positions, StartFrom::Intersect)
+        .ok_or_else(|| Error::config("[intersect] type = \"Breadcrumbs\" needs at least one point"))
+}
+
+impl Config {
+    pub fn bootstrapper(self, ctx: &Context) -> Result<Stage, Error> {
+        let network = self.network()?;
+        let start = start(ctx)?;
+
+        let stage = Stage {
+            config: self,
+            network,
+            start: start.position,
+            start_from: start.from,
+            trail: Trail::from_blocks(start.blocks, REMEMBERED_BLOCKS),
+            sent_any: false,
+            metadata: HashMap::new(),
+            metadata_sent: None,
+            output: Default::default(),
+            ops_count: Default::default(),
+            rollback_count: Default::default(),
+            current_height: Default::default(),
+        };
+
+        Ok(stage)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIVEN: BlockRef = BlockRef {
+        height: 3379900,
+        hash: [0xab; 32],
+    };
+
+    #[test]
+    fn a_start_block_the_node_does_not_have_is_named_with_the_node_s_block() {
+        let error = check_start(&GIVEN, StartFrom::Intersect, &[0xcd; 32]).unwrap_err();
+
+        assert!(error.contains("height 3379900"), "{error}");
+        assert!(error.contains(&"ab".repeat(32)), "{error}");
+        assert!(error.contains(&"cd".repeat(32)), "{error}");
+    }
+
+    #[test]
+    fn a_start_block_from_intersect_is_said_to_come_from_intersect() {
+        let error = check_start(&GIVEN, StartFrom::Intersect, &[0xcd; 32]).unwrap_err();
+
+        assert!(error.contains("set in [intersect]"), "{error}");
+        assert!(!error.contains("cursor"), "{error}");
+    }
+
+    #[test]
+    fn a_start_block_from_the_saved_cursor_says_how_to_start_from_intersect() {
+        let error = check_start(&GIVEN, StartFrom::SavedCursor, &[0xcd; 32]).unwrap_err();
+
+        assert!(error.contains("saved cursor"), "{error}");
+        assert!(
+            error.contains("remove or fix the cursor to start from [intersect]"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_start_block_the_node_has_passes() {
+        assert!(check_start(&GIVEN, StartFrom::SavedCursor, &[0xab; 32]).is_ok());
+    }
+
+    /// The hashes of the genesis blocks of Midnight mainnet and preprod.
+    const MAINNET: &str = "1941ca8e2bb88146c14dea084d3be7eb6e96ca7135429c543848b628124f2854";
+    const PREPROD: &str = "df831b09a8baa92badf47762ce5ac439b7e47e3ed3d39600cfdd44fad552361b";
+
+    /// The error for a node whose genesis block is `node_genesis`, when the
+    /// source expects `expected`.
+    fn wrong_network_error(expected: Network, node_genesis: &str) -> String {
+        let node_genesis = node::parse_hash(node_genesis).unwrap();
+        wrong_network(&expected.check(&node_genesis).unwrap_err())
+    }
+
+    #[test]
+    fn a_node_on_another_built_in_network_says_to_point_the_source_or_change_type() {
+        let error = wrong_network_error(Network::Preprod, MAINNET);
+
+        assert_eq!(
+            error,
+            "the Midnight node is not on the network `[source] network` names: the node is on \
+             Midnight mainnet, not Midnight preprod. Point the midnight-rpc source at a Midnight \
+             preprod node, or set [source] network = \"mainnet\" to follow this one"
+        );
+    }
+
+    #[test]
+    fn a_node_on_an_unknown_network_says_that_needs_a_custom_type() {
+        let node = "ab".repeat(32);
+        let error = wrong_network_error(Network::Mainnet, &node);
+
+        assert_eq!(
+            error,
+            format!(
+                "the Midnight node is not on the network `[source] network` names: the node's \
+                 genesis block is {node}, not {MAINNET}, the genesis block of Midnight mainnet. \
+                 Point the midnight-rpc source at a Midnight mainnet node. A network Oura does \
+                 not know needs [source] network = \"custom\" with genesis_hash = \"{node}\""
+            )
+        );
+    }
+
+    #[test]
+    fn a_node_off_a_custom_network_names_the_expected_hash_once() {
+        let node = "ab".repeat(32);
+        let expected = "cd".repeat(32);
+        let error = wrong_network_error(Network::Custom([0xcd; 32]), &node);
+
+        assert_eq!(
+            error,
+            format!(
+                "the Midnight node is not on the network `[source] network` names: the node's \
+                 genesis block is {node}, not {expected}, the genesis block of the custom \
+                 network. Point the midnight-rpc source at a node of that network, or set \
+                 [source] genesis_hash = \"{node}\" to follow this one"
+            )
+        );
+    }
+
+    #[test]
+    fn a_node_on_a_built_in_network_against_a_custom_one_says_to_drop_genesis_hash() {
+        let expected = "cd".repeat(32);
+        let error = wrong_network_error(Network::Custom([0xcd; 32]), PREPROD);
+
+        assert_eq!(
+            error,
+            format!(
+                "the Midnight node is not on the network `[source] network` names: the node is \
+                 on Midnight preprod, not the custom network whose genesis block is {expected}. \
+                 Point the midnight-rpc source at a node of that network, or set [source] \
+                 network = \"preprod\", without genesis_hash, to follow this one"
+            )
+        );
+    }
+
+    fn config(network: &str, genesis_hash: Option<&str>) -> Config {
+        Config {
+            url: "ws://localhost:9944".into(),
+            network: network.into(),
+            genesis_hash: genesis_hash.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn built_in_networks_parse() {
+        for (name, expected) in [
+            ("mainnet", Network::Mainnet),
+            ("preprod", Network::Preprod),
+            ("preview", Network::Preview),
+        ] {
+            assert_eq!(config(name, None).network().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn a_custom_network_needs_its_genesis_hash() {
+        let error = config("custom", None).network().unwrap_err().to_string();
+
+        assert!(error.contains("needs [source] genesis_hash"), "{error}");
+    }
+
+    #[test]
+    fn a_custom_network_reads_its_genesis_hash() {
+        let expected = Network::Custom(node::parse_hash(PREPROD).unwrap());
+
+        assert_eq!(config("custom", Some(PREPROD)).network().unwrap(), expected);
+    }
+
+    #[test]
+    fn a_genesis_hash_is_refused_with_a_built_in_network() {
+        let error = config("preprod", Some(PREPROD))
+            .network()
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            error.contains("only read with network = \"custom\""),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_network_names_the_choices() {
+        let error = config("devnet", None).network().unwrap_err().to_string();
+
+        assert!(
+            error.contains("unknown Midnight network `devnet`"),
+            "{error}"
+        );
+        assert!(error.contains("\"mainnet\""), "{error}");
+        assert!(error.contains("\"custom\""), "{error}");
+    }
+
+    fn context(intersect: IntersectConfig, breadcrumbs: Breadcrumbs) -> Context {
+        Context {
+            chain: Chain::default(),
+            intersect,
+            current_dir: std::env::temp_dir(),
+            breadcrumbs,
+        }
+    }
+
+    #[test]
+    fn the_start_comes_from_intersect_when_the_cursor_saved_nothing() {
+        let ctx = context(
+            IntersectConfig::Point(3379900, "ab".repeat(32)),
+            Breadcrumbs::from_points(vec![], 100),
+        );
+
+        let start = start(&ctx).unwrap();
+
+        assert_eq!(start.from, StartFrom::Intersect);
+        assert_eq!(
+            start.position,
+            Position::After(BlockRef {
+                height: 3379900,
+                hash: [0xab; 32]
+            })
+        );
+    }
+
+    #[test]
+    fn the_saved_cursor_wins_over_intersect() {
+        let saved = Point::Specific(3379901, vec![0xcd; 32]);
+        let ctx = context(
+            IntersectConfig::Origin,
+            Breadcrumbs::from_points(vec![saved], 100),
+        );
+
+        let start = start(&ctx).unwrap();
+
+        assert_eq!(start.from, StartFrom::SavedCursor);
+        assert_eq!(
+            start.position,
+            Position::After(BlockRef {
+                height: 3379901,
+                hash: [0xcd; 32]
+            })
+        );
+    }
+}
