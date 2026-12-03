@@ -107,6 +107,12 @@ pub enum Record {
     Midnight(midnight::Record),
 }
 
+impl From<cardano::Record> for Record {
+    fn from(value: cardano::Record) -> Self {
+        Record::Cardano(value)
+    }
+}
+
 #[cfg(feature = "midnight")]
 impl From<midnight::Record> for Record {
     fn from(value: midnight::Record) -> Self {

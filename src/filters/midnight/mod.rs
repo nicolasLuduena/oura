@@ -4,6 +4,7 @@ use crate::framework::*;
 
 pub mod parse_block;
 pub mod parse_transaction;
+pub mod select;
 pub mod split_block;
 
 /// What a filter that splits records sends for `event`: for an `apply` or an
