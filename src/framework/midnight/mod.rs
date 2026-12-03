@@ -76,11 +76,48 @@ pub struct Call {
     pub signed: bool,
 }
 
+impl Call {
+    /// Whether this is the call `name` of `pallet`, such as
+    /// `call.is("Midnight", "send_mn_transaction")`.
+    pub fn is(&self, pallet: &str, name: &str) -> bool {
+        self.pallet == pallet && self.name == name
+    }
+}
+
+/// A Midnight transaction as its block holds it: the bytes of the
+/// `midnight_tx` argument of a `Midnight.send_mn_transaction` extrinsic,
+/// with the runtime events of that extrinsic.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RawTransaction {
+    /// The `index` of the extrinsic of the block that carries the
+    /// transaction.
+    pub extrinsic: u32,
+    /// When the block was made, in milliseconds since the Unix epoch.
+    pub block_time: Option<u64>,
+    /// The transaction, which says which ledger version it is in.
+    pub bytes: Vec<u8>,
+    /// The runtime events of the extrinsic that carries the transaction.
+    pub events: ExtrinsicEvents,
+}
+
+/// The runtime events of the extrinsic that carries a raw transaction.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExtrinsicEvents {
+    /// The extrinsic's events, in order, each with its index among its
+    /// block's events.
+    Read(Vec<(usize, Event)>),
+    /// The block's events could not be read, and why.
+    Unreadable(String),
+    /// No events came with the transaction.
+    Missing,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Record {
     RawBlock(RawBlock),
     Metadata(RuntimeMetadata),
     ParsedBlock(Block),
+    RawTransaction(RawTransaction),
 }
 
 impl From<Record> for JsonValue {
@@ -96,6 +133,29 @@ impl From<Record> for JsonValue {
                 "metadata": hex::encode(x.bytes),
             }),
             Record::ParsedBlock(x) => x.into(),
+            Record::RawTransaction(x) => {
+                let mut json = json!({
+                    "extrinsic": x.extrinsic,
+                    "block_time": x.block_time,
+                    "hex": hex::encode(x.bytes),
+                });
+
+                match x.events {
+                    ExtrinsicEvents::Read(events) => {
+                        json["events"] = events
+                            .into_iter()
+                            .map(|(index, event)| event_json(index, event))
+                            .collect();
+                    }
+                    ExtrinsicEvents::Unreadable(why) => {
+                        json["events"] = JsonValue::Null;
+                        json["events_error"] = why.into();
+                    }
+                    ExtrinsicEvents::Missing => json["events"] = JsonValue::Null,
+                }
+
+                json
+            }
         }
     }
 }
