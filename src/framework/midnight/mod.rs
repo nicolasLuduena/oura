@@ -1,11 +1,14 @@
 //! Midnight's pipeline records.
 //!
-//! This batch covers the two records the source sends: a block as the chain
-//! stores it, and the runtime metadata that reads it. The records the filters
-//! make — parsed blocks, raw transactions, ledger transactions and contract
-//! events — arrive with those filters.
+//! The source sends a raw block and the runtime metadata that reads it. The
+//! `MidnightParseBlock` filter turns the pair into a parsed block: the header
+//! fields, the call each extrinsic makes, and the runtime events the block
+//! recorded. Transactions and contract events arrive with the filters that
+//! make them.
 
-use serde_json::{json, Value as JsonValue};
+use serde_json::{json, Map, Value as JsonValue};
+
+pub use crate::midnight::{Event, Phase};
 
 /// A block as the chain stores it, with the runtime version that built it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,10 +29,58 @@ pub struct RuntimeMetadata {
     pub bytes: Vec<u8>,
 }
 
+/// A block read with its runtime's metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Block {
+    pub header: Header,
+    /// The block's extrinsics, in block order.
+    pub extrinsics: Vec<Extrinsic>,
+    /// The block's runtime events, in the order the chain recorded them, or
+    /// why there are none.
+    pub events: Result<Vec<Event>, String>,
+}
+
+/// The header fields of a block.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Header {
+    pub height: u64,
+    pub hash: [u8; 32],
+    pub parent_hash: [u8; 32],
+    pub state_root: [u8; 32],
+    pub extrinsics_root: [u8; 32],
+    /// The spec version of the runtime that built the block.
+    pub runtime_version: u32,
+}
+
+/// An extrinsic of a block, and the call it makes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Extrinsic {
+    /// Where the extrinsic is in its block, from 0.
+    pub index: u32,
+    /// The call the extrinsic makes, or why it could not be read.
+    pub call: Result<Call, String>,
+    /// The extrinsic as the block holds it: its length, then the extrinsic.
+    pub bytes: Vec<u8>,
+}
+
+/// The call an extrinsic makes, read with the runtime's metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Call {
+    /// The pallet the call belongs to, such as `Midnight`.
+    pub pallet: String,
+    /// The call, such as `send_mn_transaction`.
+    pub name: String,
+    /// The call's arguments by name.
+    pub args: Map<String, JsonValue>,
+    /// Whether the extrinsic carries a signature.
+    pub signed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum Record {
     RawBlock(RawBlock),
     Metadata(RuntimeMetadata),
+    ParsedBlock(Block),
 }
 
 impl From<Record> for JsonValue {
@@ -44,7 +95,98 @@ impl From<Record> for JsonValue {
                 "runtime_version": x.runtime_version,
                 "metadata": hex::encode(x.bytes),
             }),
+            Record::ParsedBlock(x) => x.into(),
         }
+    }
+}
+
+impl From<Header> for JsonValue {
+    fn from(header: Header) -> Self {
+        json!({
+            "height": header.height,
+            "hash": hex::encode(header.hash),
+            "parent_hash": hex::encode(header.parent_hash),
+            "state_root": hex::encode(header.state_root),
+            "extrinsics_root": hex::encode(header.extrinsics_root),
+            "runtime_version": header.runtime_version,
+        })
+    }
+}
+
+/// An extrinsic that could not be read has `null` for its pallet, call,
+/// arguments and signature, and says why under `error`.
+impl From<Extrinsic> for JsonValue {
+    fn from(extrinsic: Extrinsic) -> Self {
+        let hex = hex::encode(extrinsic.bytes);
+
+        match extrinsic.call {
+            Ok(call) => json!({
+                "index": extrinsic.index,
+                "pallet": call.pallet,
+                "call": call.name,
+                "args": call.args,
+                "signed": call.signed,
+                "hex": hex,
+            }),
+            Err(error) => json!({
+                "index": extrinsic.index,
+                "pallet": null,
+                "call": null,
+                "args": null,
+                "signed": null,
+                "hex": hex,
+                "error": error,
+            }),
+        }
+    }
+}
+
+/// The event at `index` among its block's events.
+fn event_json(index: usize, event: Event) -> JsonValue {
+    let (phase, extrinsic) = match event.phase {
+        Phase::Initialization => ("Initialization", None),
+        Phase::ApplyExtrinsic(index) => ("ApplyExtrinsic", Some(index)),
+        Phase::Finalization => ("Finalization", None),
+    };
+
+    json!({
+        "index": index,
+        "phase": phase,
+        "extrinsic": extrinsic,
+        "pallet": event.pallet,
+        "event": event.name,
+        "fields": event.fields,
+        "topics": event.topics.into_iter().map(hex::encode).collect::<Vec<_>>(),
+    })
+}
+
+/// Events the filter could not give are `null`, with why under `events_error`.
+impl From<Block> for JsonValue {
+    fn from(block: Block) -> Self {
+        let mut json = json!({
+            "header": JsonValue::from(block.header),
+            "extrinsics": block
+                .extrinsics
+                .into_iter()
+                .map(JsonValue::from)
+                .collect::<Vec<_>>(),
+        });
+
+        match block.events {
+            Ok(events) => {
+                json["events"] = events
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, e)| event_json(i, e))
+                    .collect();
+            }
+            Err(error) => {
+                json["events"] = JsonValue::Null;
+                json["events_error"] = error.into();
+            }
+        }
+
+        json
     }
 }
 
@@ -78,5 +220,26 @@ mod tests {
             JsonValue::from(record),
             json!({ "runtime_version": 8, "metadata": "abcd" })
         );
+    }
+
+    #[test]
+    fn a_block_with_no_events_says_why() {
+        let block = Block {
+            header: Header {
+                height: 1,
+                hash: [0x11; 32],
+                parent_hash: [0x22; 32],
+                state_root: [0x33; 32],
+                extrinsics_root: [0x44; 32],
+                runtime_version: 9,
+            },
+            extrinsics: vec![],
+            events: Err("events unreadable".into()),
+        };
+
+        let json = JsonValue::from(block);
+
+        assert_eq!(json["events"], JsonValue::Null);
+        assert_eq!(json["events_error"], "events unreadable");
     }
 }
