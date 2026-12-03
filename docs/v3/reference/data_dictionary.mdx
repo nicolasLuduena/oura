@@ -10,6 +10,407 @@ A consumer aggregating a sequence of multiple events will notice redundant / dup
 
 When the filter [ParseCbor](/oura/v2/filters/parse_cbor) is enabled, the events will use the [UTxORPC](https://utxorpc.org/cardano) data structures.
 
+## Midnight records
+
+A Midnight pipeline carries these records. Hashes and bytes are written in hex, without `0x`.
+
+### Raw block
+
+Sent by the [Midnight JSON-RPC](/oura/v3/sources/midnight) source, one per block.
+
+```json
+{ "runtime_version": 2001100, "hex": "23413f57d5cd7fe9…", "events": "0c000000000000000238422b…" }
+```
+
+| field | what it is |
+|---|---|
+| `runtime_version` | the spec version of the runtime that built the block |
+| `hex` | the block as the chain stores it: the SCALE-encoded header, then the extrinsics |
+| `events` | the block's [runtime events](/oura/v3/sources/midnight#runtime-events): the SCALE-encoded value of `System.Events` in the chain's state after the block. `00`, an empty list, when the block recorded none |
+
+### Metadata
+
+Sent by the [Midnight JSON-RPC](/oura/v3/sources/midnight#runtime-metadata) source ahead of the
+first block of each runtime version, after a start and after a rollback. The
+[`MidnightParseBlock`](/oura/v3/filters/midnight_parse_block) filter keeps it and does not pass it on, so without
+that filter it reaches the sink. Its point is the block before the first block that needs it.
+It is large: the Midnight preprod runtime's metadata is about 118 KB, so about 236 KB of hex.
+
+```json
+{ "runtime_version": 2001100, "metadata": "6d6574610e…" }
+```
+
+| field | what it is |
+|---|---|
+| `runtime_version` | the spec version of the runtime the metadata belongs to |
+| `metadata` | the metadata as the node gives it for `state_getMetadata`, SCALE-encoded |
+
+### Parsed block
+
+Made by the [`MidnightParseBlock`](/oura/v3/filters/midnight_parse_block) filter from a raw block.
+
+| field | what it is |
+|---|---|
+| `header.height` | the block height, as in the event's point `slot` |
+| `header.hash` | the block hash: the BLAKE2b-256 hash of the encoded header |
+| `header.parent_hash` | the hash of the block before |
+| `header.state_root` | the root of the chain state after the block |
+| `header.extrinsics_root` | the root of the block's extrinsics |
+| `header.runtime_version` | the spec version of the runtime that built the block, as one of the header's digest logs names it |
+| `extrinsics` | the block's extrinsics, in block order |
+| `extrinsics[].index` | where the extrinsic is in the block, from 0 |
+| `extrinsics[].pallet` | the pallet of the call it makes, such as `Midnight` |
+| `extrinsics[].call` | the call, such as `send_mn_transaction` |
+| `extrinsics[].args` | the call's arguments, read with the runtime metadata: always an object, as [Decoded values](#decoded-values) says |
+| `extrinsics[].signed` | whether the extrinsic carries a signature |
+| `extrinsics[].hex` | the extrinsic as the block holds it: its length, then the extrinsic |
+| `extrinsics[].error` | only on an extrinsic the filter could not read: why not. Its `pallet`, `call`, `args` and `signed` are then `null` |
+| `events` | the block's runtime events, in the order the chain recorded them, or `null` when the filter could not read them or the node gave none for a block with extrinsics |
+| `events[].index` | where the event is among the block's events, from 0 |
+| `events[].phase` | when it happened: `ApplyExtrinsic`, while an extrinsic was applied; `Initialization`, as the block started; or `Finalization`, as it ended |
+| `events[].extrinsic` | the `index` of the extrinsic the event belongs to, or `null` in the `Initialization` and `Finalization` phases |
+| `events[].pallet` | the pallet that recorded the event, such as `Midnight` |
+| `events[].event` | the event, such as `TxApplied` |
+| `events[].fields` | the event's fields, read with the runtime metadata: always an object, as [Decoded values](#decoded-values) says |
+| `events[].topics` | the topics the runtime indexed the event by, in hex; most events have none |
+| `events_error` | only when `events` is `null`: why. The filter could not read the runtime events, or the node gave none for a block with extrinsics, though every extrinsic records at least one. The header and extrinsics are still there |
+
+The header's digest logs, among them the consensus slot and the log that names the runtime
+version, are not shown, other than as `header.runtime_version`. The events of an extrinsic are
+those whose `extrinsic` is its `index`. An extrinsic the filter could not read stays in its
+place in the block; see
+[`MidnightParseBlock`](/oura/v3/filters/midnight_parse_block#how-it-reads-a-block) for what it cannot read.
+
+#### Decoded values
+
+An extrinsic's `args` and an event's `fields` are always a JSON object:
+
+- named fields are keyed by their names, such as `{ "dispatch_info": { … } }`;
+- unnamed fields are keyed by their place, from `"0"`, such as `{ "0": 1, "1": 2 }`;
+- a call or an event without fields is `{}`.
+
+So a field is always found in the same place: a runtime upgrade that adds a field adds a key
+and moves no other. Midnight's own events hold one unnamed struct of details, so their details
+are under `"0"`:
+
+```json
+"fields": { "0": { "tx_hash": "48ed7dc287694fc23c78ab54ecbbb21a6ccc837275ab9395ebbfe1f0aa300a45" } }
+```
+
+Inside them, each value is written this way:
+
+- bytes, as a list or a fixed array of bytes, are hex;
+- integers of up to 32 bits are numbers; 64-bit and 128-bit ones, such as a `u64` amount or
+  timestamp, are text in decimal, since a JSON reader such as JavaScript's `JSON.parse` rounds
+  integers past 2^53, and a 256-bit one is text in hex, as wide as the ledger keeps it. A compact
+  integer goes by the width of its type. Oura's own fields, such as `header.height` or
+  `header.runtime_version`, stay numbers;
+- an optional value is `null` or the value;
+- an enum value without fields is its name, such as `"Mandatory"`; one with fields is an object
+  with the name as its only key;
+- a struct is an object of its fields; one with a single unnamed field is that field, one with
+  several unnamed fields is a list;
+- lists, arrays and tuples are lists.
+
+A Midnight transaction is the `midnight_tx` argument of a `Midnight.send_mn_transaction`
+extrinsic, or the `midnight_system_tx` argument of a
+`MidnightSystem.send_mn_system_transaction` extrinsic. The
+[`MidnightSplitBlock`](/oura/v3/filters/midnight_split_block) filter sends each one as a
+[raw transaction](#raw-transaction).
+
+### Raw transaction
+
+Made by Midnight's [`MidnightSplitBlock`](/oura/v3/filters/midnight_split_block) filter from a parsed
+block, one per Midnight transaction, in block order. Its point is its block's point, which
+gives the block's height and hash.
+
+```json
+{
+  "extrinsic": 3,
+  "kind": "regular",
+  "block_time": 1794420840000,
+  "hex": "6d69646e696768743a7472616e73616374696f6e5b7631325d…",
+  "events": [
+    { "index": 3, "phase": "ApplyExtrinsic", "extrinsic": 3, "pallet": "Midnight", "event": "ContractCall", "fields": { "0": { "contract_address": "6d69646e696768743a636f6e74726163742d616464726573735b76325d3a68fd36c0…", "tx_hash": "48ed7dc287694fc23c78ab54ecbbb21a6ccc837275ab9395ebbfe1f0aa300a45" } }, "topics": [] },
+    { "index": 4, "phase": "ApplyExtrinsic", "extrinsic": 3, "pallet": "Midnight", "event": "ContractCall", "fields": { "0": { "contract_address": "6d69646e696768743a636f6e74726163742d616464726573735b76325d3a798e602d…", "tx_hash": "48ed7dc287694fc23c78ab54ecbbb21a6ccc837275ab9395ebbfe1f0aa300a45" } }, "topics": [] },
+    { "index": 5, "phase": "ApplyExtrinsic", "extrinsic": 3, "pallet": "Midnight", "event": "TxApplied", "fields": { "0": { "tx_hash": "48ed7dc287694fc23c78ab54ecbbb21a6ccc837275ab9395ebbfe1f0aa300a45" } }, "topics": [] },
+    { "index": 6, "phase": "ApplyExtrinsic", "extrinsic": 3, "pallet": "System", "event": "ExtrinsicSuccess", "fields": { "dispatch_info": { "class": "Normal", "pays_fee": "Yes", "weight": { "proof_size": "0", "ref_time": "81548157001" } } }, "topics": [] }
+  ]
+}
+```
+
+| field | what it is |
+|---|---|
+| `extrinsic` | the `index` of the extrinsic of the block that carries the transaction |
+| `kind` | `"regular"` for a transaction a user submitted with `Midnight.send_mn_transaction`, or `"system"` for a system transaction the runtime applied with `MidnightSystem.send_mn_system_transaction` |
+| `block_time` | when the block was made, in milliseconds since the Unix epoch, from the `now` argument of the block's `Timestamp.set` extrinsic; `null` when the block has no `Timestamp.set` extrinsic, or has one that could not be read |
+| `hex` | the transaction as the block holds it: the `midnight_tx` argument of a `Midnight.send_mn_transaction` extrinsic, or the `midnight_system_tx` argument of a `MidnightSystem.send_mn_system_transaction` extrinsic. A regular transaction starts with the text `midnight:transaction[`; a system transaction with `midnight:system-transaction[`. Either names the ledger version it is in |
+| `events` | the runtime events of the extrinsic that carries the transaction: those of the parsed block's `events` whose `extrinsic` is its index, in the order the chain recorded them, each exactly as the [parsed block](#parsed-block) gives it, its `index` among the block's events included. `null` when the block's events could not be read, and on a raw transaction that did not come from `MidnightSplitBlock` |
+| `events_error` | only when the block's events could not be read: why, as the parsed block's `events_error` says. A raw transaction whose `events` is `null` with no `events_error` came with no events at all |
+
+The events are what the node reports of how the transaction fared: the
+[`MidnightParseTransaction`](/oura/v3/filters/midnight_parse_transaction) filter reads the record into a
+[transaction](#transaction), with its `status`. They are a part of the block's events, which
+`MidnightParseBlock` has read within its bounds, so a raw transaction carries no more events than its
+block does: in practice a few, and one for each contract action.
+
+### Transaction
+
+Made by Midnight's [`MidnightParseTransaction`](/oura/v3/filters/midnight_parse_transaction) filter from
+a raw transaction: what the transaction does, as its bytes say, and how it fared, as its
+extrinsic's runtime events report. Its point is its block's point. Amounts are decimal text, since
+they can pass 2^53; counts, segment numbers and times are numbers.
+
+```json
+{
+  "extrinsic": 3,
+  "block_time": 1794420840000,
+  "status": "applied",
+  "hash": "48ed7dc287694fc23c78ab54ecbbb21a6ccc837275ab9395ebbfe1f0aa300a45",
+  "reported_hash": "48ed7dc287694fc23c78ab54ecbbb21a6ccc837275ab9395ebbfe1f0aa300a45",
+  "ledger_version": 9,
+  "kind": "standard",
+  "ttl": 1794422618,
+  "contract_actions": [
+    { "segment": 59864, "parts": ["guaranteed"], "kind": "call", "contract": "68fd36c0f59c3850185ffcf631e885a963f1931093b5497c9b01c0134843b7b7", "entry_point": "submitNative", "unreadable_log_count": 0, "applied": true },
+    { "segment": 59864, "parts": ["guaranteed"], "kind": "call", "contract": "798e602d58ca65bae159464f43091bd790b3ef23f10abb49d962bc0efeb00c5e", "entry_point": "signBidirectional", "unreadable_log_count": 0, "applied": true }
+  ],
+  "contract_event_count": 1,
+  "unreadable_log_count": 0,
+  "unshielded_inputs": [],
+  "unshielded_outputs": [],
+  "shielded_offers": [],
+  "dust_actions": { "spends": 1, "fee_offered_by_spends": "994745061203658", "registrations": 0, "fee_allowed_from_registrations": "0" },
+  "claim": null,
+  "hex": "6d69646e696768743a7472616e73616374696f6e5b7631325d…"
+}
+```
+
+| field | what it is |
+|---|---|
+| `extrinsic` | as in the [raw transaction](#raw-transaction) |
+| `block_time` | as in the [raw transaction](#raw-transaction) |
+| `status` | how the transaction fared, as its extrinsic's runtime events report: `"applied"`, `"partly_applied"`, `"failed"` or `"unknown"` (see [How it fared](#how-a-transaction-fared)). Present on every transaction, one the filter could not read included |
+| `status_error` | only when `status` is `"unknown"`: why |
+| `hash` | the transaction's hash, which Oura computes from its bytes: the one the chain's `Midnight.TxApplied` runtime event gives, and explorers show. `null` when the transaction could not be read; see `reported_hash` |
+| `reported_hash` | the transaction's hash as the node reports it: the hash its extrinsic's `Midnight.TxApplied` or `Midnight.TxPartialSuccess` runtime event names, when exactly one of them names one; otherwise `null`, as when the transaction came without its extrinsic's events. Present on every transaction, one the filter could not read included: for that one, whose `hash` is `null`, it is the hash known. Oura did not compute it: it is the node's word |
+| `ledger_version` | the Midnight ledger version the transaction is written in: `9`, or `8` for a transaction from before the network's fork to Ledger 9. Every field below means the same for both, but Ledger 8 logs are not read: no contract event records follow a Ledger 8 transaction, and its `unreadable_log_count` is `null` |
+| `kind` | `"standard"`, or `"claim_rewards"` for a claim of unshielded rewards, which has no intents, contract actions, coins or Dust spends |
+| `ttl` | when the transaction expires, in seconds since the Unix epoch (`block_time` is in milliseconds): the earliest time to live of its intents. The chain does not take it in a block after then. `null` for a claim |
+| `contract_actions` | the contract actions of its intents, in segment order, each intent's in the order they run (see below) |
+| `contract_event_count` | how many [contract events](#contract-event) its contract calls emit: the contract event records that follow it. `0` for a Ledger 8 transaction, as no records follow it because its logs are not read, not because its contracts logged nothing; `null` when its events were not read, as `contract_events_error` says |
+| `unreadable_log_count` | how many `log` operations of its contract calls gave no contract event record: their value could not be read without running the contract, or their event's data is not one run of bytes. The sum of its contract actions' `unreadable_log_count`. Above 0, the chain holds events of it that did not come out. `null` for a Ledger 8 transaction, whose logs are not read, so the count does not apply; and `null` when its events were not read |
+| `contract_events_error` | only in a transaction whose contract events were not read, as reading them would cost too much: why. No contract event records follow it. See [MidnightParseTransaction](/oura/v3/filters/midnight_parse_transaction#what-it-does) |
+| `unshielded_inputs` | the unshielded coins it spends, in segment order, each intent's guaranteed ones first (see below) |
+| `unshielded_outputs` | the unshielded coins it creates, in the same order (see below) |
+| `shielded_offers` | how many shielded coins it touches, per shielded offer: the guaranteed offer first, then the fallible ones in segment order (see below). Shielded coins are encrypted for their owners, so only their counts are given |
+| `dust_actions` | what its Dust actions say about paying its fees (see below) |
+| `claim` | for a claim: `kind` (`"reward"` for block rewards, `"cardano_bridge"` for Night sent from Cardano), `owner` (the address of who claims) and `value` (the amount claimed, in the smallest unit of Night). `null` for a standard transaction |
+| `hex` | the transaction's bytes, as in the [raw transaction](#raw-transaction) |
+| `error` | only in a transaction the filter could not read: why. All the fields above but `extrinsic`, `block_time`, `status`, `status_error` and `hex` are then `null`, and it has no `contract_events_error` |
+
+Each contract action, unshielded input, unshielded output and shielded offer also has
+`applied`: whether it took effect, `true` or `false`, or `null` when the runtime events do not
+settle it. It is always there, so `null` means "not settled", never "not given". See
+[How it fared](#how-a-transaction-fared).
+
+A standard transaction is made of intents, each under a segment number of its own, other than
+0. Each intent has a guaranteed part and a fallible part. The chain applies the guaranteed parts
+of all intents first, together, and the transaction fails if one fails; then each intent's
+fallible part, in segment order, and a fallible part that fails takes back only its own effects.
+So the items below say where they are:
+
+- `segment`: the segment number of the intent the item is in;
+- `part`: `"guaranteed"` or `"fallible"`, the part it runs in.
+
+A contract action:
+
+| field | what it is |
+|---|---|
+| `segment` | the segment of its intent |
+| `parts` | the parts it runs in: a call runs a transcript in each part it has one for, so `["guaranteed"]`, `["fallible"]`, both, or none; a deployment or maintenance update is `["fallible"]` |
+| `kind` | `"call"`, `"deploy"` for a new contract, or `"maintain"` for a change to a contract's verifier keys or maintenance authority |
+| `contract` | the address of the contract called, deployed or maintained: 32 bytes |
+| `entry_point` | the name of the entry point a call calls, such as `"submitNative"`. `null` for a deployment or maintenance update, and for a name that is not text |
+| `unreadable_log_count` | how many `log` operations of a call's transcripts gave no contract event record (see [contract events](#contract-event)); `0` for a deployment or maintenance update. `null` when the transaction's `unreadable_log_count` is |
+
+An unshielded input, a coin the transaction spends:
+
+| field | what it is |
+|---|---|
+| `segment`, `part` | where it is |
+| `owner` | the address of the coin's owner, 32 bytes: the hash of the key that signs the spend |
+| `token_type` | the coin's token type, 32 bytes |
+| `value` | the coin's value, in the smallest unit of its token, as decimal text |
+| `intent_hash` | the hash of the intent that created the coin |
+| `output_no` | the coin's place among the outputs of that intent |
+
+An unshielded output, a coin the transaction creates:
+
+| field | what it is |
+|---|---|
+| `segment`, `part` | where it is |
+| `owner` | the address the coin goes to, 32 bytes |
+| `token_type` | the coin's token type, 32 bytes |
+| `value` | the coin's value, in the smallest unit of its token, as decimal text |
+
+A shielded offer:
+
+| field | what it is |
+|---|---|
+| `segment` | `0` for the guaranteed offer, which belongs to no intent; the segment it runs in for a fallible one |
+| `part` | `"guaranteed"` or `"fallible"` |
+| `inputs` | how many shielded coins it spends |
+| `outputs` | how many shielded coins it creates |
+| `transients` | how many shielded coins it creates and spends at once |
+
+The Dust actions, with amounts in SPECK, the smallest unit of Dust, as decimal text:
+
+| field | what it is |
+|---|---|
+| `spends` | how many Dust spends it makes |
+| `fee_offered_by_spends` | the Dust its Dust spends offer for the fees: the sum of their `v_fee` |
+| `registrations` | how many Dust registrations it makes |
+| `fee_allowed_from_registrations` | the most Dust its Dust registrations allow the chain to take for the fees, from the Dust their Night has generated: the sum of their `allow_fee_payment` |
+
+The chain takes the fee from what the Dust spends offer first, then from each registration in
+turn, up to what it allows and the Dust its Night has generated. The fee actually charged
+depends on the chain's fee prices at the block, which are in the chain's state and not in the
+transaction, so the record does not give it.
+
+#### How a transaction fared
+
+`status` comes from the runtime events of the extrinsic that carries the transaction, which
+[`MidnightSplitBlock`](/oura/v3/filters/midnight_split_block) attaches to the raw transaction. They are
+what the node reports; Oura does not check them against the block header:
+
+| `status` | the extrinsic's events | what it means |
+|---|---|---|
+| `"applied"` | one `System.ExtrinsicSuccess` and one `Midnight.TxApplied`, nothing that contradicts them | every part of the transaction took effect |
+| `"partly_applied"` | one `System.ExtrinsicSuccess` and one `Midnight.TxPartialSuccess`, nothing that contradicts them | the guaranteed part took effect, and at least one fallible segment did not |
+| `"failed"` | one `System.ExtrinsicFailed`, and no event of the Midnight pallet | the transaction is in its block, and nothing of it took effect |
+| `"unknown"` | anything else, or no events | not settled; `status_error` says why |
+
+Every event of the Midnight pallet that names a transaction hash must name the transaction's
+`hash`. If one does not, the status is `"unknown"`: Oura does not pick one of the two. The
+[`MidnightParseTransaction`](/oura/v3/filters/midnight_parse_transaction#how-the-transaction-fared) page
+gives the whole rule, what each case rests on, and what has and has not been seen on chain.
+
+`applied` on each item follows from the status:
+
+| `status` | guaranteed items | fallible items |
+|---|---|---|
+| `"applied"` | `true` | `true` |
+| `"partly_applied"` | `true` | `true` where the node lists a fallible coin of its segment as spent; `null` otherwise, never `false` |
+| `"failed"` | `false` | `false` |
+| `"unknown"` | `null` | `null` |
+
+The guaranteed shielded offer is guaranteed. A contract action can run in both parts: a call
+has a transcript in each part it runs in, and a deployment or maintenance update runs in the
+fallible part. Its `applied` is `true` when every part it runs in took effect, `false` when one
+of them did not, and `null` otherwise; an action that runs in no part counts as guaranteed. In
+a `"partly_applied"` transaction the guaranteed part of every action took effect, so a call with
+both parts whose fallible part is not settled is `null`, though its guaranteed transcript ran:
+the `applied` of its contract events tells the two parts apart.
+
+### System transaction
+
+Made by Midnight's [`MidnightParseTransaction`](/oura/v3/filters/midnight_parse_transaction) filter
+from a raw transaction whose `kind` is `"system"`. A system transaction performs one of the
+ledger's own operations, such as a treasury payout, rather than a user's contract call. Its
+point is its block's point.
+
+```json
+{
+  "extrinsic": 1,
+  "kind": "system",
+  "block_time": 1794420840000,
+  "status": "applied",
+  "reported_hash": "ab764653a595a0c67ada025c9cb89d1759bd111f0a5d717cb0aa69c56beafaf9",
+  "ledger_version": 9,
+  "variant": "unlock_to_treasury",
+  "hex": "6d69646e696768743a73797374656d2d7472616e73616374696f6e5b76395d…"
+}
+```
+
+| field | what it is |
+|---|---|
+| `extrinsic` | as in the [raw transaction](#raw-transaction) |
+| `kind` | always `"system"` |
+| `block_time` | as in the [raw transaction](#raw-transaction) |
+| `status` | how the transaction fared: `"applied"`, `"failed"` or `"unknown"`. A system transaction has no partly applied state. `"unknown"` comes with `status_error` |
+| `status_error` | only when `status` is `"unknown"`: why |
+| `reported_hash` | the hash the node's `MidnightSystem.SystemTransactionApplied` event reports for this transaction, or `null` when it did not apply or the events do not settle it. Oura does not compute a system transaction's hash from its bytes |
+| `ledger_version` | the Midnight ledger version the transaction is written in: `9`, or `8` for one from before the network's fork to Ledger 9 |
+| `variant` | the ledger operation it performs, in snake case, such as `unlock_to_treasury`, `distribute_reserve` or `pay_from_treasury_unshielded` |
+| `hex` | the transaction as the block holds it, starting with `midnight:system-transaction[` |
+| `error` | only in a transaction the filter could not read: why. `ledger_version` and `variant` are then `null`, as is `reported_hash` when the events do not settle it |
+
+The status comes from the extrinsic's `System.ExtrinsicSuccess` or `System.ExtrinsicFailed`
+event. A system transaction has no contract actions or contract events, so no
+[contract event](#contract-event) records follow it.
+
+### Contract event
+
+Made by Midnight's [`MidnightParseTransaction`](/oura/v3/filters/midnight_parse_transaction) filter, one
+for each event a transaction's contract calls emit, right after the transaction, in the order
+the chain runs them. Its point is its block's point. It carries what a reader needs without the
+transaction: the contract, the entry point, the event and the transaction's hash.
+
+A Midnight node does not keep these events. The filter reads each off the public transcript of
+the contract call, where the contract's `emit` writes the logged value right before its `log`.
+The contract is not run and no chain state is used: the ledger's VM only decodes the value the
+transcript holds. A `log` whose value is not written there cannot be read without running the
+contract, and is counted in the transaction's `unreadable_log_count` instead. See
+[Contract events](/oura/v3/filters/midnight_parse_transaction#contract-events) for how they are
+read, and what that cannot tell.
+
+An event of a part of a transaction that failed did not happen; `applied` says whether its part
+took effect. Contract events as typed records begin with Ledger 9.
+
+```json
+{
+  "extrinsic": 3,
+  "block_time": 1794420840000,
+  "transaction_hash": "48ed7dc287694fc23c78ab54ecbbb21a6ccc837275ab9395ebbfe1f0aa300a45",
+  "index": 0,
+  "contract_action": 1,
+  "segment": 59864,
+  "part": "guaranteed",
+  "contract": "798e602d58ca65bae159464f43091bd790b3ef23f10abb49d962bc0efeb00c5e",
+  "entry_point": "signBidirectional",
+  "event_type": "misc",
+  "version": 1,
+  "name": "SignBidirectionalEvent",
+  "data": "5369676e4269646972656374696f6e616c4576656e7400000000000000000000014d0e72…",
+  "applied": true
+}
+```
+
+| field | what it is |
+|---|---|
+| `extrinsic` | as in the [transaction](#transaction) |
+| `block_time` | as in the [transaction](#transaction) |
+| `transaction_hash` | the `hash` of the transaction whose call emitted it |
+| `index` | its place among the transaction's contract events, from 0 |
+| `contract_action` | the place, among the transaction's `contract_actions`, from 0, of the call that emitted it |
+| `segment` | the segment of the call's intent, as in the [contract action](#transaction) |
+| `part` | `"guaranteed"` or `"fallible"`: the part whose transcript emitted it |
+| `contract` | the address of the contract that emitted it: 32 bytes, as in the contract action |
+| `entry_point` | the entry point called, as in the contract action |
+| `event_type` | `"shielded_spend"`, `"shielded_receive"`, `"shielded_mint"`, `"shielded_burn"`, `"unshielded_spend"`, `"unshielded_receive"`, `"unshielded_mint"`, `"unshielded_burn"`, `"paused"`, `"unpaused"` or `"misc"`: the ledger's numbering of event types. Only `"misc"` has been seen on chain so far |
+| `version` | the version of the event's layout, as the contract emitted it. `0` for a logged value that is not laid out as an event, which the ledger takes as a `"misc"` event whose data is the whole value |
+| `name` | for a `"misc"` event of version 1, the name the contract gives it, such as `"SignBidirectionalEvent"`: the first 32 bytes of its data as text, without their trailing zero bytes. `null` for any other event, and for a name that is not text |
+| `data` | the event's data, as the ledger keeps it, in hex: one run of bytes, without its trailing zero bytes |
+| `applied` | whether the event happened: whether the `part` of its call that emitted it took effect, as the transaction's [status](#how-a-transaction-fared) settles it for an item of that part and segment. `null` when that is not settled. An event of a call's guaranteed part can be `true` while the call's own `applied` is `null`, when its fallible part is not settled |
+
+The data is given as it is, for every type. The ledger numbers the event types, and its VM
+decides what is an event of which type, but neither the ledger nor any published definition
+found says how each type's data is laid out, so the filter does not split it into fields: only
+the contract knows its layout. The one thing read from it is the name of a `misc` event of
+version 1, and that layout is taken from the one real event seen on chain, whose first 32 bytes
+are a readable name, not from a specification.
+
 ## Available Events (Legacy V1 Filter)
 
 The following list represent the already implemented events. These data structures are represented as an `enum` at the code level.
