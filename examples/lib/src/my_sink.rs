@@ -53,7 +53,7 @@ impl gasket::framework::Worker<Stage> for Worker {
 
         if let Some(record) = record {
             match record {
-                Record::ParsedTx(tx) => {
+                Record::Cardano(cardano::Record::ParsedTx(tx)) => {
                     let id = hex::encode(tx.hash.clone());
                     let data = serde_json::to_string(&tx).or_panic()?;
 

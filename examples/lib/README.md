@@ -2,7 +2,7 @@
 
 Oura lib allows custom stages. In this example there are two custom stages, one is to filter only transactions used to delegate a drep vote and the second is a sink that persists values in a sqlite.
 
-For this example, it's required to have the `sqlx cli` to prepare a local sqlite db. Oura is using gasket version 0.7 for this example.
+For this example, it's required to have the `sqlx cli` to prepare a local sqlite db. Oura is using gasket version 0.11 for this example.
 
 To install the sqlx cli, use the cargo install
 
