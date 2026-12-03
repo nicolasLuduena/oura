@@ -23,6 +23,9 @@ hydra = ["tungstenite", "tokio-tungstenite", "futures-util", "bytes"]
 eth = ["futures-util", "alloy"]
 btc = ["bitcoind-async-client", "corepc-types"]
 substrate = ["futures-util", "subxt"]
+# Midnight's raw block and metadata records. The source, filters and ledger
+# arrive in later batches, with the dependencies they need.
+midnight = []
 # kafka's only TLS backend is openssl-sys; pull vendored OpenSSL alongside it so
 # `--features kafka` (and `--all-features`) build on targets without a system
 # OpenSSL (e.g. windows-msvc). Not part of the default/release bundle.
