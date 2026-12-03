@@ -432,6 +432,14 @@ fn transcripts(call: &Call) -> [Option<&Program>; 2] {
 /// that gives no event is counted on its call. Events that are not read
 /// leave every call's count `None`.
 fn contract_events(actions: &mut Actions) -> ContractEvents {
+    if LEDGER_VERSION < 9 {
+        actions
+            .read
+            .iter_mut()
+            .for_each(|action| action.unreadable_logs = None);
+        return ContractEvents::Read(vec![]);
+    }
+
     match read_events(actions, LOGGED) {
         Ok((events, counts)) => {
             for (position, count) in counts {
