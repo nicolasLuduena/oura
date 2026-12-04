@@ -4,6 +4,68 @@ title: Custom networks
 
 Instructions on how to configure Oura for connecting to a custom network (aka: other than mainnet / preprod / preview).
 
+## Midnight networks
+
+A Midnight pipeline names its network in its `[source]` block, not in `[chain]`: see
+[Midnight JSON-RPC](/oura/v3/sources/midnight#configuration). `network` takes one of four
+values:
+
+- `mainnet`, `preprod` or `preview`: a public Midnight network, whose genesis block Oura has
+  built in.
+- `custom`: any other Midnight network, such as a local development network or one Oura does
+  not know, given by the hash of its genesis block in `genesis_hash`.
+
+`network` has no default. Unlike the Cardano sources, which are on mainnet when `[chain]` is
+missing, a Midnight source asks you to name its network, because Oura checks the node against
+it. A Midnight source without `network`, or with any other value, does not load. `genesis_hash`
+is read only with `network = "custom"`.
+
+```toml title="daemon.toml"
+[source]
+type = "midnight-rpc"
+network = "preprod"
+url = "ws://127.0.0.1:9944"
+```
+
+### The network check
+
+When the [Midnight JSON-RPC](/oura/v3/sources/midnight#network-check) source connects to the
+node, before it sends anything, it asks the node for the hash of its genesis block, the block
+at height 0 (`chain_getBlockHash(0)`), and compares it with the genesis block of the network
+`network` names. Every block of a chain descends from its genesis block, so the hash tells one
+network from another. If the node is on another network, the pipeline stops at once with an
+error that says what to change: it names both networks when the node is on a public Midnight
+network, and both hashes otherwise.
+
+Oura knows these genesis blocks. Each value was read from a real node:
+
+| `network` | genesis block hash | where it was read |
+|---|---|---|
+| `mainnet` | `1941ca8e2bb88146c14dea084d3be7eb6e96ca7135429c543848b628124f2854` | `chain_getBlockHash(0)` on the public endpoint `https://rpc.ankr.com/midnight_mainnet`, on 2026-11-29. Its `system_chain` answers "Midnight Mainnet". |
+| `preprod` | `df831b09a8baa92badf47762ce5ac439b7e47e3ed3d39600cfdd44fad552361b` | `chain_getBlockHash(0)` on the public endpoint `https://rpc.ankr.com/midnight_testnet`, on 2026-11-29. Its `system_chain` answers "Midnight Preprod", and its hash for block 3379899 matches the preprod block of that height in Oura's tests (`tests/midnight/`). |
+| `preview` | `3c096de209e06a1a8c52be7bda109ee8c891a42288c0a9db5495f9616dd13796` | `chain_getBlockHash(0)` on the public endpoint `https://rpc.preview.midnight.network`, on 2026-11-29. Its `system_chain` answers "Midnight Preview". |
+
+### A network of your own
+
+To follow a Midnight network that is not one of the three above, such as a local development
+node or a private network, set `network = "custom"` and give the hash of its genesis block in
+hex, with or without `0x`, in `genesis_hash`. The source checks the node against it the same
+way. Ask the node for it:
+
+```sh
+curl -s -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"chain_getBlockHash","params":[0]}' \
+  http://127.0.0.1:9944
+```
+
+```toml title="daemon.toml"
+[source]
+type = "midnight-rpc"
+network = "custom"
+genesis_hash = "0x<the node's answer>"
+url = "ws://127.0.0.1:9944"
+```
+
 ## Context
 
 Oura requires certain information about the chain it is reading from. In a way, this is similar to the json config files required to run the Cardano node. These values are used for procedures such as encoding bech32 addresses, computing wall-clock time for blocks, etc.

@@ -21,3 +21,36 @@ oura = { git = "https://github.com/txpipe/oura.git" }
 ### Example
 
 Follow the example code and the dependencies used to build a custom filter and sink. [Example Code](https://github.com/txpipe/oura/tree/main/examples/lib).
+
+## Points
+
+Every event a stage receives is at a `Point`, the position in the chain it applies to:
+
+```rust
+pub enum Point {
+    Origin,
+    Specific(u64, Vec<u8>),
+}
+```
+
+`Origin` is the start of the chain, before any block. `Specific` names a block by its number
+and its id bytes, usually the block hash. The chain decides what the number is: a slot on
+Cardano, a block height on Midnight.
+
+Read the number and the id bytes through the methods rather than matching the variants, so the
+same stage works on every chain:
+
+```rust
+use oura::framework::Point;
+
+fn describe(point: &Point) -> String {
+    match point {
+        Point::Origin => "origin".to_owned(),
+        point => format!("block {} ({} id bytes)", point.index(), point.id().len()),
+    }
+}
+```
+
+`index()` gives the number, or `0` for `Origin`. `id()` gives the id bytes, or an empty slice
+for `Origin`.
+
