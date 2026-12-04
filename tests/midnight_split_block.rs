@@ -244,7 +244,7 @@ async fn resets_and_other_records_pass_through_untouched() {
     let out = split(events.clone(), 6).await;
 
     let as_json = |events: Vec<ChainEvent>| -> Vec<Value> {
-        events.into_iter().map(|event| Value::from(event)).collect()
+        events.into_iter().map(Value::from).collect()
     };
 
     assert_eq!(as_json(out), as_json(events));

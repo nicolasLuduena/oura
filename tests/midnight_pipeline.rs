@@ -242,6 +242,66 @@ fn read_out(path: &std::path::Path) -> Vec<Value> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_short_fork_sends_the_transaction_and_event_once() {
+    let (lines, cursor) = run_pipeline("").await;
+
+    let transaction = lines
+        .iter()
+        .find(|line| {
+            line["record"]["hash"]
+                == "48ed7dc287694fc23c78ab54ecbbb21a6ccc837275ab9395ebbfe1f0aa300a45"
+        })
+        .expect("the transaction did not reach the sink");
+    assert_eq!(transaction["record"]["status"], "applied");
+
+    let event = lines
+        .iter()
+        .find(|line| line["record"]["name"] == "SignBidirectionalEvent")
+        .expect("the contract event did not reach the sink");
+    assert_eq!(
+        event["record"]["contract"],
+        "798e602d58ca65bae159464f43091bd790b3ef23f10abb49d962bc0efeb00c5e"
+    );
+
+    assert_eq!(lines.len(), 2, "the sink wrote {lines:?}");
+    assert!(
+        lines.iter().all(|line| line["event"] != "reset"),
+        "the short fork reached the sink as a reset: {lines:?}"
+    );
+
+    let fork_hash = hash_bytes(&block_3379902_again());
+    assert!(cursor
+        .iter()
+        .any(|(height, hash)| *height == 3379902 && hash == &fork_hash));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_select_keeps_only_the_one_event() {
+    let select = r#"
+[[filters]]
+type = "MidnightSelect"
+contracts = ["798e602d58ca65bae159464f43091bd790b3ef23f10abb49d962bc0efeb00c5e"]
+events = ["SignBidirectionalEvent"]
+"#;
+
+    let (lines, cursor) = run_pipeline(select).await;
+
+    assert_eq!(lines.len(), 1, "the sink wrote {lines:?}");
+    assert_eq!(lines[0]["record"]["name"], "SignBidirectionalEvent");
+    assert_eq!(
+        lines[0]["record"]["contract"],
+        "798e602d58ca65bae159464f43091bd790b3ef23f10abb49d962bc0efeb00c5e"
+    );
+
+    let fork_hash = hash_bytes(&block_3379902_again());
+    assert!(cursor
+        .iter()
+        .any(|(height, hash)| *height == 3379902 && hash == &fork_hash));
+}
+
+/// Runs the daemon on the pipeline with `extra` after its filters, against the
+/// node above, and collects the lines the sink wrote and the points the cursor
+/// saved, newest first.
+async fn run_pipeline(extra: &str) -> (Vec<Value>, Vec<(u64, String)>) {
     let _ = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::WARN)
         .try_init();
@@ -307,7 +367,7 @@ type = "MidnightSplitBlock"
 
 [[filters]]
 type = "MidnightParseTransaction"
-
+{extra}
 [sink]
 type = "FileRotate"
 output_path = "{out}"
@@ -357,33 +417,6 @@ flush_interval = 1
 
     let lines = read_out(&out);
 
-    let transaction = lines
-        .iter()
-        .find(|line| {
-            line["record"]["hash"]
-                == "48ed7dc287694fc23c78ab54ecbbb21a6ccc837275ab9395ebbfe1f0aa300a45"
-        })
-        .expect("the transaction did not reach the sink");
-    assert_eq!(transaction["record"]["status"], "applied");
-
-    let event = lines
-        .iter()
-        .find(|line| line["record"]["name"] == "SignBidirectionalEvent")
-        .expect("the contract event did not reach the sink");
-    assert_eq!(
-        event["record"]["contract"],
-        "798e602d58ca65bae159464f43091bd790b3ef23f10abb49d962bc0efeb00c5e"
-    );
-
-    assert_eq!(lines.len(), 2, "the sink wrote {lines:?}");
-    assert!(
-        lines.iter().all(|line| line["event"] != "reset"),
-        "the short fork reached the sink as a reset: {lines:?}"
-    );
-    assert!(saved
-        .iter()
-        .any(|(height, hash)| *height == 3379902 && hash == &fork_hash));
-
     assert_eq!(
         counts.lock().unwrap().metadata,
         1,
@@ -398,6 +431,8 @@ flush_interval = 1
         .await
         .unwrap();
     server.abort();
+
+    (lines, saved)
 }
 
 #[test]
