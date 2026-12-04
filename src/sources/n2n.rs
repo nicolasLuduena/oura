@@ -5,7 +5,7 @@ use tracing::{debug, info, warn};
 use pallas::ledger::traverse::MultiEraHeader;
 use pallas::network::facades::PeerClient;
 use pallas::network::miniprotocols::chainsync::{HeaderContent, NextResponse};
-use pallas::network::miniprotocols::Point;
+use pallas::network::miniprotocols::Point as PallasPoint;
 
 use crate::framework::*;
 
@@ -66,6 +66,7 @@ async fn intersect_from_config(
         IntersectConfig::Point(..) | IntersectConfig::Breadcrumbs(..) => {
             info!("intersecting specific points");
             let points = intersect.points().unwrap_or_default();
+            let points = points.into_iter().map(PallasPoint::from).collect();
             let (point, _) = chainsync.find_intersect(points).await.or_restart()?;
             point
         }
@@ -82,7 +83,13 @@ async fn intersect_from_breadcrumbs(
 ) -> Result<(), WorkerError> {
     let (intersect, _) = peer
         .chainsync()
-        .find_intersect(breadcrumbs.points())
+        .find_intersect(
+            breadcrumbs
+                .points()
+                .into_iter()
+                .map(PallasPoint::from)
+                .collect(),
+        )
         .await
         .or_restart()?;
 
@@ -151,10 +158,13 @@ impl Worker {
         let blockfetch = self.peer_session.blockfetch();
 
         let blocks = if points.len() == 1 {
-            vec![blockfetch.fetch_single(first.clone()).await.or_retry()?]
+            vec![blockfetch
+                .fetch_single(first.clone().into())
+                .await
+                .or_retry()?]
         } else {
             blockfetch
-                .fetch_range((first.clone(), last.clone()))
+                .fetch_range((first.clone().into(), last.clone().into()))
                 .await
                 .or_retry()?
         };
@@ -185,7 +195,7 @@ impl Worker {
                 stage.chain_tip.set(tip.0.slot_or_default() as i64);
             }
 
-            stage.current_slot.set(point.slot_or_default() as i64);
+            stage.current_slot.set(point.index() as i64);
             stage.breadcrumbs.track(point);
             stage.ops_count.inc(1);
         }
@@ -201,6 +211,8 @@ impl Worker {
         match next {
             NextResponse::RollForward(..) => Ok(()),
             NextResponse::RollBackward(point, tip) => {
+                let point = Point::from(point.clone());
+
                 match &point {
                     Point::Origin => debug!("rollback to origin"),
                     Point::Specific(slot, _) => debug!(slot, "rollback"),
@@ -215,7 +227,7 @@ impl Worker {
                 stage.breadcrumbs.track(point.clone());
 
                 stage.chain_tip.set(tip.0.slot_or_default() as i64);
-                stage.current_slot.set(point.slot_or_default() as i64);
+                stage.current_slot.set(point.index() as i64);
                 stage.ops_count.inc(1);
                 stage.rollback_count.inc(1);
 
@@ -355,8 +367,8 @@ mod tests {
     #[test]
     fn nothing_extends_a_batch_after_a_rollback_or_await() {
         let rollback = NextResponse::RollBackward(
-            Point::Origin,
-            pallas::network::miniprotocols::chainsync::Tip(Point::Origin, 0),
+            PallasPoint::Origin,
+            pallas::network::miniprotocols::chainsync::Tip(PallasPoint::Origin, 0),
         );
 
         assert!(!can_extend_batch(&[rollback]).unwrap());
