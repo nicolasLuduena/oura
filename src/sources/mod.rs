@@ -20,6 +20,9 @@ pub mod btc;
 #[cfg(feature = "substrate")]
 pub mod substrate;
 
+#[cfg(feature = "midnight")]
+pub mod midnight;
+
 #[cfg(feature = "hydra")]
 pub mod hydra;
 
@@ -46,6 +49,9 @@ pub enum Bootstrapper {
 
     #[cfg(feature = "substrate")]
     SubstrateRpc(substrate::Stage),
+
+    #[cfg(feature = "midnight")]
+    MidnightRpc(midnight::Stage),
 
     #[cfg(feature = "hydra")]
     Hydra(hydra::Stage),
@@ -77,6 +83,9 @@ impl Bootstrapper {
             #[cfg(feature = "substrate")]
             Bootstrapper::SubstrateRpc(p) => &mut p.output,
 
+            #[cfg(feature = "midnight")]
+            Bootstrapper::MidnightRpc(p) => &mut p.output,
+
             #[cfg(feature = "hydra")]
             Bootstrapper::Hydra(p) => &mut p.output,
 
@@ -106,6 +115,9 @@ impl Bootstrapper {
 
             #[cfg(feature = "substrate")]
             Bootstrapper::SubstrateRpc(x) => gasket::runtime::spawn_stage(x, policy),
+
+            #[cfg(feature = "midnight")]
+            Bootstrapper::MidnightRpc(x) => gasket::runtime::spawn_stage(x, policy),
 
             #[cfg(feature = "hydra")]
             Bootstrapper::Hydra(x) => gasket::runtime::spawn_stage(x, policy),
@@ -142,6 +154,10 @@ pub enum Config {
     #[serde(rename = "substrate-rpc")]
     SubstrateRpc(substrate::Config),
 
+    #[cfg(feature = "midnight")]
+    #[serde(rename = "midnight-rpc")]
+    MidnightRpc(midnight::Config),
+
     #[cfg(feature = "hydra")]
     Hydra(hydra::Config),
 
@@ -171,6 +187,9 @@ impl Config {
 
             #[cfg(feature = "substrate")]
             Config::SubstrateRpc(c) => Ok(Bootstrapper::SubstrateRpc(c.bootstrapper(ctx)?)),
+
+            #[cfg(feature = "midnight")]
+            Config::MidnightRpc(c) => Ok(Bootstrapper::MidnightRpc(c.bootstrapper(ctx)?)),
 
             #[cfg(feature = "hydra")]
             Config::Hydra(c) => Ok(Bootstrapper::Hydra(c.bootstrapper(ctx)?)),
