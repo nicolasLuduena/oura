@@ -20,6 +20,7 @@ jobs:
   fmt:
     name: Rustfmt
     runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     steps:
       - uses: actions/checkout@v6
       # Installs the toolchain + components pinned in rust-toolchain.toml.
@@ -30,6 +31,7 @@ jobs:
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust toolchain
@@ -49,6 +51,7 @@ jobs:
   test:
     name: Test Suite
     runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust toolchain
@@ -66,6 +69,7 @@ jobs:
   protocol-next:
     name: Protocol compatibility (next Pallas)
     runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     env:
       PALLAS_NEXT: 1.5.0-rc.3
       RUSTFLAGS: --cfg pallas_next
@@ -87,6 +91,7 @@ jobs:
   check:
     name: Check (windows)
     runs-on: windows-latest
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     env:
       # `openssl-src` runs `perl` from PATH to configure vendored OpenSSL.
       # Under Git Bash that resolves to the MSYS Perl, which lacks
@@ -109,6 +114,7 @@ jobs:
   check-macos:
     name: Check (macos)
     runs-on: macos-15
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust toolchain
