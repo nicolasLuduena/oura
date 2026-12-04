@@ -136,8 +136,12 @@ fn parse(event: ChainEvent, read: Read) -> Result<Vec<ChainEvent>, WorkerError> 
         Record::Midnight(midnight::Record::RawTransaction(raw)) => {
             let read = read(&raw.bytes);
             let transaction = transaction_record(point, raw, read)?;
+            let events = transaction.contract_events();
 
-            Ok(vec![midnight::Record::Transaction(transaction).into()])
+            Ok(std::iter::once(midnight::Record::Transaction(transaction))
+                .chain(events.into_iter().map(midnight::Record::ContractEvent))
+                .map(Record::from)
+                .collect())
         }
         other => Ok(vec![other]),
     })
@@ -303,6 +307,95 @@ mod tests {
 
         assert_eq!(
             JsonValue::from(midnight::Record::Transaction(transaction)),
+            golden["record"]
+        );
+    }
+    fn preprod_ledger_8() -> RawTransaction {
+        RawTransaction {
+            extrinsic: 1,
+            block_time: None,
+            bytes: unhex(include_str!(
+                "../../../tests/midnight/preprod_transaction_ledger_8.hex"
+            )),
+            events: ExtrinsicEvents::Missing,
+        }
+    }
+
+    #[test]
+    fn a_real_ledger_8_transaction_reads_to_the_golden_record() {
+        let raw = preprod_ledger_8();
+        let read = ledger::read(&raw.bytes);
+        let transaction = transaction_record(&Point::Origin, raw, read).unwrap();
+
+        let golden: Value = serde_json::from_str(
+            include_str!("../../../tests/record_json/midnight_transaction_ledger_8.jsonl")
+                .lines()
+                .next()
+                .expect("the Ledger 8 golden line"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            JsonValue::from(midnight::Record::Transaction(transaction)),
+            golden["record"]
+        );
+    }
+
+    #[test]
+    fn a_real_transaction_emits_its_contract_event_after_it() {
+        let (raw, point) = preprod_transaction();
+        let event = ChainEvent::Apply(point.clone(), midnight::Record::RawTransaction(raw).into());
+
+        let out = parse(event, ledger::read).unwrap();
+
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(matches!(
+            out[0],
+            ChainEvent::Apply(_, Record::Midnight(midnight::Record::Transaction(_)))
+        ));
+        assert!(matches!(
+            out[1],
+            ChainEvent::Apply(_, Record::Midnight(midnight::Record::ContractEvent(_)))
+        ));
+    }
+
+    #[test]
+    fn an_undo_undoes_the_contract_event_then_the_transaction() {
+        let (raw, point) = preprod_transaction();
+        let event = ChainEvent::Undo(point.clone(), midnight::Record::RawTransaction(raw).into());
+
+        let out = parse(event, ledger::read).unwrap();
+
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(matches!(
+            out[0],
+            ChainEvent::Undo(_, Record::Midnight(midnight::Record::ContractEvent(_)))
+        ));
+        assert!(matches!(
+            out[1],
+            ChainEvent::Undo(_, Record::Midnight(midnight::Record::Transaction(_)))
+        ));
+    }
+
+    #[test]
+    fn a_real_contract_event_reads_to_the_golden_record() {
+        let (raw, point) = preprod_transaction();
+        let read = ledger::read(&raw.bytes);
+        let transaction = transaction_record(&point, raw, read).unwrap();
+        let events = transaction.contract_events();
+
+        assert_eq!(events.len(), 1);
+
+        let golden: Value = serde_json::from_str(
+            include_str!("../../../tests/record_json/midnight_contract_event.jsonl")
+                .lines()
+                .next()
+                .expect("the contract event golden line"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            JsonValue::from(midnight::Record::ContractEvent(events[0].clone())),
             golden["record"]
         );
     }
