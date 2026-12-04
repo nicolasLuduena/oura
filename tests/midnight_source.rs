@@ -1151,6 +1151,441 @@ async fn follow_all(
     events
 }
 
+fn parent_point(height: u64) -> Point {
+    let parent = preprod_block(height)["chain_getBlock"]["block"]["header"]["parentHash"].clone();
+    let parent = hex::decode(parent.as_str().unwrap().trim_start_matches("0x")).unwrap();
+
+    Point::Specific(height - 1, parent)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_metadata_arrives_before_the_first_block_at_the_point_of_its_parent() {
+    let session = Session::open(heads(&[3379899])).then_when_idle(heads(&[3379900]));
+    let node = node(vec![], vec![session]).await;
+
+    let events = follow_all(node, IntersectConfig::Tip, vec![], 3).await;
+
+    assert_eq!(
+        trace(&events),
+        [
+            "metadata 2001100 at 3379898",
+            "block 3379899 v2001100",
+            "block 3379900 v2001100",
+        ]
+    );
+
+    // The metadata names the block before the first one sent, so a cursor
+    // that saves it still starts from the first block.
+    assert_eq!(events[0].point(), &parent_point(3379899));
+
+    match events[0].record() {
+        Some(Record::Midnight(midnight::Record::Metadata(metadata))) => {
+            assert_eq!(metadata.bytes, preprod_metadata());
+        }
+        other => panic!("expected metadata, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_metadata_is_fetched_once_for_blocks_of_one_runtime_version() {
+    let session = Session::open(heads(&[3379899])).then_when_idle(heads(&[3379903]));
+    let (node, requests) = node_with_requests(vec![], vec![session]).await;
+
+    let events = follow_all(node, IntersectConfig::Tip, vec![], 6).await;
+
+    let mut wanted = vec!["metadata 2001100 at 3379898".to_owned()];
+    wanted.extend((3379899..=3379903).map(|height| format!("block {height} v2001100")));
+
+    assert_eq!(trace(&events), wanted);
+    assert_eq!(requests.count_method("state_getMetadata"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_runtime_upgrade_sends_the_new_metadata_before_its_first_block() {
+    let chain = chain_with_versions(&[1, 1, 1, 2, 2, 3]);
+    let session = Session::open(vec![chain[5].clone()]);
+    let (node, requests) = node_with_requests(chain, vec![session]).await;
+
+    let events = follow_all(node, IntersectConfig::Origin, vec![], 9).await;
+
+    assert_eq!(
+        trace(&events),
+        [
+            "metadata 1 at origin",
+            "block 0 v1",
+            "block 1 v1",
+            "block 2 v1",
+            "metadata 2 at 2",
+            "block 3 v2",
+            "block 4 v2",
+            "metadata 3 at 4",
+            "block 5 v3",
+        ]
+    );
+
+    let bytes: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event.record() {
+            Some(Record::Midnight(midnight::Record::Metadata(metadata))) => {
+                Some(metadata.bytes.clone())
+            }
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(bytes, [metadata_of(1), metadata_of(2), metadata_of(3)]);
+    assert_eq!(requests.count_method("state_getMetadata"), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_catch_up_across_runtime_upgrades_sends_each_version_s_metadata_once() {
+    let mut versions = vec![1; 60];
+    versions.extend([2; 60]);
+    versions.extend([3; 60]);
+
+    let chain = chain_with_versions(&versions);
+    let session = Session::open(vec![chain[179].clone()]);
+    let (node, requests) = node_with_requests(chain, vec![session]).await;
+
+    let events = follow_all(node, IntersectConfig::Origin, vec![], 183).await;
+
+    let metadata: Vec<_> = trace(&events)
+        .into_iter()
+        .filter(|event| event.starts_with("metadata"))
+        .collect();
+
+    assert_eq!(
+        metadata,
+        [
+            "metadata 1 at origin",
+            "metadata 2 at 59",
+            "metadata 3 at 119"
+        ]
+    );
+    assert_eq!(events.len(), 183);
+    assert_eq!(requests.count_method("state_getMetadata"), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_across_a_runtime_upgrade_sends_the_older_metadata_again() {
+    // Block 2 enacts an upgrade, so blocks 3 and 4 are of version 2. The fork
+    // leaves after block 1, before the upgrade, and stays on version 1.
+    let chain = chain_with_versions(&[1, 1, 1, 2, 2]);
+    let fork = fork_with_versions(&chain[1], &[1, 1, 1, 1]);
+
+    let session = Session::open(vec![chain[4].clone()]).then_after(5, vec![fork[3].clone()]);
+    let (node, requests) =
+        node_with_requests([chain.clone(), fork.clone()].concat(), vec![session]).await;
+
+    let events = follow_all(node, IntersectConfig::Origin, vec![], 13).await;
+
+    assert_eq!(
+        trace(&events),
+        [
+            "metadata 1 at origin",
+            "block 0 v1",
+            "block 1 v1",
+            "block 2 v1",
+            "metadata 2 at 2",
+            "block 3 v2",
+            "block 4 v2",
+            "reset 1",
+            "metadata 1 at 1",
+            "block 2 v1",
+            "block 3 v1",
+            "block 4 v1",
+            "block 5 v1",
+        ]
+    );
+
+    // Each version's metadata is fetched once: the second time, version 1's
+    // is sent from what the source kept.
+    assert_eq!(requests.count_method("state_getMetadata"), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_across_an_upgrade_through_a_rollback_buffer_is_parsed_once_in_order() {
+    // The fork leaves after block 2 and upgrades at block 4, which the chain
+    // it leaves never did.
+    let chain = chain_with_versions(&[1, 1, 1, 1, 1]);
+    let fork = fork_with_versions(&chain[2], &[1, 2, 2, 2]);
+
+    let session = Session::open(vec![chain[4].clone()]).then_after(5, vec![fork[3].clone()]);
+    let node = node([chain.clone(), fork.clone()].concat(), vec![session]).await;
+
+    let mut events = follow_all(node, IntersectConfig::Origin, vec![], 13).await;
+
+    assert_eq!(
+        trace(&events),
+        [
+            "metadata 1 at origin",
+            "block 0 v1",
+            "block 1 v1",
+            "block 2 v1",
+            "block 3 v1",
+            "block 4 v1",
+            "reset 2",
+            "metadata 1 at 2",
+            "block 3 v1",
+            "metadata 2 at 3",
+            "block 4 v2",
+            "block 5 v2",
+            "block 6 v2",
+        ]
+    );
+
+    // The fake node's metadata of a made-up version is not real metadata.
+    // Made-up blocks hold no extrinsics, so the preprod metadata reads them
+    // whatever their version.
+    for event in &mut events {
+        if let ChainEvent::Apply(_, Record::Midnight(midnight::Record::Metadata(metadata))) = event
+        {
+            metadata.bytes = preprod_metadata();
+        }
+    }
+
+    // The fork takes back 2 blocks, which the buffer still held, so the sink
+    // sees only the final chain, less the newest 2 blocks the buffer holds.
+    let final_chain = [&chain[..3], &fork[..2]].concat();
+
+    // The buffer passes on those blocks and 3 metadata records.
+    let buffered = common::run_stage_on(
+        common::midnight::PREPROD,
+        rollback_buffer(2),
+        events,
+        Some(final_chain.len() + 3),
+    )
+    .await;
+
+    let parse_block = oura::filters::Config::MidnightParseBlock(Default::default());
+    let running = common::run_stage_live(
+        common::midnight::PREPROD,
+        parse_block,
+        buffered,
+        Some(final_chain.len()),
+    )
+    .await;
+
+    let parsed: Vec<_> = running
+        .out
+        .iter()
+        .map(|event| match event {
+            ChainEvent::Apply(point, Record::Midnight(midnight::Record::ParsedBlock(block))) => {
+                assert_eq!(point.index(), block.header.height);
+                assert!(block.extrinsics.is_empty());
+
+                (
+                    block.header.height,
+                    format!("0x{}", hex::encode(block.header.hash)),
+                )
+            }
+            other => panic!("expected a parsed block, got {other:?}"),
+        })
+        .collect();
+
+    assert_eq!(parsed, positions_of(&final_chain));
+    assert_eq!(running.tether.end_cause(), None, "the filter stopped");
+
+    running.tether.dismiss_stage().ok();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resume_sends_the_metadata_again_before_the_first_block() {
+    let session = Session::open(heads(&[3379903]));
+    let node = node(vec![], vec![session]).await;
+
+    let saved = vec![point_at(3379901), point_at(3379900)];
+    let events = follow_all(node, IntersectConfig::Tip, saved, 3).await;
+
+    assert_eq!(
+        trace(&events),
+        [
+            "metadata 2001100 at 3379901",
+            "block 3379902 v2001100",
+            "block 3379903 v2001100",
+        ]
+    );
+    assert_eq!(events[0].point(), &point_at(3379901));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_header_that_does_not_name_its_runtime_version_takes_it_from_the_node() {
+    // Made-up blocks have no digest logs, so the source asks the node which
+    // runtime version is in the state each block was built on.
+    let chain = made_up_chain(3);
+    let session = Session::open(vec![chain[2].clone()]);
+    let node = node(chain, vec![session]).await;
+
+    let events = follow_all(node, IntersectConfig::Origin, vec![], 4).await;
+
+    assert_eq!(
+        trace(&events),
+        [
+            "metadata 2001100 at origin",
+            "block 0 v2001100",
+            "block 1 v2001100",
+            "block 2 v2001100",
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn metadata_of_another_version_than_the_header_names_stops_the_source() {
+    // The header of block 1 says version 2, but the state it was built on,
+    // block 0's, holds version 1.
+    let mut chain = chain_with_versions(&[1, 2]);
+    chain[0]["state_version"] = json!(1);
+
+    let session = Session::open(vec![chain[1].clone()]);
+    let node = node(chain, vec![session]).await;
+
+    let (mut output, tether) = start_from(node, IntersectConfig::Origin, vec![], 2);
+    let events = take_all(&mut output, 2).await;
+    let end = end_of(&tether).await;
+
+    assert_eq!(trace(&events), ["metadata 1 at origin", "block 0 v1"]);
+    assert_eq!(end, Some(gasket::runtime::EndCause::Errored));
+    assert!(!sends_more(&mut output).await, "block 1 was sent");
+}
+
+/// The runtime events each raw block carries, by height.
+fn events_carried(events: &[ChainEvent]) -> Vec<(u64, Vec<u8>)> {
+    events
+        .iter()
+        .map(|event| match event {
+            ChainEvent::Apply(point, Record::Midnight(midnight::Record::RawBlock(block))) => {
+                (point.index(), block.events.clone())
+            }
+            other => panic!("expected a raw Midnight block, got {other:?}"),
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_raw_block_carries_its_runtime_events_as_the_node_gives_them() {
+    let session = Session::open(heads(&[3379899])).then_when_idle(heads(&[3379903]));
+    let (node, requests) = node_with_requests(vec![], vec![session]).await;
+
+    let events = follow(node, 5).await;
+
+    let expected: Vec<_> = (3379899..=3379903)
+        .map(|height| (height, preprod_events(height)))
+        .collect();
+
+    assert_eq!(events_carried(&events), expected);
+
+    // Each block's events are read from its own state, once.
+    for height in 3379899..=3379903 {
+        let hash = preprod_block(height)["hash"].clone();
+        assert_eq!(requests.count_events(&hash), 1, "height {height}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_block_whose_state_holds_no_events_carries_an_empty_list() {
+    // Made-up blocks have no events, so the node gives null for them.
+    let chain = made_up_chain(3);
+    let session = Session::open(vec![chain[2].clone()]);
+    let node = node(chain.clone(), vec![session]).await;
+
+    let events = follow_from(node, IntersectConfig::Origin, vec![], 3).await;
+
+    assert_eq!(
+        events_carried(&events),
+        [(0, vec![0x00]), (1, vec![0x00]), (2, vec![0x00])]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn runtime_events_the_node_cannot_give_stop_the_source_once_retries_run_out() {
+    // A pruned node: it has the block at height 60, but has thrown away the
+    // state its events are in.
+    let mut chain = made_up_chain(200);
+    chain[60]["events_unavailable"] = json!(1000);
+
+    let sessions = reconnecting(20, vec![chain[199].clone()]);
+    let (node, requests) = node_with_requests(chain.clone(), sessions).await;
+
+    let (mut output, tether) = start_from(node, IntersectConfig::Origin, vec![], 3);
+    let events = take(&mut output, 60).await;
+    let end = end_of(&tether).await;
+
+    assert_eq!(positions(&events), positions_of(&chain[..60]));
+    assert_eq!(end, Some(gasket::runtime::EndCause::Errored));
+    assert!(!sends_more(&mut output).await, "a block past 59 was sent");
+    assert_eq!(requests.count_events(&chain[60]["hash"]), 4);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn runtime_events_asked_for_again_are_sent_once_and_in_order() {
+    // The node cannot give the events of the block at height 60 the first
+    // two times it is asked, then gives them.
+    let mut chain = made_up_chain(200);
+    chain[60]["events_unavailable"] = json!(2);
+
+    let session = Session::open(vec![chain[199].clone()]);
+    let node = node(chain.clone(), vec![session]).await;
+
+    let (mut output, tether) = start_from(node, IntersectConfig::Origin, vec![], 3);
+    let events = take(&mut output, 200).await;
+    tether.dismiss_stage().ok();
+
+    assert_eq!(positions(&events), positions_of(&chain));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn heads_announced_during_a_catch_up_are_followed_from_the_newest_only() {
+    let chain = made_up_chain(120);
+
+    // While the source catches up to block 70, the node announces a block of
+    // a fork it then leaves, and then each block from 71 to 119. A node that
+    // keeps every block still serves the dead fork's block by its hash.
+    let dead = fork_after(&chain[54], 60);
+    let mut announced = vec![dead[5].clone()];
+    announced.extend_from_slice(&chain[71..]);
+
+    let session = Session::open(vec![chain[70].clone()]).then_after(10, announced);
+    let (node, requests) =
+        node_with_requests([chain.clone(), dead.clone()].concat(), vec![session]).await;
+
+    let events = follow_from(node, IntersectConfig::Origin, vec![], 120).await;
+
+    // The newest head leads on: no reset, and each block is read once.
+    assert_eq!(moves(&events), applies(&chain));
+    assert_eq!(requests.count_method("chain_getBlock"), chain.len());
+
+    for block in &dead {
+        assert_eq!(requests.count("chain_getBlock", &block["hash"]), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_head_whose_block_the_node_no_longer_has_is_skipped() {
+    let chain = made_up_chain(60);
+
+    // The node announces the head of a fork during the catch-up, then leaves
+    // the fork and prunes its blocks, so it has no block for that head. Once
+    // asked for it, it announces the head of the chain it went on with.
+    let mut abandoned = fork_after(&chain[57], 59);
+    for block in &mut abandoned {
+        block["unavailable"] = json!(1000);
+    }
+
+    let session = Session::open(vec![chain[55].clone()])
+        .then_after(10, vec![abandoned[1].clone()])
+        .then_after(52, vec![chain[59].clone()]);
+    let node = node([chain.clone(), abandoned].concat(), vec![session]).await;
+
+    // No retries: a step that failed would stop the source.
+    let (mut output, tether) = start_from(node, IntersectConfig::Origin, vec![], 0);
+    let events = take(&mut output, 60).await;
+
+    assert_eq!(moves(&events), applies(&chain));
+    assert_eq!(tether.end_cause(), None, "the source stopped");
+
+    tether.dismiss_stage().ok();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn after_a_dropped_connection_the_blocks_missed_are_filled_in() {
     let sessions = vec![
