@@ -7,9 +7,17 @@
 mod block;
 mod bounds;
 mod metadata;
+mod network;
+mod rpc;
+mod trail;
 
 pub use block::{parse_hash, Block, BlockRef, Hash, Header};
 pub use metadata::{Call, Event, Extrinsic, Metadata, Phase};
+pub use network::{Network, WrongNetwork};
+pub use rpc::Client;
+pub use trail::{
+    find_start, rejoin, Found, Place, Rejoin, RejoinError, StartOnNode, Step, TooDeep, Trail,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
