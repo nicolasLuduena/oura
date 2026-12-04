@@ -5,13 +5,11 @@
 //! `tests/midnight/`, plus any blocks a test makes up: blocks of another
 //! fork, or a whole made-up chain from a genesis block. A test can make the
 //! node change fork while the source follows it.
-//!
-//! The last tests run a whole pipeline against the node: a `daemon.toml`
-//! read as `oura daemon` reads it, and the source, filters, sink and cursor
-//! it names, wired as the daemon wires them.
 
 #![cfg(feature = "midnight")]
 #![allow(dead_code)]
+
+mod common;
 
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -1019,6 +1017,38 @@ async fn events_of_a_fork() -> Vec<ChainEvent> {
 
 fn rollback_buffer(min_depth: usize) -> oura::filters::Config {
     oura::filters::Config::RollbackBuffer(oura::filters::rollback_buffer::Config { min_depth })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_buffer_as_deep_as_the_fork_hides_it_from_the_sink() {
+    let events = events_of_a_fork().await;
+    assert_eq!(events.len(), 11);
+
+    // The fork takes back 2 blocks, heights 4 and 5.
+    let delivered = common::run_stage(rollback_buffer(2), events.clone(), Some(6)).await;
+
+    // The final chain is the blocks up to height 3, then the fork's 4 to 7.
+    // The newest 2 of them are still held.
+    let mut final_chain = events[..4].to_vec();
+    final_chain.extend_from_slice(&events[7..]);
+
+    assert_eq!(moves(&delivered), moves(&final_chain[..6]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_deeper_than_the_rollback_buffer_reaches_the_sink_as_a_reset() {
+    let events = events_of_a_fork().await;
+    assert_eq!(events.len(), 11);
+
+    // The fork takes back 2 blocks, one more than the buffer holds.
+    let delivered = common::run_stage(rollback_buffer(1), events.clone(), Some(9)).await;
+
+    // Height 5 was still held when the reset to height 3 came. Height 4 had
+    // been delivered, so the reset goes on.
+    let mut wanted = moves(&events[..5]);
+    wanted.extend(moves(&events[6..10]));
+
+    assert_eq!(moves(&delivered), wanted);
 }
 
 #[tokio::test(flavor = "multi_thread")]
