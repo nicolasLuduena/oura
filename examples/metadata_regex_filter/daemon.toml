@@ -1,4 +1,4 @@
-[chain]
+[chain.Cardano]
 type = "preprod"
 
 [source]
