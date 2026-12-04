@@ -33,6 +33,17 @@ midnight = [
     "tokio-tungstenite",
     "tokio-tungstenite/rustls-tls-webpki-roots",
     "futures-util",
+    "dep:midnight-base-crypto",
+    "dep:midnight-coin-structure",
+    "dep:midnight-ledger-v9",
+    "dep:midnight-onchain-runtime",
+    "dep:midnight-onchain-state",
+    "dep:midnight-onchain-vm",
+    "dep:midnight-serialize",
+    "dep:midnight-storage",
+    "dep:midnight-storage-core",
+    "dep:midnight-transient-crypto",
+    "dep:midnight-zswap",
 ]
 # kafka's only TLS backend is openssl-sys; pull vendored OpenSSL alongside it so
 # `--features kafka` (and `--all-features`) build on targets without a system
@@ -127,6 +138,22 @@ bitcoind-async-client = { version = "0.6.0", optional = true }
 corepc-types = { version = "0.10.1", optional = true }
 alloy = { version = "1.0.38", features = ["provider-ws"], optional = true }
 subxt = { version = "0.44.0", optional = true }
+# The Midnight ledger, to read the transactions inside Midnight blocks. Every
+# crate that defines a type a transaction is written with is pinned to the
+# exact version the Midnight node builds Ledger 9 with: another version may
+# read the same bytes differently, or not at all.
+midnight-base-crypto = { version = "=1.1.1", optional = true, default-features = false }
+midnight-coin-structure = { version = "=3.0.1", optional = true }
+midnight-ledger-v9 = { version = "=1.0.1", optional = true, default-features = false }
+midnight-onchain-runtime = { version = "=4.0.1", optional = true, default-features = false }
+midnight-onchain-state = { version = "=4.0.1", optional = true, default-features = false }
+midnight-onchain-vm = { version = "=4.0.1", optional = true, default-features = false }
+midnight-serialize = { version = "=1.2.1", optional = true }
+midnight-storage = { version = "=3.0.0", optional = true }
+midnight-storage-core = { version = "=1.2.3", optional = true, default-features = false }
+midnight-transient-crypto = { version = "=3.0.1", optional = true }
+midnight-zswap = { version = "=9.0.1", optional = true, default-features = false }
+
 # Midnight's runtime metadata and SCALE codec, to read its blocks, extrinsics
 # and runtime events.
 frame-metadata = { version = "23.0.1", optional = true }
