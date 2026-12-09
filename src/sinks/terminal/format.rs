@@ -2,7 +2,6 @@ use std::fmt::{Display, Write};
 
 use crossterm::style::{Attribute, Color, Stylize};
 use pallas::ledger::traverse as trv;
-use pallas::network::miniprotocols::Point;
 use tracing::error;
 use unicode_truncate::UnicodeTruncateStr;
 
@@ -184,12 +183,13 @@ impl LogLine {
     pub fn reset(point: Point) -> LogLine {
         let mut log = LogLine::new("RESET", Color::DarkRed);
 
-        match point {
+        match &point {
             Point::Origin => {
                 log.content = "origin".to_string();
             }
-            Point::Specific(slot, hash) => {
-                let hash = hex::encode(hash);
+            point => {
+                let slot = point.index();
+                let hash = hex::encode(point.id());
                 log.content = format!("slot: {slot}, hash: {hash}");
             }
         }

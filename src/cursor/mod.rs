@@ -1,5 +1,4 @@
 use gasket::{messaging::InputPort, runtime::Tether};
-use pallas::network::miniprotocols::Point;
 use serde::Deserialize;
 
 use crate::framework::*;
