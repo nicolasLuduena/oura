@@ -70,16 +70,3 @@ and adds the warm-up delay again.
 The buffer lives in memory only. When Oura stops, the blocks it held are lost, but they were
 never delivered, so the cursor never moved past them: with a
 [cursor](/oura/v2/advanced/stateful_cursor) that saves to disk, a restart reads them again.
-
-:::caution[Known limitation: a deep rollback shortly after a restart may not reach the sink]
-The buffer learns where the sink is from the blocks it forwards while it is running. On
-startup it does not know the position held by the persisted cursor, so until it forwards its
-first block it treats the sink as being at the chain origin.
-
-If Oura restarts from a non-origin cursor and the chain rolls back deeper than that cursor
-before the buffer has forwarded its first block, the rollback is treated as if it were still
-inside the buffer and is not sent on. The sink can then keep records from the orphaned branch.
-
-This affects the window right after a restart, before the buffer has sent its first block. A
-stateful sink that restarts during a deep reorg can therefore be left out of sync.
-:::
