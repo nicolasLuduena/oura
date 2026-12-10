@@ -215,9 +215,7 @@ fn parse(event: ChainEvent) -> Result<Vec<ChainEvent>, WorkerError> {
                 let read = ledger::read_system(&raw.bytes);
                 let transaction = system_record(point, raw, read)?;
 
-                Ok(vec![
-                    midnight::Record::SystemTransaction(transaction).into(),
-                ])
+                Ok(vec![midnight::Record::SystemTransaction(transaction).into()])
             }
         },
         other => Ok(vec![other]),
