@@ -1,34 +1,12 @@
 use std::path::PathBuf;
 
 use gasket::framework::*;
-use pallas::network::miniprotocols::Point;
 use serde::Deserialize;
 use tokio::select;
 
 use crate::framework::*;
 
-fn breadcrumbs_to_data(crumbs: &Breadcrumbs) -> Vec<(u64, String)> {
-    crumbs
-        .points()
-        .into_iter()
-        .filter_map(|p| match p {
-            Point::Origin => None,
-            Point::Specific(slot, hash) => Some((slot, hex::encode(hash))),
-        })
-        .collect()
-}
-
-fn breadcrumbs_from_data(data: Vec<(u64, String)>, max: usize) -> Result<Breadcrumbs, Error> {
-    let points: Vec<_> = data
-        .into_iter()
-        .map::<Result<_, Error>, _>(|(slot, hash)| {
-            let hash = hex::decode(hash).map_err(Error::custom)?;
-            Ok(Point::Specific(slot, hash))
-        })
-        .collect::<Result<_, _>>()?;
-
-    Ok(Breadcrumbs::from_points(points, max))
-}
+use super::{breadcrumbs_from_data, breadcrumbs_to_data};
 
 pub enum Unit {
     Track(Point),
@@ -149,5 +127,48 @@ impl Config {
         };
 
         Ok(stage)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A cursor file as Oura has always written it: newest point first, each
+    /// one a slot and a hex hash.
+    const SAVED: &str = r#"[
+  [
+    149077346,
+    "b8f8f6b4d7b0f8a0b2f45c1e7e8b5c4bb1d7a2b5b2a9e8d2a4c6c1d5b3e7f9a1"
+  ],
+  [
+    149077320,
+    "5ec7ef6a3f1e2a9c2b7d9d1e5a2b5f8c6d3e4a1b9c7d2e8f0a3b6c5d4e1f2a9b"
+  ]
+]"#;
+
+    fn config_for(path: &std::path::Path) -> Config {
+        Config {
+            path: Some(path.to_path_buf()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn loads_a_cursor_file_written_by_earlier_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cursor.json");
+        std::fs::write(&path, SAVED).unwrap();
+
+        let crumbs = config_for(&path).initial_load().unwrap();
+
+        let points = crumbs.points();
+        assert_eq!(points.len(), 2);
+        assert_eq!(points[0].index(), 149077346);
+        assert_eq!(
+            hex::encode(points[0].id()),
+            "b8f8f6b4d7b0f8a0b2f45c1e7e8b5c4bb1d7a2b5b2a9e8d2a4c6c1d5b3e7f9a1"
+        );
+        assert_eq!(points[1].index(), 149077320);
     }
 }

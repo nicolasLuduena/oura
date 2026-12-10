@@ -6,6 +6,8 @@ use crate::framework::*;
 //#[cfg(target_family = "unix")]
 //pub mod n2c;
 
+mod pallas_point;
+
 pub mod n2c;
 pub mod n2n;
 

@@ -72,7 +72,7 @@ impl gasket::framework::Worker<Stage> for Worker {
             ChainEvent::Apply(point, _) => {
                 self.blocks += 1;
                 stage.block_count.inc(1);
-                stage.latest_slot.set(point.slot_or_default() as i64);
+                stage.latest_slot.set(point.index() as i64);
                 point.clone()
             }
             ChainEvent::Undo(point, _) => point.clone(),
@@ -84,7 +84,7 @@ impl gasket::framework::Worker<Stage> for Worker {
         if should_finalize(&stage.finalize, &point, self.blocks) {
             info!(
                 blocks = self.blocks,
-                slot = point.slot_or_default(),
+                slot = point.index(),
                 "work-stats finalization policy reached, stopping pipeline"
             );
             self.finished = true;

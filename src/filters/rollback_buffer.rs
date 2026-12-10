@@ -1,11 +1,27 @@
 use std::collections::HashMap;
 
 use gasket::framework::*;
-use pallas::network::miniprotocols::{chainsync, Point};
+use pallas::network::miniprotocols::{chainsync, Point as PallasPoint};
 use serde::Deserialize;
 use tracing::info;
 
 use crate::framework::*;
+
+/// The Pallas point for `point`, for the Pallas rollback buffer.
+fn to_pallas(point: &Point) -> PallasPoint {
+    match point {
+        Point::Origin => PallasPoint::Origin,
+        Point::Specific(slot, hash) => PallasPoint::Specific(*slot, hash.clone()),
+    }
+}
+
+/// The framework point for `point`, for the records keyed by it.
+fn from_pallas(point: PallasPoint) -> Point {
+    match point {
+        PallasPoint::Origin => Point::Origin,
+        PallasPoint::Specific(slot, hash) => Point::Specific(slot, hash),
+    }
+}
 
 #[derive(Stage)]
 #[stage(name = "rollback-buffer", unit = "ChainEvent", worker = "Worker")]
@@ -43,10 +59,11 @@ impl gasket::framework::Worker<Stage> for Worker {
         match unit {
             ChainEvent::Apply(point, record) => {
                 self.events.insert(point.clone(), record.clone());
-                self.buffer.roll_forward(point.clone());
+                self.buffer.roll_forward(to_pallas(point));
 
                 let ready = self.buffer.pop_with_depth(stage.min_depth);
                 for point in ready {
+                    let point = from_pallas(point);
                     if let Some(record) = self.events.remove(&point) {
                         stage
                             .output
@@ -56,11 +73,10 @@ impl gasket::framework::Worker<Stage> for Worker {
                     }
                 }
             }
-            ChainEvent::Undo(point, record) => match self.buffer.roll_back(point) {
+            ChainEvent::Undo(point, record) => match self.buffer.roll_back(&to_pallas(point)) {
                 chainsync::RollbackEffect::Handled => {
                     info!(?point, "handled rollback within buffer");
-                    self.events
-                        .retain(|x, _| x.slot_or_default() <= point.slot_or_default());
+                    self.events.retain(|x, _| x.index() <= point.index());
                 }
                 chainsync::RollbackEffect::OutOfScope => {
                     info!("rollback out of buffer scope, sending event down the pipeline");
@@ -73,11 +89,10 @@ impl gasket::framework::Worker<Stage> for Worker {
                 }
             },
             ChainEvent::Reset(point) => {
-                match self.buffer.roll_back(point) {
+                match self.buffer.roll_back(&to_pallas(point)) {
                     chainsync::RollbackEffect::Handled => {
                         info!(?point, "handled reset rollback within buffer");
-                        self.events
-                            .retain(|x, _| x.slot_or_default() < point.slot_or_default());
+                        self.events.retain(|x, _| x.index() < point.index());
                     }
                     chainsync::RollbackEffect::OutOfScope => {
                         info!("reset rollback out of buffer scope");

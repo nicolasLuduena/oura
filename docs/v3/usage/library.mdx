@@ -21,3 +21,28 @@ oura = { git = "https://github.com/txpipe/oura.git", branch = "v3" }
 ### Example
 
 Follow the example code and the dependencies used to build a custom filter and sink. [Example Code](https://github.com/txpipe/oura/tree/v3/examples/lib).
+
+## Positions in the chain
+
+Every event carries a `Point` from `oura::framework`. A point is either `Point::Origin`, the
+start of the chain, or `Point::Specific(number, id)`, a block named by its number and its id
+bytes. On Cardano the number is the slot and the id is the block hash.
+
+Read a point with `index()` and `id()`. They return `0` and an empty slice for the origin.
+
+```rust
+use oura::framework::*;
+
+fn describe(point: &Point) -> String {
+    match point {
+        Point::Origin => "origin".to_string(),
+        point => format!("{} {}", point.index(), hex::encode(point.id())),
+    }
+}
+```
+
+The example's `hex::encode(point.id())` needs the `hex` crate in your project; Oura does not
+re-export it.
+
+Oura's sources convert from Pallas's own point type before an event leaves them. If you write
+a Cardano source of your own on top of Pallas, use `Point::from` to do the same.

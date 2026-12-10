@@ -1,7 +1,6 @@
 //! A noop sink used as example and placeholder for other sinks
 
 use gasket::framework::*;
-use pallas::network::miniprotocols::Point;
 use serde::Deserialize;
 use tracing::debug;
 
@@ -27,7 +26,7 @@ impl gasket::framework::Worker<Stage> for Worker {
         debug!(?unit, "message received");
         stage.ops_count.inc(1);
 
-        stage.latest_block.set(unit.slot_or_default() as i64);
+        stage.latest_block.set(unit.index() as i64);
         stage.cursor.send(unit.clone().into()).await.or_panic()?;
 
         Ok(())
