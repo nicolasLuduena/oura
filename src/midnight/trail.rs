@@ -145,7 +145,7 @@ impl Trail {
         not_past && !self.has_height(head.number)
     }
 
-    /// The error for a fork whose block `lowest` has a parent lower than
+    /// The error for a fork whose lowest block, `lowest`, has a parent below
     /// every block on the trail, as [`Step::Beyond`] reports.
     pub fn too_deep(&self, lowest: BlockRef) -> TooDeep {
         TooDeep {
@@ -156,8 +156,8 @@ impl Trail {
     }
 }
 
-/// A fork that leaves a [`Trail`] further back than its lowest block, so
-/// where the fork meets the trail cannot be told.
+/// A fork that cannot be followed: it joins the chain below every block the
+/// source remembers, at a block the source never sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TooDeep {
     /// The lowest block of the new fork found.
@@ -183,7 +183,8 @@ impl std::fmt::Display for TooDeep {
             "the Midnight node changed to a fork that leaves the blocks followed before the \
              lowest one remembered, {remembered}: {lowest} of the new fork has another parent. \
              Only the last {capacity} blocks followed are remembered, so where the forks meet \
-             cannot be told"
+             cannot be told, and switching to it would drop the blocks between. The source stops \
+             here; start it again from a cursor or [intersect] inside the blocks it followed"
         )
     }
 }
@@ -191,7 +192,10 @@ impl std::fmt::Display for TooDeep {
 impl std::error::Error for TooDeep {}
 
 /// A search for where a block of the node's chain joins a [`Trail`]: from
-/// that block back through its parents, until a parent is on the trail.
+/// that block back through its parents, until a parent is on the trail, or
+/// the search leaves it. Leaving it means the new fork joins the chain below
+/// every block remembered, at a block the source never sent, which it cannot
+/// reset the sink to.
 ///
 /// The search does not talk to the node. It says which parent it needs next,
 /// and the caller fetches it and adds it. Each parent must be one block lower
@@ -211,11 +215,11 @@ pub enum Step {
     /// The parent of the lowest block found so far, with this hash, is
     /// needed: fetch it and [`Rejoin::add`] it.
     Fetch(Hash),
-    /// The blocks found join the trail after this block, which is on both
-    /// chains. [`Rejoin::found`] gives them.
+    /// The blocks found follow this block, which is on the trail and on the
+    /// new chain. [`Rejoin::found`] gives them.
     Joined(BlockRef),
-    /// The lowest block found, this one, has a parent lower than every block
-    /// on the trail, so where its chain meets the trail cannot be told.
+    /// The lowest block found follows a block below the trail, which the
+    /// source never sent: where the new chain meets the trail cannot be told.
     Beyond(BlockRef),
 }
 
@@ -229,6 +233,12 @@ impl Rejoin {
     }
 
     /// What the search needs next, or what it found.
+    ///
+    /// The search only ever joins after a block on the trail, which is a
+    /// block the source sent. When it leaves the trail, its lowest block
+    /// follows a block the source never sent, and there is no point to reset
+    /// the sink to that is on both chains: resetting to it would drop the new
+    /// chain's blocks between the real fork point and it.
     pub fn step(&self, trail: &Trail) -> Step {
         let lowest = &self.lowest.header;
 
@@ -272,7 +282,7 @@ impl Rejoin {
 }
 
 /// What a [`Rejoin`] found: the blocks that join the trail, lowest first, and
-/// the block on the trail they follow.
+/// the block they follow, which is on the trail.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Found {
     pub after: BlockRef,
@@ -285,13 +295,16 @@ pub enum RejoinError {
     /// The node could not give a parent, or gave a block that is not it.
     #[error(transparent)]
     Node(#[from] Error),
-    /// The block's chain leaves the trail before its lowest block.
+    /// The new fork joins the chain below every block remembered, where the
+    /// source never sent one.
     #[error(transparent)]
     TooDeep(#[from] TooDeep),
 }
 
 /// Finds where `block` joins `trail`, fetching its parents from `client` as a
-/// [`Rejoin`] asks for them.
+/// [`Rejoin`] asks for them. A fork that joins the chain below the trail is
+/// refused: the block it joins after was never sent, so resetting to it would
+/// drop the fork's blocks between the real fork point and it.
 pub async fn rejoin(
     client: &mut Client,
     trail: &Trail,
@@ -563,14 +576,30 @@ mod tests {
     }
 
     #[test]
-    fn a_fork_deeper_than_the_trail_is_beyond_it() {
+    fn a_fork_deeper_than_the_trail_is_refused() {
         let blocks = chain([0; 32], 0, 9, 1);
         let trail = trail_of(&blocks, 4);
         let fork = chain(blocks[4].hash(), 5, 12, 2);
 
+        // The search leaves the trail at block 7, whose parent is fork block
+        // 6: the source never sent that block, so it cannot reset the sink to
+        // it. Block 6 is where the fork leaves the chain the source sent, and
+        // resetting to it would drop it.
         assert_eq!(
             search(&trail, &fork, fork[7].clone()),
             Err(fork[2].header.block_ref())
+        );
+    }
+
+    #[test]
+    fn the_genesis_block_off_the_trail_is_refused() {
+        let blocks = chain([0; 32], 0, 9, 1);
+        let trail = trail_of(&blocks, 4);
+        let other = chain([0; 32], 0, 3, 2);
+
+        assert_eq!(
+            search(&trail, &other, other[3].clone()),
+            Err(other[3].header.block_ref())
         );
     }
 
