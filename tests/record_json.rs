@@ -494,4 +494,28 @@ mod midnight_records {
             })
         );
     }
+    #[test]
+    fn midnight_raw_block_json() {
+        assert_golden_on(
+            Chain::default(),
+            "midnight_raw_block.jsonl",
+            vec![
+                ChainEvent::Apply(point(3379901), raw_block(3379901).into()),
+                ChainEvent::Undo(point(3379901), raw_block(3379901).into()),
+                ChainEvent::Reset(point(3379901)),
+            ],
+        );
+    }
+
+    #[test]
+    fn midnight_metadata_json() {
+        // The real metadata is about 118 KB, so its first bytes stand in.
+        let real = preprod_metadata();
+
+        assert_golden_on(
+            Chain::default(),
+            "midnight_metadata.jsonl",
+            vec![metadata(real[..16].to_vec())],
+        );
+    }
 }
