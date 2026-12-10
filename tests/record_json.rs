@@ -118,7 +118,9 @@ fn generic_json_json() {
 #[cfg(feature = "midnight")]
 mod midnight_records {
     use super::*;
-    use common::midnight::{metadata, parse_block, point, raw_block, PREPROD, PREPROD_VERSION};
+    use common::midnight::{
+        metadata, parse_block, point, raw_block, split_block, PREPROD, PREPROD_VERSION,
+    };
     use common::run_stage_on;
 
     #[tokio::test(flavor = "multi_thread")]
@@ -135,5 +137,33 @@ mod midnight_records {
 
         assert_eq!(parsed.len(), 2);
         assert_golden("midnight_parsed_block.jsonl", parsed);
+    }
+
+    /// Block 3379902's one Midnight transaction, split from its block,
+    /// applied, then undone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn midnight_raw_transaction_json() {
+        let events = vec![
+            metadata(PREPROD_VERSION),
+            ChainEvent::Apply(point(3379902), raw_block(3379902, PREPROD_VERSION).into()),
+        ];
+
+        let parsed = run_stage_on(PREPROD, parse_block(), events, Some(1)).await;
+
+        let undo = match parsed[0].clone() {
+            ChainEvent::Apply(point, record) => ChainEvent::Undo(point, record),
+            other => panic!("expected an applied block, got {other:?}"),
+        };
+
+        let txs = run_stage_on(
+            PREPROD,
+            split_block(),
+            vec![parsed[0].clone(), undo],
+            Some(2),
+        )
+        .await;
+
+        assert_eq!(txs.len(), 2);
+        assert_golden("midnight_raw_transaction.jsonl", txs);
     }
 }

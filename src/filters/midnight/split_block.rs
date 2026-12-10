@@ -2,11 +2,13 @@
 //! transaction records.
 //!
 //! A Midnight transaction is opaque bytes: the `midnight_tx` argument of a
-//! `Midnight.send_mn_transaction` extrinsic. The filter sends each one as it
-//! is, without reading it, at its block's point, in block order, in place of
-//! the block. An `undo` of a block undoes its transactions last first, so
-//! that undoing reverses applying. Records of other kinds, raw blocks among
-//! them, and resets pass through untouched.
+//! `Midnight.send_mn_transaction` extrinsic, or the `midnight_system_tx`
+//! argument of a `MidnightSystem.send_mn_system_transaction` extrinsic. The
+//! filter sends each one as it is, without reading it, at its block's point,
+//! in block order, in place of the block, and says which kind it is. An
+//! `undo` of a block undoes its transactions last first, so that undoing
+//! reverses applying. Records of other kinds, raw blocks among them, and
+//! resets pass through untouched.
 //!
 //! Each transaction carries the runtime events of its extrinsic, in block
 //! order, as the parsed block has them, so that `ParseTransaction` can say
@@ -17,22 +19,28 @@
 //!
 //! An extrinsic `ParseBlock` could not read may be a Midnight transaction or
 //! anything else: nothing in it can be trusted to tell. The filter sends
-//! nothing for it and logs a warning, as it does for a
-//! `Midnight.send_mn_transaction` whose `midnight_tx` is not bytes.
+//! nothing for it and logs a warning, as it does for a transaction call whose
+//! argument is not bytes.
 
 use gasket::framework::*;
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
 use tracing::warn;
 
-use crate::framework::midnight::{Block, ExtrinsicEvents, Phase, RawTransaction};
+use crate::framework::midnight::{Block, ExtrinsicEvents, Phase, RawTransaction, TransactionKind};
 use crate::framework::*;
 use crate::midnight::MIDNIGHT_PALLET;
 
-/// The call and argument of the Midnight pallet's extrinsic that carries a
-/// Midnight transaction, as the runtime metadata names them.
+/// The pallet, call and argument of the Midnight pallet's extrinsic that
+/// carries a user transaction, as the runtime metadata names them.
 const TRANSACTION_CALL: &str = "send_mn_transaction";
 const TRANSACTION_ARGUMENT: &str = "midnight_tx";
+
+/// The pallet, call and argument of the system pallet's extrinsic that
+/// carries a system transaction.
+const SYSTEM_PALLET: &str = "MidnightSystem";
+const SYSTEM_CALL: &str = "send_mn_system_transaction";
+const SYSTEM_ARGUMENT: &str = "midnight_system_tx";
 
 /// The pallet, call and argument of the extrinsic that sets a block's time.
 const TIMESTAMP_PALLET: &str = "Timestamp";
@@ -99,26 +107,41 @@ fn transactions(point: &Point, block: &Block) -> Vec<RawTransaction> {
                 }
             };
 
-            if !call.is(MIDNIGHT_PALLET, TRANSACTION_CALL) {
+            let (kind, pallet, call_name, argument) = if call.is(MIDNIGHT_PALLET, TRANSACTION_CALL)
+            {
+                (
+                    TransactionKind::Regular,
+                    MIDNIGHT_PALLET,
+                    TRANSACTION_CALL,
+                    TRANSACTION_ARGUMENT,
+                )
+            } else if call.is(SYSTEM_PALLET, SYSTEM_CALL) {
+                (
+                    TransactionKind::System,
+                    SYSTEM_PALLET,
+                    SYSTEM_CALL,
+                    SYSTEM_ARGUMENT,
+                )
+            } else {
                 return None;
-            }
+            };
 
             let bytes = call
                 .args
-                .get(TRANSACTION_ARGUMENT)
+                .get(argument)
                 .and_then(JsonValue::as_str)
                 .and_then(|text| hex::decode(text).ok());
 
             let Some(bytes) = bytes else {
                 warn(&format!(
-                    "the {TRANSACTION_ARGUMENT} argument of a {MIDNIGHT_PALLET}.\
-                     {TRANSACTION_CALL} extrinsic is not bytes"
+                    "the {argument} argument of a {pallet}.{call_name} extrinsic is not bytes"
                 ));
                 return None;
             };
 
             Some(RawTransaction {
                 extrinsic: extrinsic.index,
+                kind,
                 block_time,
                 bytes,
                 events: extrinsic_events(block, extrinsic.index),
@@ -226,6 +249,10 @@ mod tests {
         call("Midnight", "send_mn_transaction", args)
     }
 
+    fn send_system(args: JsonValue) -> Result<Call, String> {
+        call("MidnightSystem", "send_mn_system_transaction", args)
+    }
+
     fn point() -> Point {
         Point::Specific(7, vec![1; 32])
     }
@@ -245,6 +272,25 @@ mod tests {
             found,
             [RawTransaction {
                 extrinsic: 3,
+                kind: TransactionKind::Regular,
+                block_time: None,
+                bytes: vec![0xab, 0xcd],
+                events: ExtrinsicEvents::Read(vec![]),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_system_transaction_is_sent_with_its_kind() {
+        let block = block(vec![send_system(json!({ "midnight_system_tx": "abcd" }))]);
+
+        let found = transactions(&point(), &block);
+
+        assert_eq!(
+            found,
+            [RawTransaction {
+                extrinsic: 0,
+                kind: TransactionKind::System,
                 block_time: None,
                 bytes: vec![0xab, 0xcd],
                 events: ExtrinsicEvents::Read(vec![]),
