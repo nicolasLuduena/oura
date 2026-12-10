@@ -1,5 +1,4 @@
 use gasket::framework::*;
-use pallas::network::miniprotocols::Point;
 use serde::Deserialize;
 use tracing::debug;
 
@@ -11,11 +10,11 @@ pub struct Worker {
 
 fn hbs_data(point: Point, record: Option<Record>) -> serde_json::Value {
     serde_json::json!({
-        "point": match point {
+        "point": match &point {
             Point::Origin => serde_json::Value::Null,
-            Point::Specific(slot, hash) => serde_json::json!({
-                "slot": slot,
-                "hash": hex::encode(hash),
+            point => serde_json::json!({
+                "slot": point.index(),
+                "hash": hex::encode(point.id()),
             }),
         },
         "record": serde_json::Value::from(record),
@@ -64,7 +63,7 @@ impl gasket::framework::Worker<Stage> for Worker {
         debug!(rows = result.rows_affected(), "sql statement executed");
 
         stage.ops_count.inc(1);
-        stage.latest_block.set(point.slot_or_default() as i64);
+        stage.latest_block.set(point.index() as i64);
         stage.cursor.send(point.clone().into()).await.or_panic()?;
 
         Ok(())

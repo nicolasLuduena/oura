@@ -1,5 +1,4 @@
 use gasket::framework::*;
-use pallas::network::miniprotocols::Point;
 use redis::Commands;
 use serde::Deserialize;
 use tokio::select;
@@ -11,10 +10,8 @@ fn breadcrumbs_to_data(crumbs: &Breadcrumbs) -> Vec<(u64, String)> {
     crumbs
         .points()
         .into_iter()
-        .filter_map(|p| match p {
-            Point::Origin => None,
-            Point::Specific(slot, hash) => Some((slot, hex::encode(hash))),
-        })
+        .filter(|p| *p != Point::Origin)
+        .map(|p| (p.index(), hex::encode(p.id())))
         .collect()
 }
 
