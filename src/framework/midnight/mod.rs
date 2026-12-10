@@ -84,14 +84,37 @@ impl Call {
     }
 }
 
+/// Which kind of transaction a raw transaction carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransactionKind {
+    /// A transaction a user submitted with `Midnight.send_mn_transaction`.
+    Regular,
+    /// A system transaction the runtime applied with
+    /// `MidnightSystem.send_mn_system_transaction`.
+    System,
+}
+
+impl TransactionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Regular => "regular",
+            Self::System => "system",
+        }
+    }
+}
+
 /// A Midnight transaction as its block holds it: the bytes of the
-/// `midnight_tx` argument of a `Midnight.send_mn_transaction` extrinsic,
-/// with the runtime events of that extrinsic.
+/// `midnight_tx` argument of a `Midnight.send_mn_transaction` extrinsic, or
+/// the `midnight_system_tx` argument of a
+/// `MidnightSystem.send_mn_system_transaction` extrinsic, with the runtime
+/// events of that extrinsic.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RawTransaction {
     /// The `index` of the extrinsic of the block that carries the
     /// transaction.
     pub extrinsic: u32,
+    /// Which kind of transaction this is.
+    pub kind: TransactionKind,
     /// When the block was made, in milliseconds since the Unix epoch.
     pub block_time: Option<u64>,
     /// The transaction, which says which ledger version it is in.
@@ -136,6 +159,7 @@ impl From<Record> for JsonValue {
             Record::RawTransaction(x) => {
                 let mut json = json!({
                     "extrinsic": x.extrinsic,
+                    "kind": x.kind.as_str(),
                     "block_time": x.block_time,
                     "hex": hex::encode(x.bytes),
                 });
