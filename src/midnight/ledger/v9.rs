@@ -8,6 +8,7 @@
 use midnight_coin_structure as coin_structure;
 use midnight_ledger_v9 as ledger;
 use midnight_onchain_runtime as onchain_runtime;
+use midnight_serialize::{tagged_deserialize, Tagged};
 use midnight_storage as storage;
 use midnight_transient_crypto as transient_crypto;
 use midnight_zswap as zswap;
@@ -39,6 +40,44 @@ const LOGGED: Option<fn(&Pushed) -> Log> = Some(logged);
 mod read;
 
 pub(super) use read::{read, tag};
+
+/// The tag of a system transaction of this ledger version, without
+/// `midnight:` in front and the `:` after.
+pub(in crate::midnight::ledger) fn system_tag() -> std::borrow::Cow<'static, str> {
+    <ledger::structure::SystemTransaction as Tagged>::tag()
+}
+
+/// Reads a system transaction of this ledger version, tag included, or says
+/// why it cannot.
+pub(in crate::midnight::ledger) fn read_system(
+    mut bytes: &[u8],
+) -> Result<super::SystemTransaction, String> {
+    let transaction: ledger::structure::SystemTransaction =
+        tagged_deserialize(&mut bytes).map_err(|error| error.to_string())?;
+
+    Ok(super::SystemTransaction {
+        ledger_version: LEDGER_VERSION,
+        variant: system_variant(&transaction).into(),
+    })
+}
+
+/// The name of the operation `transaction` performs, in snake case.
+fn system_variant(transaction: &ledger::structure::SystemTransaction) -> &'static str {
+    use ledger::structure::SystemTransaction::*;
+
+    match transaction {
+        OverwriteParameters(_) => "overwrite_parameters",
+        DistributeNight(..) => "distribute_night",
+        PayBlockRewardsToTreasury { .. } => "pay_block_rewards_to_treasury",
+        PayFromTreasuryShielded { .. } => "pay_from_treasury_shielded",
+        PayFromTreasuryUnshielded { .. } => "pay_from_treasury_unshielded",
+        DistributeReserve { .. } => "distribute_reserve",
+        CNightGeneratesDustUpdate { .. } => "c_night_generates_dust_update",
+        UnlockToTreasury { .. } => "unlock_to_treasury",
+        UnlockToReserve { .. } => "unlock_to_reserve",
+        _ => "unknown",
+    }
+}
 
 /// The event the ledger makes of `value`, logged by a `log`, and the bytes
 /// its VM charges for it, as its VM gives them.
@@ -112,5 +151,24 @@ fn bytes(data: &StateValue<DefaultDB>) -> Option<Vec<u8>> {
     match cell.value.0.as_slice() {
         [atom] => Some(atom.0.clone()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use midnight_serialize::tagged_serialize;
+
+    #[test]
+    fn a_system_transaction_reads_its_operation() {
+        let transaction =
+            ledger::structure::SystemTransaction::UnlockToTreasury { amount: 1 };
+        let mut bytes = vec![];
+        tagged_serialize(&transaction, &mut bytes).unwrap();
+
+        let read = read_system(&bytes).unwrap();
+
+        assert_eq!(read.ledger_version, 9);
+        assert_eq!(read.variant, "unlock_to_treasury");
     }
 }

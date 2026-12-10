@@ -29,7 +29,8 @@ use serde::Deserialize;
 use tracing::warn;
 
 use crate::framework::midnight::{
-    ledger, outcome, ExtrinsicEvents, Outcome, RawTransaction, Status, Transaction,
+    ledger, outcome, ExtrinsicEvents, Outcome, RawTransaction, Status, SystemTransaction,
+    Transaction, TransactionKind,
 };
 use crate::framework::*;
 
@@ -125,20 +126,100 @@ fn settled(point: &Point, raw: &RawTransaction, details: Option<&ledger::Transac
     outcome
 }
 
-/// Reads a transaction from its bytes.
-type Read = fn(&[u8]) -> Result<ledger::Transaction, ledger::ReadError>;
-
-/// What the filter sends for `event`, reading each raw transaction with
-/// `read`: the transaction, then its contract events, in place of the raw
-/// transaction, or the event itself.
-fn parse(event: ChainEvent, read: Read) -> Result<Vec<ChainEvent>, WorkerError> {
-    super::split_each(event, |point, record| match record {
-        Record::Midnight(midnight::Record::RawTransaction(raw)) => {
-            let read = read(&raw.bytes);
-            let transaction = transaction_record(point, raw, read)?;
-
-            Ok(vec![midnight::Record::Transaction(transaction).into()])
+/// The record of the system transaction `raw`, at `point`, as `read` from
+/// its bytes says. It has no contract events: a system transaction performs
+/// one of the ledger's own operations.
+fn system_record(
+    point: &Point,
+    raw: RawTransaction,
+    read: Result<ledger::SystemTransaction, ledger::ReadError>,
+) -> Result<SystemTransaction, WorkerError> {
+    let details = match read {
+        Ok(details) => Ok(Arc::new(details)),
+        Err(error @ ledger::ReadError::Unavailable(_)) => {
+            return Err(error).or_retry();
         }
+        Err(error) => {
+            warn!(
+                height = point.index(),
+                hash = hex::encode(point.id()),
+                extrinsic = raw.extrinsic,
+                %error,
+                "cannot read a Midnight system transaction, sending it with the error"
+            );
+            Err(error.to_string())
+        }
+    };
+
+    let outcome = settled_system(point, &raw);
+
+    Ok(SystemTransaction {
+        extrinsic: raw.extrinsic,
+        block_time: raw.block_time,
+        outcome,
+        details,
+        bytes: raw.bytes,
+    })
+}
+
+/// How the system transaction `raw` fared, as the runtime events it carries
+/// say. Events that do not settle its status are logged, as they mean the
+/// chain did something Oura does not expect.
+fn settled_system(point: &Point, raw: &RawTransaction) -> Outcome {
+    let events: Vec<_> = match &raw.events {
+        ExtrinsicEvents::Read(events) => events.iter().map(|(_, event)| event).collect(),
+        ExtrinsicEvents::Unreadable(why) => {
+            let why = format!("the runtime events of its block could not be read: {why}");
+            return outcome::settle_system(&raw.bytes, Err(&why));
+        }
+        ExtrinsicEvents::Missing => {
+            return outcome::settle_system(
+                &raw.bytes,
+                Err(
+                    "no runtime events came with the transaction: it did not come from a \
+                     parsed block through SplitBlock",
+                ),
+            );
+        }
+    };
+
+    let outcome = outcome::settle_system(&raw.bytes, Ok(&events));
+
+    if let Status::Unknown(why) = &outcome.status {
+        warn!(
+            height = point.index(),
+            hash = hex::encode(point.id()),
+            extrinsic = raw.extrinsic,
+            why,
+            "the runtime events of a Midnight system transaction do not say how it fared, \
+             sending it with an unknown status"
+        );
+    }
+
+    outcome
+}
+
+/// What the filter sends for `event`: a raw transaction's record, in place of
+/// the raw transaction, or the event itself. A regular transaction also
+/// brings its contract events; a system transaction has none.
+fn parse(event: ChainEvent) -> Result<Vec<ChainEvent>, WorkerError> {
+    super::split_each(event, |point, record| match record {
+        Record::Midnight(midnight::Record::RawTransaction(raw)) => match raw.kind {
+            TransactionKind::Regular => {
+                let read = ledger::read(&raw.bytes);
+                let transaction = transaction_record(point, raw, read)?;
+
+                Ok(vec![midnight::Record::Transaction(transaction).into()])
+            }
+            TransactionKind::System => {
+                let read = ledger::read_system(&raw.bytes);
+                let transaction = system_record(point, raw, read)?;
+
+                Ok(vec![
+                    midnight::Record::SystemTransaction(transaction).into(),
+                ])
+            }
+        },
         other => Ok(vec![other]),
     })
 }
@@ -167,7 +248,7 @@ impl From<&Stage> for Worker {
 }
 
 gasket::impl_splitter!(|_worker: Worker, stage: Stage, unit: ChainEvent| => {
-    let output = parse(unit.clone(), ledger::read)?;
+    let output = parse(unit.clone())?;
 
     stage.ops_count.inc(1);
 
@@ -192,6 +273,7 @@ mod tests {
     fn raw() -> RawTransaction {
         RawTransaction {
             extrinsic: 2,
+            kind: TransactionKind::Regular,
             block_time: Some(1000),
             bytes: vec![1, 2, 3],
             events: ExtrinsicEvents::Missing,
@@ -279,6 +361,7 @@ mod tests {
         (
             RawTransaction {
                 extrinsic: 3,
+                kind: TransactionKind::Regular,
                 block_time: Some(1794420840000),
                 bytes: extrinsic[start..].to_vec(),
                 events: ExtrinsicEvents::Read(events),
