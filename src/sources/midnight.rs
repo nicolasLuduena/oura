@@ -8,7 +8,10 @@
 //! the pipeline as a raw block, in block order. It starts where `[intersect]`
 //! says: at the node's current head, at the genesis block, or right after a
 //! given block. When the node changes to another fork, the source sends a
-//! reset to the last block both forks share, then the new fork's blocks.
+//! reset to the last block both forks share, then the new fork's blocks. That
+//! block is one it sent: a fork that leaves every block it remembers joins
+//! the chain below them, where the source has nothing to reset to, so it
+//! stops rather than skip the blocks in between.
 //!
 //! A raw block can be read only with the metadata of the runtime version that
 //! built it, and only the source talks to the node. So each raw block carries
@@ -20,6 +23,8 @@
 //! metadata once and keeps it.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use gasket::framework::*;
 use serde::Deserialize;
@@ -76,6 +81,16 @@ pub struct Stage {
     /// Whether the source has sent anything yet.
     sent_any: bool,
 
+    /// How many heads in a row the source could not place, below the last
+    /// block it sent. A head it can place clears it.
+    skipped_heads: usize,
+
+    /// How many reconnects in a row the source has made. It lives in the
+    /// stage so that a worker started again, as gasket does after a lost
+    /// connection, waits longer than the first time instead of starting the
+    /// backoff over.
+    reconnects: AtomicUsize,
+
     /// The metadata of each runtime version fetched so far.
     metadata: HashMap<u32, Vec<u8>>,
 
@@ -101,9 +116,17 @@ pub struct Stage {
 /// height, this many at a time, until it is that close.
 const MAX_GAP: u64 = 50;
 
-/// How many of the blocks it sent the source remembers. A fork whose last
-/// block shared with the blocks sent is older than all of them stops the
-/// source.
+/// How many heads in a row the source skips, because they are below the last
+/// block it sent and it remembers none at their height, before it stops. A
+/// node that keeps announcing such heads is on a chain shorter than the one
+/// the sink follows, as after a devnet is wiped, and waiting longer leaves the
+/// sink on blocks the node no longer has.
+const MAX_SKIPPED_HEADS: usize = 10;
+
+/// How many of the blocks it sent the source remembers. A fork that leaves
+/// all of them stops the source: the block it joins after was never sent, so
+/// resetting the sink to it would drop the new chain's blocks between the
+/// real fork point and it.
 pub const REMEMBERED_BLOCKS: usize = 100;
 
 fn point_of(block: &BlockRef) -> Point {
@@ -257,7 +280,9 @@ impl Stage {
     }
 
     /// Sends the blocks a search found: a reset first, when they do not
-    /// follow the last block sent, then each block.
+    /// follow the last block sent, then each block. The search only joins
+    /// after a block on the trail, which the source sent, so the reset never
+    /// asks the sink to go back to a block it never had.
     async fn follow(
         &mut self,
         client: &mut Client,
@@ -291,6 +316,63 @@ pub struct Worker {
 }
 
 impl Worker {
+    /// Makes one connection, checks the network, reads the start it needs and
+    /// subscribes. Returns [`WorkerError::Retry`] when the node could not be
+    /// reached or is not ready yet, and [`WorkerError::Panic`] when its answer
+    /// says asking again cannot help.
+    async fn connect(stage: &Stage) -> Result<Self, WorkerError> {
+        let url = &stage.config.url;
+
+        let mut client = match Client::connect(url).await {
+            Ok(client) => client,
+            Err(error @ NodeError::Connection(_)) => {
+                warn!(%error, %url, "cannot connect to the Midnight node");
+                return Err(WorkerError::Retry);
+            }
+            Err(error) => {
+                error!(%error, %url, "cannot connect to the Midnight node");
+                return Err(WorkerError::Panic);
+            }
+        };
+
+        // On each connection, since a connection made again may reach
+        // another node, as behind a load balancer.
+        check_network(&mut client, url, stage.network).await?;
+
+        // Until something is sent, the node must have one of the start
+        // blocks. Once something is sent, the source has moved past them.
+        let fallback = if stage.sent_any {
+            None
+        } else {
+            find_start(&mut client, &stage.trail, stage.start_from).await?
+        };
+
+        client
+            .subscribe_new_heads()
+            .await
+            .inspect_err(|error| warn!(%error, "cannot follow the Midnight node's new heads"))
+            .or_retry()?;
+
+        match (fallback.or(stage.trail.last()), stage.start) {
+            (Some(BlockRef { height, hash }), _) => info!(
+                %url,
+                height,
+                hash = hex::encode(hash),
+                "following the Midnight node after a block"
+            ),
+            (None, Position::Origin) => {
+                info!(%url, "following the Midnight node from its genesis block")
+            }
+            (None, _) => info!(%url, "following the Midnight node from its current head"),
+        }
+
+        Ok(Self {
+            client,
+            unreached: None,
+            fallback,
+        })
+    }
+
     /// Finds where `block` joins the blocks sent, through its parents. The
     /// node's chain may have changed fork since the last block sent.
     async fn rejoin(&mut self, trail: &Trail, block: Block) -> Result<Found, WorkerError> {
@@ -389,7 +471,17 @@ impl Worker {
 fn on_node_error(error: NodeError) -> WorkerError {
     match error {
         NodeError::Connection(_) => WorkerError::Restart,
-        NodeError::Rejected { .. } | NodeError::Shape(_) => WorkerError::Retry,
+        // The node answered, and the answer cannot change: it has no such
+        // method, cannot accept the call, or pruned what the call asked for.
+        permanent @ (NodeError::Rejected { .. } | NodeError::Gone { .. })
+            if permanent.is_permanent() =>
+        {
+            error!("{permanent}; asking again cannot help, so the source stops here");
+            WorkerError::Panic
+        }
+        NodeError::Rejected { .. } | NodeError::Gone { .. } | NodeError::Shape(_) => {
+            WorkerError::Retry
+        }
     }
 }
 
@@ -530,48 +622,51 @@ async fn find_start(
 impl gasket::framework::Worker<Stage> for Worker {
     async fn bootstrap(stage: &Stage) -> Result<Self, WorkerError> {
         let url = &stage.config.url;
+        let retry = &stage.config.retry;
 
-        let mut client = Client::connect(url)
-            .await
-            .inspect_err(|error| warn!(%error, %url, "cannot connect to the Midnight node"))
-            .or_retry()?;
+        // A node that is down, or still starting, must not exhaust a finite
+        // retry budget and stop the pipeline. Keep reconnecting with a
+        // growing delay; only a fatal answer, such as another network, stops
+        // at once. A configured maximum can still stop it.
+        //
+        // The count lives in the stage, so that a connection the node drops
+        // after accepting it, which restarts the worker, waits longer each
+        // time instead of reconnecting at once.
+        loop {
+            let attempts = stage.reconnects.load(Ordering::Relaxed);
 
-        // On each connection, since a connection made again may reach
-        // another node, as behind a load balancer.
-        check_network(&mut client, url, stage.network).await?;
-
-        // Until something is sent, the node must have one of the start
-        // blocks. Once something is sent, the source has moved past them.
-        let fallback = if stage.sent_any {
-            None
-        } else {
-            find_start(&mut client, &stage.trail, stage.start_from).await?
-        };
-
-        client
-            .subscribe_new_heads()
-            .await
-            .inspect_err(|error| warn!(%error, "cannot follow the Midnight node's new heads"))
-            .or_retry()?;
-
-        match (fallback.or(stage.trail.last()), stage.start) {
-            (Some(BlockRef { height, hash }), _) => info!(
-                %url,
-                height,
-                hash = hex::encode(hash),
-                "following the Midnight node after a block"
-            ),
-            (None, Position::Origin) => {
-                info!(%url, "following the Midnight node from its genesis block")
+            if attempts > 0 {
+                let delay = retry.delay(attempts);
+                info!(
+                    ?delay,
+                    %url,
+                    "waiting before reconnecting to the Midnight node"
+                );
+                tokio::time::sleep(delay).await;
             }
-            (None, _) => info!(%url, "following the Midnight node from its current head"),
-        }
 
-        Ok(Self {
-            client,
-            unreached: None,
-            fallback,
-        })
+            match Self::connect(stage).await {
+                Ok(worker) => {
+                    stage.reconnects.store(0, Ordering::Relaxed);
+                    return Ok(worker);
+                }
+                Err(WorkerError::Retry) => {
+                    let attempts = stage.reconnects.fetch_add(1, Ordering::Relaxed) + 1;
+
+                    if let Some(max) = retry.max_retries {
+                        if attempts > max {
+                            error!(
+                                attempts,
+                                %url,
+                                "giving up on the Midnight node after the configured retries"
+                            );
+                            return Err(WorkerError::Panic);
+                        }
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     async fn schedule(&mut self, _: &mut Stage) -> Result<WorkSchedule<Header>, WorkerError> {
@@ -611,6 +706,7 @@ impl gasket::framework::Worker<Stage> for Worker {
 
         match stage.trail.place(head) {
             Place::On => {
+                stage.skipped_heads = 0;
                 debug!(
                     height = head.number,
                     "the node announced a block already sent"
@@ -618,16 +714,33 @@ impl gasket::framework::Worker<Stage> for Worker {
                 return Ok(());
             }
             _ if stage.trail.cannot_place(head) => {
+                stage.skipped_heads += 1;
+
+                if stage.skipped_heads >= MAX_SKIPPED_HEADS {
+                    return Err(format!(
+                        "the Midnight node has announced {} heads in a row below the last block \
+                         the source sent ({}), and it remembers no block at their height to \
+                         compare them with: the node's chain is shorter than the one the sink \
+                         follows, as after a devnet is wiped, or it is on a fork that shares no \
+                         block the source remembers. The source stops rather than leave the \
+                         sink on blocks the node no longer has. Start it again from a cursor or \
+                         [intersect] inside the node's chain",
+                        stage.skipped_heads, last.height,
+                    ))
+                    .or_panic();
+                }
+
                 warn!(
                     head = head.number,
                     hash = hex::encode(head.hash()),
                     last = last.height,
+                    skipped = stage.skipped_heads,
                     "the node's head is not past the last block sent, and the source remembers \
                      no block at its height to compare it with, skipping it"
                 );
                 return Ok(());
             }
-            _ => {}
+            _ => stage.skipped_heads = 0,
         }
 
         if head.number.saturating_sub(last.height) > MAX_GAP {
@@ -650,6 +763,64 @@ impl gasket::framework::Worker<Stage> for Worker {
     }
 }
 
+/// How the source waits before reconnecting to a node it could not reach.
+#[derive(Deserialize)]
+pub struct RetryConfig {
+    /// The most consecutive reconnects before the source gives up. When
+    /// absent, it keeps trying for as long as Oura runs.
+    pub max_retries: Option<usize>,
+
+    /// The delay before the first reconnect, in seconds.
+    #[serde(default = "default_backoff_unit_sec")]
+    pub backoff_unit_sec: u64,
+
+    /// How much the delay grows on each further reconnect.
+    #[serde(default = "default_backoff_factor")]
+    pub backoff_factor: u32,
+
+    /// The longest delay between reconnects, in seconds.
+    #[serde(default = "default_max_backoff_sec")]
+    pub max_backoff_sec: u64,
+}
+
+fn default_backoff_unit_sec() -> u64 {
+    1
+}
+
+fn default_backoff_factor() -> u32 {
+    2
+}
+
+fn default_max_backoff_sec() -> u64 {
+    60
+}
+
+impl Default for RetryConfig {
+    fn default() -> Self {
+        Self {
+            max_retries: None,
+            backoff_unit_sec: default_backoff_unit_sec(),
+            backoff_factor: default_backoff_factor(),
+            max_backoff_sec: default_max_backoff_sec(),
+        }
+    }
+}
+
+impl RetryConfig {
+    /// The delay before reconnect number `attempt`, from 1, growing by the
+    /// factor and capped.
+    fn delay(&self, attempt: usize) -> Duration {
+        let factor = self.backoff_factor.max(1);
+        let exponent = attempt.saturating_sub(1).min(16) as u32;
+        // A zero interval is read as one second: no setting makes the source
+        // reconnect in a tight loop.
+        let unit = self.backoff_unit_sec.max(1);
+        let seconds = unit.saturating_mul(u64::from(factor.saturating_pow(exponent)));
+
+        Duration::from_secs(seconds.min(self.max_backoff_sec))
+    }
+}
+
 #[derive(Deserialize)]
 pub struct Config {
     /// The node's WebSocket URL, such as `ws://localhost:9944`.
@@ -661,6 +832,10 @@ pub struct Config {
 
     /// The genesis block hash, in hex. Read only with `network = "custom"`.
     pub genesis_hash: Option<String>,
+
+    /// How to wait before reconnecting to the node.
+    #[serde(default)]
+    pub retry: RetryConfig,
 }
 
 impl Config {
@@ -806,7 +981,9 @@ impl Config {
             start: start.position,
             start_from: start.from,
             trail: Trail::from_blocks(start.blocks, REMEMBERED_BLOCKS),
+            reconnects: AtomicUsize::new(0),
             sent_any: false,
+            skipped_heads: 0,
             metadata: HashMap::new(),
             metadata_sent: None,
             output: Default::default(),
@@ -854,6 +1031,36 @@ mod tests {
             error.contains("remove or fix the cursor to start from [intersect]"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn the_wait_grows_and_a_zero_interval_is_read_as_one_second() {
+        let retry = RetryConfig {
+            backoff_unit_sec: 0,
+            ..Default::default()
+        };
+
+        // Read as one second: no setting makes the source reconnect at once.
+        assert_eq!(retry.delay(1), Duration::from_secs(1));
+        assert_eq!(retry.delay(2), Duration::from_secs(2));
+        assert_eq!(retry.delay(3), Duration::from_secs(4));
+
+        // Capped, and the exponent does not run away.
+        assert_eq!(retry.delay(100), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn the_wait_starts_where_the_configuration_says() {
+        let retry = RetryConfig {
+            backoff_unit_sec: 3,
+            backoff_factor: 3,
+            max_backoff_sec: 20,
+            ..Default::default()
+        };
+
+        assert_eq!(retry.delay(1), Duration::from_secs(3));
+        assert_eq!(retry.delay(2), Duration::from_secs(9));
+        assert_eq!(retry.delay(3), Duration::from_secs(20));
     }
 
     #[test]
@@ -938,7 +1145,24 @@ mod tests {
             url: "ws://localhost:9944".into(),
             network: network.into(),
             genesis_hash: genesis_hash.map(str::to_owned),
+            retry: RetryConfig::default(),
         }
+    }
+
+    #[test]
+    fn reconnect_delay_grows_and_caps() {
+        let retry = RetryConfig {
+            max_retries: None,
+            backoff_unit_sec: 1,
+            backoff_factor: 2,
+            max_backoff_sec: 5,
+        };
+
+        assert_eq!(retry.delay(1), Duration::from_secs(1));
+        assert_eq!(retry.delay(2), Duration::from_secs(2));
+        assert_eq!(retry.delay(3), Duration::from_secs(4));
+        assert_eq!(retry.delay(4), Duration::from_secs(5));
+        assert_eq!(retry.delay(100), Duration::from_secs(5));
     }
 
     #[test]
