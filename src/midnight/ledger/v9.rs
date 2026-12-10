@@ -161,8 +161,7 @@ mod tests {
 
     #[test]
     fn a_system_transaction_reads_its_operation() {
-        let transaction =
-            ledger::structure::SystemTransaction::UnlockToTreasury { amount: 1 };
+        let transaction = ledger::structure::SystemTransaction::UnlockToTreasury { amount: 1 };
         let mut bytes = vec![];
         tagged_serialize(&transaction, &mut bytes).unwrap();
 

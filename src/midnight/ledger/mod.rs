@@ -501,9 +501,7 @@ mod tests {
     #[cfg(target_pointer_width = "64")]
     fn a_reader_thread_that_cannot_start_leaves_the_transaction_unread_for_now() {
         // No machine can map a stack of 1 PiB, so the thread cannot start.
-        let read = contained::<Transaction>(1 << 50, || {
-            unreachable!("the thread does not start")
-        });
+        let read = contained::<Transaction>(1 << 50, || unreachable!("the thread does not start"));
 
         assert!(
             matches!(&read, Err(ReadError::Unavailable(why)) if why.contains("thread")),
