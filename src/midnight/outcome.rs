@@ -45,7 +45,7 @@ use std::collections::BTreeSet;
 use serde_json::{Map, Value as Json};
 
 use super::ledger::{Part, Transaction};
-use super::{Event, MIDNIGHT_PALLET, SYSTEM_PALLET};
+use super::{Event, MIDNIGHT_PALLET, MIDNIGHT_SYSTEM_PALLET, SYSTEM_PALLET};
 
 /// The Midnight pallet's event for a transaction that took effect in full.
 pub const TX_APPLIED: &str = "TxApplied";
@@ -55,6 +55,8 @@ pub const TX_PARTIAL_SUCCESS: &str = "TxPartialSuccess";
 /// The Midnight pallet's event that lists the unshielded coins a transaction
 /// spent and created.
 pub const UNSHIELDED_TOKENS: &str = "UnshieldedTokens";
+/// The system pallet's event for a system transaction it applied.
+pub const SYSTEM_TRANSACTION_APPLIED: &str = "SystemTransactionApplied";
 /// The System pallet's event for an extrinsic that went through.
 pub const EXTRINSIC_SUCCESS: &str = "ExtrinsicSuccess";
 /// The System pallet's event for an extrinsic that failed.
@@ -64,6 +66,7 @@ pub const EXTRINSIC_FAILED: &str = "ExtrinsicFailed";
 /// events: the hash `TxApplied` and `TxPartialSuccess` name, the coins
 /// `UnshieldedTokens` lists as spent, and what names each coin.
 const TX_HASH: &str = "tx_hash";
+const SERIALIZED_SYSTEM_TRANSACTION: &str = "serialized_system_transaction";
 const SPENT: &str = "spent";
 const INTENT_HASH: &str = "intent_hash";
 const OUTPUT_NO: &str = "output_no";
@@ -252,6 +255,95 @@ fn details(event: &Event) -> Option<&Map<String, Json>> {
         Some(Json::Object(details)) if event.fields.len() == 1 => Some(details),
         _ => None,
     }
+}
+
+/// How a system transaction whose bytes are `bytes` fared, as its
+/// extrinsic's runtime `events` report.
+///
+/// A system transaction's extrinsic ends with `System.ExtrinsicSuccess` or
+/// `System.ExtrinsicFailed`, like any other. When it went through, the
+/// system pallet records exactly one `MidnightSystem.SystemTransactionApplied`
+/// event, whose `serialized_system_transaction` is the transaction and whose
+/// `hash` is its hash. An event that names another transaction, or none,
+/// leaves the status unknown.
+pub fn settle_system(bytes: &[u8], events: Result<&[&Event], &str>) -> Outcome {
+    let status = match events {
+        Ok(events) => system_status(bytes, events),
+        Err(why) => Status::Unknown(why.to_string()),
+    };
+    let reported_hash = events.ok().and_then(|events| system_hash(bytes, events));
+
+    Outcome {
+        status,
+        reported_hash,
+        contract_actions: vec![],
+        unshielded_inputs: vec![],
+        unshielded_outputs: vec![],
+        shielded_offers: vec![],
+        contract_events: vec![],
+    }
+}
+
+fn system_status(bytes: &[u8], events: &[&Event]) -> Status {
+    let count = |pallet: &str, name: &str| {
+        events
+            .iter()
+            .filter(|event| is(event, pallet, name))
+            .count()
+    };
+
+    let success = count(SYSTEM_PALLET, EXTRINSIC_SUCCESS);
+    let failure = count(SYSTEM_PALLET, EXTRINSIC_FAILED);
+    let applied = system_applied(bytes, events).len();
+
+    match (success, failure) {
+        (0, 0) => Status::Unknown(format!(
+            "its extrinsic has neither a {SYSTEM_PALLET}.{EXTRINSIC_SUCCESS} nor a \
+             {SYSTEM_PALLET}.{EXTRINSIC_FAILED} event"
+        )),
+        (0, 1) => Status::Failed,
+        (1, 0) => match applied {
+            1 => Status::Applied,
+            0 => Status::Unknown(format!(
+                "its extrinsic went through with no {MIDNIGHT_SYSTEM_PALLET}.\
+                 {SYSTEM_TRANSACTION_APPLIED} event for this transaction"
+            )),
+            other => Status::Unknown(format!(
+                "its extrinsic went through with {other} {MIDNIGHT_SYSTEM_PALLET}.\
+                 {SYSTEM_TRANSACTION_APPLIED} events for this transaction, where one is expected"
+            )),
+        },
+        _ => Status::Unknown(format!(
+            "its extrinsic has {success} {SYSTEM_PALLET}.{EXTRINSIC_SUCCESS} and {failure} \
+             {SYSTEM_PALLET}.{EXTRINSIC_FAILED} events, where one of them is expected"
+        )),
+    }
+}
+
+/// The `SystemTransactionApplied` events of `events` whose serialized
+/// transaction is `bytes`.
+fn system_applied<'a>(bytes: &[u8], events: &'a [&'a Event]) -> Vec<&'a Event> {
+    let serialized = hex::encode(bytes);
+
+    events
+        .iter()
+        .filter(|event| is(event, MIDNIGHT_SYSTEM_PALLET, SYSTEM_TRANSACTION_APPLIED))
+        .filter(|event| {
+            details(event)
+                .and_then(|details| details.get(SERIALIZED_SYSTEM_TRANSACTION))
+                .and_then(Json::as_str)
+                == Some(serialized.as_str())
+        })
+        .copied()
+        .collect()
+}
+
+/// The hash the matching `SystemTransactionApplied` event reports.
+fn system_hash(bytes: &[u8], events: &[&Event]) -> Option<[u8; 32]> {
+    let event = system_applied(bytes, events).into_iter().next()?;
+    let hash = details(event)?.get("hash")?.as_str()?;
+
+    super::parse_hash(hash)
 }
 
 /// How a transaction whose bytes hash to `hash`, when known, fared, as its
@@ -506,6 +598,21 @@ pub(crate) mod built {
             json!({
                 "dispatch_error": { "Module": { "index": 5, "error": "03000000" } },
                 "dispatch_info": dispatch_info(),
+            }),
+        )
+    }
+
+    /// The system pallet's report that it applied `bytes` as the system
+    /// transaction with hash `hash`.
+    pub fn system_applied_event(bytes: &[u8], hash: [u8; 32]) -> Event {
+        event(
+            MIDNIGHT_SYSTEM_PALLET,
+            SYSTEM_TRANSACTION_APPLIED,
+            json!({
+                "0": {
+                    "hash": hex::encode(hash),
+                    "serialized_system_transaction": hex::encode(bytes),
+                }
             }),
         )
     }
@@ -944,6 +1051,40 @@ mod tests {
 
         assert_eq!(outcome.status, Status::PartlyApplied);
         assert_eq!(marks(&outcome), "    ");
+    }
+
+    #[test]
+    fn a_system_transaction_that_went_through_is_applied_with_its_hash() {
+        let bytes = [1, 2, 3];
+        let events = [system_applied_event(&bytes, HASH), extrinsic_success()];
+        let events: Vec<&Event> = events.iter().collect();
+
+        let outcome = settle_system(&bytes, Ok(&events));
+
+        assert_eq!(outcome.status, Status::Applied);
+        assert_eq!(outcome.reported_hash, Some(HASH));
+    }
+
+    #[test]
+    fn a_system_transaction_whose_report_names_other_bytes_is_unknown() {
+        let events = [system_applied_event(&[9, 9], HASH), extrinsic_success()];
+        let events: Vec<&Event> = events.iter().collect();
+
+        let outcome = settle_system(&[1, 2, 3], Ok(&events));
+
+        assert!(matches!(outcome.status, Status::Unknown(_)), "{outcome:?}");
+        assert_eq!(outcome.reported_hash, None);
+    }
+
+    #[test]
+    fn a_failed_system_transaction_is_failed() {
+        let events = [extrinsic_failed()];
+        let events: Vec<&Event> = events.iter().collect();
+
+        let outcome = settle_system(&[1, 2, 3], Ok(&events));
+
+        assert_eq!(outcome.status, Status::Failed);
+        assert_eq!(outcome.reported_hash, None);
     }
 
     /// The fields of the type `id` of `types`, each with its name, if it has

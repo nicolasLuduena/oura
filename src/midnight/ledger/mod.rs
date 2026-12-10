@@ -114,6 +114,21 @@ const MAX_LOGGED_BYTES: usize = MAX_TRANSACTION_SIZE;
 /// a release build.
 const READER_STACK: usize = 64 << 20;
 
+/// What a system transaction does, as its bytes say.
+///
+/// A system transaction is not a user transaction: the runtime applies it
+/// with `MidnightSystem.send_mn_system_transaction`, and its bytes are one
+/// of the ledger's own system operations, such as a treasury payout. Oura
+/// reads which operation it is and the ledger version it is written in, but
+/// not the operation's own fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemTransaction {
+    /// The ledger version the transaction is written in: 8 or 9.
+    pub ledger_version: u32,
+    /// The operation, in snake case, such as `distribute_night`.
+    pub variant: String,
+}
+
 /// What a Midnight transaction does, as its bytes say.
 ///
 /// A standard transaction is made of intents, each under a segment number of
@@ -398,13 +413,36 @@ pub fn read(bytes: &[u8]) -> Result<Transaction, ReadError> {
     contained(READER_STACK, || read(bytes))
 }
 
+/// Reads a Midnight system transaction from its bytes, of any ledger version
+/// Oura reads: Ledger 8 or Ledger 9.
+pub fn read_system(bytes: &[u8]) -> Result<SystemTransaction, ReadError> {
+    let (tag, _) = split_tag(bytes).ok_or(ReadError::NotTagged)?;
+
+    let read: fn(&[u8]) -> Result<SystemTransaction, String> = match tag {
+        tag if tag == v9::system_tag() => v9::read_system,
+        other => return Err(ReadError::UnsupportedVersion(other.to_string())),
+    };
+
+    if bytes.len() > MAX_TRANSACTION_SIZE {
+        return Err(ReadError::TooLarge {
+            size: bytes.len(),
+            limit: MAX_TRANSACTION_SIZE,
+        });
+    }
+
+    contained(READER_STACK, || read(bytes))
+}
+
 /// Runs `read` on a thread of its own, with a stack of `stack` bytes, and
 /// turns a panic into an error. A thread the system cannot start, for want
 /// of threads or memory, leaves the transaction unread for now.
-fn contained(
+fn contained<T>(
     stack: usize,
-    read: impl FnOnce() -> Result<Transaction, String> + Send,
-) -> Result<Transaction, ReadError> {
+    read: impl FnOnce() -> Result<T, String> + Send,
+) -> Result<T, ReadError>
+where
+    T: Send,
+{
     thread::scope(|scope| {
         let reader = thread::Builder::new()
             .name("midnight-ledger".into())
@@ -463,7 +501,9 @@ mod tests {
     #[cfg(target_pointer_width = "64")]
     fn a_reader_thread_that_cannot_start_leaves_the_transaction_unread_for_now() {
         // No machine can map a stack of 1 PiB, so the thread cannot start.
-        let read = contained(1 << 50, || unreachable!("the thread does not start"));
+        let read = contained::<Transaction>(1 << 50, || {
+            unreachable!("the thread does not start")
+        });
 
         assert!(
             matches!(&read, Err(ReadError::Unavailable(why)) if why.contains("thread")),
@@ -473,7 +513,7 @@ mod tests {
 
     #[test]
     fn a_panic_while_reading_is_an_error() {
-        let read = contained(READER_STACK, || panic!("no such node"));
+        let read = contained::<Transaction>(READER_STACK, || panic!("no such node"));
 
         assert_eq!(
             read,

@@ -162,6 +162,28 @@ pub struct Transaction {
     pub outcome: Outcome,
 }
 
+/// A Midnight system transaction read with the Midnight ledger: which
+/// operation it performs, as its bytes say. The event's point is the point
+/// of its block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemTransaction {
+    /// The `index` of the extrinsic of the block that carries the
+    /// transaction.
+    pub extrinsic: u32,
+    /// When the block was made, as [`RawTransaction::block_time`] says.
+    pub block_time: Option<u64>,
+    /// What the transaction does, or why it could not be read. A transaction
+    /// that cannot be read comes with its bytes and why, so that it does not
+    /// stop the pipeline.
+    pub details: Result<Arc<ledger::SystemTransaction>, String>,
+    /// The transaction as its block holds it.
+    pub bytes: Vec<u8>,
+    /// How the transaction fared, as the runtime events of its extrinsic
+    /// report: see [`outcome::settle_system`]. A transaction that came
+    /// without its extrinsic's events has the status [`Status::Unknown`].
+    pub outcome: Outcome,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Record {
     RawBlock(RawBlock),
@@ -169,6 +191,7 @@ pub enum Record {
     ParsedBlock(Block),
     RawTransaction(RawTransaction),
     Transaction(Transaction),
+    SystemTransaction(SystemTransaction),
 }
 
 impl From<Record> for JsonValue {
@@ -185,6 +208,7 @@ impl From<Record> for JsonValue {
             }),
             Record::ParsedBlock(x) => x.into(),
             Record::Transaction(x) => x.into(),
+            Record::SystemTransaction(x) => x.into(),
             Record::RawTransaction(x) => {
                 let mut json = json!({
                     "extrinsic": x.extrinsic,
@@ -503,6 +527,45 @@ impl From<Transaction> for JsonValue {
             Err(error) => {
                 json.extend(DETAILS.map(|(field, _)| (field.to_string(), JsonValue::Null)));
 
+                json.insert("error".into(), error.into());
+            }
+        }
+
+        json.insert("hex".into(), hex::encode(tx.bytes).into());
+
+        JsonValue::Object(json)
+    }
+}
+
+/// A system transaction that could not be read has `null` for the fields the
+/// ledger reads, and says why under `error`. One that could has no `error`.
+/// `status` says how it fared; an `unknown` one says why under
+/// `status_error`. `reported_hash` is the hash the node's runtime events
+/// report, or `null`.
+impl From<SystemTransaction> for JsonValue {
+    fn from(tx: SystemTransaction) -> Self {
+        let mut json = Map::new();
+        json.insert("extrinsic".into(), tx.extrinsic.into());
+        json.insert("kind".into(), "system".into());
+        json.insert("block_time".into(), tx.block_time.into());
+        json.insert("status".into(), status_name(&tx.outcome.status).into());
+        json.insert(
+            "reported_hash".into(),
+            tx.outcome.reported_hash.map(hex::encode).into(),
+        );
+
+        if let Status::Unknown(why) = &tx.outcome.status {
+            json.insert("status_error".into(), why.clone().into());
+        }
+
+        match tx.details {
+            Ok(details) => {
+                json.insert("ledger_version".into(), details.ledger_version.into());
+                json.insert("variant".into(), details.variant.clone().into());
+            }
+            Err(error) => {
+                json.insert("ledger_version".into(), JsonValue::Null);
+                json.insert("variant".into(), JsonValue::Null);
                 json.insert("error".into(), error.into());
             }
         }
