@@ -13,21 +13,26 @@
 //! This pass walks the same bytes against the same types, reading them as
 //! `scale-decode` does, and only skips: it allocates nothing and goes at most
 //! [`MAX_DEPTH`] levels deep. It refuses a list or array that says it holds
-//! more items than there are bytes left, a value nested deeper than
-//! [`MAX_DEPTH`], and more values than the bytes allow. Once it passes,
-//! `scale-value` reads the same structure within the same bounds.
+//! more items than the bytes can possibly encode, counting the smallest
+//! encoding of one item, a value nested deeper than [`MAX_DEPTH`], and more
+//! values than the bytes allow. Once it passes, `scale-value` reads the same
+//! structure within the same bounds.
 //!
 //! Values are counted in two budgets. A value that takes bytes, such as an
 //! integer or a struct holding one, draws from [`values_allowed`], which grows
 //! with the bytes. A value that takes none, such as an empty tuple or struct,
 //! or an array of them, draws from [`MAX_EMPTY_VALUES`], which does not: an
 //! array repeats such a value as often as the metadata says, so arrays of
-//! arrays of it could make billions of values from a few bytes.
+//! arrays of it could make billions of values from a few bytes. An item that
+//! can encode to no bytes is the only case where an item count may exceed the
+//! bytes left; it is held to that second budget instead.
 //!
 //! `scale-value` takes 80 bytes of memory for each value, and 24 more for a
 //! field with a name, plus the name itself, copied from the metadata. So the
 //! values read from `n` bytes take at most `(3 * n + 2 * 1024) * 104` bytes:
-//! about 312 bytes per input byte, plus the field names.
+//! about 312 bytes per input byte, plus the field names, and the
+//! [`MAX_EMPTY_VALUES`] values that take no bytes add a fixed few hundred
+//! kilobytes.
 
 use parity_scale_codec::{Compact, Decode};
 use scale_info::{PortableRegistry, TypeDef, TypeDefPrimitive};
@@ -55,8 +60,10 @@ pub fn values_allowed(bytes: usize) -> usize {
 /// The most values that take no bytes the pass lets `scale-value` make from
 /// one input, however long. Real extrinsics and events make none, or a
 /// handful, such as the transaction extensions of a signed extrinsic that
-/// add no data.
-pub const MAX_EMPTY_VALUES: usize = 1024;
+/// add no data. A runtime upgrade could introduce a larger fixed-size array
+/// of a zero-sized type, so this leaves room beyond what real data uses while
+/// still bounding what a few bytes of metadata can ask us to allocate.
+pub const MAX_EMPTY_VALUES: usize = 4096;
 
 /// Checks that a value of type `ty`, read from the start of `bytes`, stays
 /// within the bounds above. Bytes after the value are not looked at.
@@ -72,6 +79,61 @@ pub fn check(types: &PortableRegistry, ty: u32, bytes: &[u8]) -> Result<(), Deco
     };
 
     walk.value(ty, false, 1)
+}
+
+/// The fewest bytes a value of type `id` can take, or 0 for a type that can
+/// encode to nothing, such as an empty struct or an array of them.
+///
+/// This is a lower bound: a variable-size value, such as a list, a string or
+/// a compact integer, can take more than this. It lets [`Walk::fits`] reject
+/// only counts the bytes cannot possibly hold.
+fn min_size(types: &PortableRegistry, id: u32, visiting: &mut Vec<u32>) -> usize {
+    // A recursive type has to go through a variant or a list, each of which
+    // takes a byte, before it can come back to itself.
+    if visiting.contains(&id) {
+        return 1;
+    }
+
+    let Some(ty) = types.resolve(id) else {
+        return 1;
+    };
+
+    visiting.push(id);
+
+    let size = match &ty.type_def {
+        TypeDef::Composite(composite) => composite.fields.iter().fold(0usize, |sum, field| {
+            sum.saturating_add(min_size(types, field.ty.id, visiting))
+        }),
+        TypeDef::Tuple(tuple) => tuple.fields.iter().fold(0usize, |sum, field| {
+            sum.saturating_add(min_size(types, field.id, visiting))
+        }),
+        TypeDef::Variant(_) => 1,
+        TypeDef::Sequence(_) => 1,
+        TypeDef::Array(array) => {
+            (array.len as usize).saturating_mul(min_size(types, array.type_param.id, visiting))
+        }
+        TypeDef::Compact(_) => 1,
+        TypeDef::Primitive(primitive) => min_primitive_size(primitive),
+        TypeDef::BitSequence(_) => 1,
+    };
+
+    visiting.pop();
+
+    size
+}
+
+fn min_primitive_size(primitive: &TypeDefPrimitive) -> usize {
+    use TypeDefPrimitive::*;
+
+    match primitive {
+        U16 | I16 => 2,
+        Char | U32 | I32 => 4,
+        U64 | I64 => 8,
+        U128 | I128 => 16,
+        U256 | I256 => 32,
+        // A string starts with a compact length, which takes at least a byte.
+        Bool | U8 | I8 | Str => 1,
+    }
 }
 
 struct Walk<'a> {
@@ -111,12 +173,25 @@ impl Walk<'_> {
         T::decode(&mut self.input).map_err(|_| cut_short())
     }
 
-    /// Checks that `count` items, each taking at least one byte, fit in the
-    /// bytes left.
-    fn fits(&self, count: u64, what: &str) -> Result<(), DecodeError> {
+    /// Checks that the bytes left can hold `count` items of type `item`, each
+    /// taking at least [`min_size`] bytes. An item that can take no bytes is
+    /// held to the empty-value budget instead.
+    fn fits(&self, count: u64, item: u32, what: &str) -> Result<(), DecodeError> {
         let left = self.input.len();
+        let min = min_size(&self.types, item, &mut Vec::new());
 
-        if count > left as u64 {
+        if min == 0 {
+            if count > self.empty_values_left as u64 {
+                return Err(error(format!(
+                    "{what} says it holds {count} items that take no bytes, more than the \
+                     {MAX_EMPTY_VALUES} values allowed"
+                )));
+            }
+
+            return Ok(());
+        }
+
+        if count > left as u64 / min as u64 {
             return Err(error(format!(
                 "{what} says it holds {count} items, but only {left} bytes are left"
             )));
@@ -216,7 +291,7 @@ impl Walk<'_> {
                 }
 
                 let count = self.decode::<Compact<u64>>()?.0;
-                self.fits(count, "a list")?;
+                self.fits(count, sequence.type_param.id, "a list")?;
 
                 for _ in 0..count {
                     self.value(sequence.type_param.id, false, inner)?;
@@ -227,7 +302,7 @@ impl Walk<'_> {
                     return Err(not_compact(id));
                 }
 
-                self.fits(array.len.into(), "an array")?;
+                self.fits(array.len.into(), array.type_param.id, "an array")?;
 
                 for _ in 0..array.len {
                     self.value(array.type_param.id, false, inner)?;
