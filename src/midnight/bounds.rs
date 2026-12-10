@@ -13,21 +13,30 @@
 //! This pass walks the same bytes against the same types, reading them as
 //! `scale-decode` does, and only skips: it allocates nothing and goes at most
 //! [`MAX_DEPTH`] levels deep. It refuses a list or array that says it holds
-//! more items than there are bytes left, a value nested deeper than
-//! [`MAX_DEPTH`], and more values than the bytes allow. Once it passes,
-//! `scale-value` reads the same structure within the same bounds.
+//! more items than the bytes can possibly encode, counting the smallest
+//! encoding of one item, a value nested deeper than [`MAX_DEPTH`], and more
+//! values than the bytes allow. A type is measured once, and only as deep as
+//! a value may be read, so metadata that nests types to make the measurement
+//! run forever or overflow the stack cannot. Once it passes, `scale-value`
+//! reads the same structure within the same bounds.
 //!
 //! Values are counted in two budgets. A value that takes bytes, such as an
 //! integer or a struct holding one, draws from [`values_allowed`], which grows
 //! with the bytes. A value that takes none, such as an empty tuple or struct,
 //! or an array of them, draws from [`MAX_EMPTY_VALUES`], which does not: an
 //! array repeats such a value as often as the metadata says, so arrays of
-//! arrays of it could make billions of values from a few bytes.
+//! arrays of it could make billions of values from a few bytes. An item that
+//! can encode to no bytes is the only case where an item count may exceed the
+//! bytes left; it is held to that second budget instead.
 //!
 //! `scale-value` takes 80 bytes of memory for each value, and 24 more for a
 //! field with a name, plus the name itself, copied from the metadata. So the
 //! values read from `n` bytes take at most `(3 * n + 2 * 1024) * 104` bytes:
-//! about 312 bytes per input byte, plus the field names.
+//! about 312 bytes per input byte, plus the field names, and the
+//! [`MAX_EMPTY_VALUES`] values that take no bytes add a fixed few hundred
+//! kilobytes.
+
+use std::collections::HashMap;
 
 use parity_scale_codec::{Compact, Decode};
 use scale_info::{PortableRegistry, TypeDef, TypeDefPrimitive};
@@ -55,8 +64,10 @@ pub fn values_allowed(bytes: usize) -> usize {
 /// The most values that take no bytes the pass lets `scale-value` make from
 /// one input, however long. Real extrinsics and events make none, or a
 /// handful, such as the transaction extensions of a signed extrinsic that
-/// add no data.
-pub const MAX_EMPTY_VALUES: usize = 1024;
+/// add no data. A runtime upgrade could introduce a larger fixed-size array
+/// of a zero-sized type, so this leaves room beyond what real data uses while
+/// still bounding what a few bytes of metadata can ask us to allocate.
+pub const MAX_EMPTY_VALUES: usize = 4096;
 
 /// Checks that a value of type `ty`, read from the start of `bytes`, stays
 /// within the bounds above. Bytes after the value are not looked at.
@@ -72,6 +83,99 @@ pub fn check(types: &PortableRegistry, ty: u32, bytes: &[u8]) -> Result<(), Deco
     };
 
     walk.value(ty, false, 1)
+}
+
+/// The fewest bytes a value of type `id` can take, or 0 for a type that can
+/// encode to nothing, such as an empty struct or an array of them.
+///
+/// This is a lower bound: a variable-size value, such as a list, a string or
+/// a compact integer, can take more than this. It lets [`Walk::fits`] reject
+/// only counts the bytes cannot possibly hold.
+///
+/// A type is measured once, however many paths reach it. A type whose fields
+/// are both the type below it is otherwise measured once per path, so twenty
+/// levels make a million calls and forty make more than can ever finish. The
+/// depth is capped at [`MAX_DEPTH`], which is as deep as a value may be read,
+/// so a chain of types cannot overflow the stack here either. A type at the
+/// cap is taken as taking no bytes, which is still a lower bound.
+struct MinSizes<'a> {
+    types: &'a PortableRegistry,
+    /// What each type measured so far takes.
+    measured: HashMap<u32, usize>,
+    /// The types being measured, to stop at one that holds itself.
+    visiting: Vec<u32>,
+}
+
+impl<'a> MinSizes<'a> {
+    fn new(types: &'a PortableRegistry) -> Self {
+        Self {
+            types,
+            measured: HashMap::new(),
+            visiting: Vec::new(),
+        }
+    }
+
+    /// The fewest bytes a value of type `id` can take, `depth` levels into
+    /// the measurement.
+    fn of(&mut self, id: u32, depth: usize) -> usize {
+        if let Some(size) = self.measured.get(&id) {
+            return *size;
+        }
+
+        if depth > MAX_DEPTH {
+            return 0;
+        }
+
+        // A recursive type has to go through a variant or a list, each of
+        // which takes a byte, before it can come back to itself.
+        if self.visiting.contains(&id) {
+            return 1;
+        }
+
+        let types = self.types;
+
+        let Some(ty) = types.resolve(id) else {
+            return 1;
+        };
+
+        self.visiting.push(id);
+
+        let size = match &ty.type_def {
+            TypeDef::Composite(composite) => composite.fields.iter().fold(0usize, |sum, field| {
+                sum.saturating_add(self.of(field.ty.id, depth + 1))
+            }),
+            TypeDef::Tuple(tuple) => tuple.fields.iter().fold(0usize, |sum, field| {
+                sum.saturating_add(self.of(field.id, depth + 1))
+            }),
+            TypeDef::Variant(_) => 1,
+            TypeDef::Sequence(_) => 1,
+            TypeDef::Array(array) => {
+                (array.len as usize).saturating_mul(self.of(array.type_param.id, depth + 1))
+            }
+            TypeDef::Compact(_) => 1,
+            TypeDef::Primitive(primitive) => min_primitive_size(primitive),
+            TypeDef::BitSequence(_) => 1,
+        };
+
+        self.visiting.pop();
+        self.measured.insert(id, size);
+
+        size
+    }
+}
+
+fn min_primitive_size(primitive: &TypeDefPrimitive) -> usize {
+    use TypeDefPrimitive::*;
+
+    match primitive {
+        U16 | I16 => 2,
+        Char | U32 | I32 => 4,
+        U64 | I64 => 8,
+        U128 | I128 => 16,
+        U256 | I256 => 32,
+        // A string starts with a compact length, which takes at least a byte.
+        Bool | U8 | I8 | Str => 1,
+    }
 }
 
 struct Walk<'a> {
@@ -111,12 +215,30 @@ impl Walk<'_> {
         T::decode(&mut self.input).map_err(|_| cut_short())
     }
 
-    /// Checks that `count` items, each taking at least one byte, fit in the
-    /// bytes left.
-    fn fits(&self, count: u64, what: &str) -> Result<(), DecodeError> {
-        let left = self.input.len();
+    /// Checks that the bytes left can hold `count` items of type `item`, each
+    /// taking at least its smallest encoding. An item that can take no bytes
+    /// is held to the empty-value budget instead. An empty list or array is
+    /// not measured at all: it holds no item, whatever its type.
+    fn fits(&self, count: u64, item: u32, what: &str) -> Result<(), DecodeError> {
+        if count == 0 {
+            return Ok(());
+        }
 
-        if count > left as u64 {
+        let left = self.input.len();
+        let min = MinSizes::new(self.types).of(item, 0);
+
+        if min == 0 {
+            if count > self.empty_values_left as u64 {
+                return Err(error(format!(
+                    "{what} says it holds {count} items that take no bytes, more than the \
+                     {MAX_EMPTY_VALUES} values allowed"
+                )));
+            }
+
+            return Ok(());
+        }
+
+        if count > left as u64 / min as u64 {
             return Err(error(format!(
                 "{what} says it holds {count} items, but only {left} bytes are left"
             )));
@@ -216,7 +338,7 @@ impl Walk<'_> {
                 }
 
                 let count = self.decode::<Compact<u64>>()?.0;
-                self.fits(count, "a list")?;
+                self.fits(count, sequence.type_param.id, "a list")?;
 
                 for _ in 0..count {
                     self.value(sequence.type_param.id, false, inner)?;
@@ -227,7 +349,7 @@ impl Walk<'_> {
                     return Err(not_compact(id));
                 }
 
-                self.fits(array.len.into(), "an array")?;
+                self.fits(array.len.into(), array.type_param.id, "an array")?;
 
                 for _ in 0..array.len {
                     self.value(array.type_param.id, false, inner)?;
@@ -298,5 +420,142 @@ impl Walk<'_> {
         };
 
         self.take(size).map(drop)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use scale_info::{
+        form::PortableForm, Field, Path, PortableRegistryBuilder, Type, TypeDefComposite,
+        TypeDefSequence,
+    };
+
+    use super::*;
+
+    /// A type that takes no bytes: a struct with no fields.
+    fn unit_type() -> Type<PortableForm> {
+        Type {
+            path: Path::default(),
+            type_params: vec![],
+            type_def: TypeDef::Composite(TypeDefComposite { fields: vec![] }),
+            docs: vec![],
+        }
+    }
+
+    fn field(id: u32) -> Field<PortableForm> {
+        Field {
+            name: None,
+            ty: id.into(),
+            type_name: None,
+            docs: vec![],
+        }
+    }
+
+    /// Registers a struct holding `count` fields of type `inner`.
+    fn composite(types: &mut PortableRegistryBuilder, inner: u32, count: usize) -> u32 {
+        types.register_type(Type {
+            path: Path::default(),
+            type_params: vec![],
+            type_def: TypeDef::Composite(TypeDefComposite {
+                fields: (0..count).map(|_| field(inner)).collect(),
+            }),
+            docs: vec![],
+        })
+    }
+
+    /// Registers a list of `item`.
+    fn list(types: &mut PortableRegistryBuilder, item: u32) -> u32 {
+        types.register_type(Type {
+            path: Path::default(),
+            type_params: vec![],
+            type_def: TypeDef::Sequence(TypeDefSequence {
+                type_param: item.into(),
+            }),
+            docs: vec![],
+        })
+    }
+
+    /// A registry and a list of a struct that forks into two fields of the
+    /// level below, `levels` times, ending in a struct that takes no bytes.
+    fn forking(levels: usize) -> (PortableRegistry, u32) {
+        let mut types = PortableRegistryBuilder::new();
+        let mut inner = types.register_type(unit_type());
+
+        for _ in 0..levels {
+            inner = composite(&mut types, inner, 2);
+        }
+
+        let list = list(&mut types, inner);
+
+        (types.finish(), list)
+    }
+
+    #[test]
+    fn an_empty_list_is_not_measured() {
+        // Two fields at each of 42 levels is 2^42 types to measure, which
+        // never finishes. An empty list holds none of them.
+        let (types, list) = forking(42);
+
+        assert!(check(&types, list, &[0x00]).is_ok());
+    }
+
+    #[test]
+    fn a_forking_type_is_measured_once_per_type() {
+        // One item, which takes no bytes, is refused by the empty-value
+        // budget, without measuring every path to it first.
+        let (types, list) = forking(42);
+
+        let error = check(&types, list, &[0x04]).unwrap_err().to_string();
+
+        assert!(error.contains("take no bytes"), "{error}");
+    }
+
+    #[test]
+    fn a_chain_of_types_stops_at_the_depth_limit() {
+        // 40_000 levels would overflow the stack when measured.
+        let mut types = PortableRegistryBuilder::new();
+        let mut inner = types.register_type(unit_type());
+
+        for _ in 0..40_000 {
+            inner = composite(&mut types, inner, 1);
+        }
+
+        let list = list(&mut types, inner);
+        let types = types.finish();
+
+        let error = check(&types, list, &[0x04]).unwrap_err().to_string();
+
+        assert!(error.contains("nested more than"), "{error}");
+    }
+
+    #[test]
+    fn a_type_that_holds_itself_is_measured_as_one_byte() {
+        // A composite whose only field is itself. A recursive type has to go
+        // through a variant or a list, each of which takes a byte.
+        let mut types = PortableRegistryBuilder::new();
+        let id = types.next_type_id();
+
+        assert_eq!(composite(&mut types, id, 1), id);
+
+        let types = types.finish();
+        let mut sizes = MinSizes::new(&types);
+
+        assert_eq!(sizes.of(id, 0), 1);
+    }
+
+    #[test]
+    fn a_struct_of_primitives_is_measured_in_full() {
+        let mut types = PortableRegistryBuilder::new();
+        let word = types.register_type(Type {
+            path: Path::default(),
+            type_params: vec![],
+            type_def: TypeDef::Primitive(TypeDefPrimitive::U32),
+            docs: vec![],
+        });
+        let inner = composite(&mut types, word, 3);
+        let types = types.finish();
+        let mut sizes = MinSizes::new(&types);
+
+        assert_eq!(sizes.of(inner, 0), 12);
     }
 }
