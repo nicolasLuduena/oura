@@ -92,11 +92,6 @@ jobs:
     name: Check (windows)
     runs-on: windows-latest
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
-    env:
-      # `openssl-src` runs `perl` from PATH to configure vendored OpenSSL.
-      # Under Git Bash that resolves to the MSYS Perl, which lacks
-      # Locale::Maketext::Simple; point it at the runner's Strawberry Perl.
-      OPENSSL_SRC_PERL: C:/Strawberry/perl/bin/perl.exe
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust toolchain
