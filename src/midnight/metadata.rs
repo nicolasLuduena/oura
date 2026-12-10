@@ -1069,6 +1069,15 @@ mod tests {
     }
 
     #[test]
+    fn a_large_array_of_values_that_take_no_bytes_within_the_budget_reads() {
+        // 1000 arrays of 3 empty tuples: 3001 values from no bytes, within
+        // the empty-value budget. A runtime upgrade may add such a type.
+        let read = arrays_of_empty_tuples(1000, 3).extrinsic(&unsigned(&[0x00, 0x00]));
+
+        assert!(read.is_ok(), "{:?}", read.err());
+    }
+
+    #[test]
     fn integers_of_64_bits_are_decimal_text_and_narrower_ones_numbers() {
         use scale_info::TypeDefCompact;
 
