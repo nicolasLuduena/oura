@@ -1,10 +1,10 @@
 # Midnight fixtures
 
-Real Midnight data used by the tests: `tests/midnight.rs`, where a scripted node serves it to
-the `JsonRpc` source, `tests/midnight_parse_block.rs` and `tests/record_json.rs`, which read
-the blocks and their runtime events with the `ParseBlock` filter,
-`tests/midnight_split_block.rs`, which splits the parsed blocks into their transactions, and the unit tests under
-`src/midnight/`.
+Real Midnight data used by the tests: `tests/midnight_source.rs`, where a scripted node serves
+it to the `midnight-rpc` source, `tests/midnight_parse_block.rs` and `tests/record_json.rs`,
+which read the blocks and their runtime events with the `MidnightParseBlock` filter,
+`tests/midnight_split_block.rs`, which splits the parsed blocks into their transactions, and
+the unit tests under `src/midnight/`.
 
 All of it is from Midnight preprod. There are no preview or mainnet fixtures yet.
 
