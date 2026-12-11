@@ -8,8 +8,9 @@ sidebar:
 On a [Midnight](https://midnight.network/) chain, the `ParseTransaction` filter reads each raw
 transaction record with the Midnight ledger, into a transaction record that says what the
 transaction does: its hash, the contracts it calls, deploys or maintains, the unshielded coins
-it spends and creates, how many shielded coins it touches, what its Dust actions offer towards
-its fees, and when it expires; and how the transaction fared, applied in full, in part, or
+it spends and creates, how many shielded coins it touches (and, with a viewing key, what its
+outputs say), what its Dust actions offer towards its fees, and when it expires; and how the
+transaction fared, applied in full, in part, or
 not at all, with whether each thing it does took effect: see
 [How the transaction fared](#how-the-transaction-fared). After each transaction it sends a record
 for each event the transaction's contracts emit: see [Contract events](#contract-events). Add it
@@ -59,12 +60,109 @@ type = "ParseTransaction"
 type = "Stdout"
 ```
 
-This filter takes no additional options.
+With no additional options, shielded offers keep their count-only form. The optional
+`viewing_key_env`, `shielded_address_env` and `viewing_keys_env_file` settings decrypt the
+outputs sent to one wallet: see [Decrypting shielded outputs](#decrypting-shielded-outputs).
+
+## Decrypting shielded outputs
+
+A shielded coin is encrypted to the owner's encryption public key. A **viewing key** is the
+matching encryption secret key, encoded as `mn_shield-esk...`. It can read the coin's value and
+token type, but it cannot spend or sign. It is still sensitive: whoever holds it can read every
+shielded output sent to that wallet.
+
+The **shielded address**, `mn_shield-addr...`, contains the wallet's coin public key and
+encryption public key. It is public. The filter uses its coin public key to check that a
+decrypted coin matches the output's on-chain commitment, so a sender cannot make a ciphertext
+that decrypts to a fake value for a commitment that belongs to someone else.
+
+```toml title="daemon.toml"
+[[filters]]
+type = "ParseTransaction"
+
+# One viewing key for now. The names are configurable; the values live in .env.
+viewing_keys_env_file = "./.env"
+viewing_key_env = "VIEWING_KEY"
+shielded_address_env = "SHIELDED_ADDRESS"
+```
+
+```dotenv title=".env"
+VIEWING_KEY=mn_shield-esk_undeployed1...
+SHIELDED_ADDRESS=mn_shield-addr_undeployed1...
+```
+
+- `viewing_keys_env_file` (optional): the `.env` file to read. Without it, Oura reads only the
+  process environment. The path is relative to the working directory. The process environment
+  takes precedence over values in the file.
+- `viewing_key_env` and `shielded_address_env` (required together): the names of the variables
+  that hold the viewing key and shielded address. They must be set together, or neither.
+- The wallet SDK produces the values: the `ShieldedEncryptionSecretKey` codec for the viewing
+  key, and `ShieldedAddress` for the address, from the same wallet. The `.env` file is plaintext;
+  keep it private and uncommitted. It is already covered by the repository's `.env*` ignore
+  rule.
+
+When a key is configured, each shielded offer gets an `output_details` array, in addition to its
+existing counts:
+
+```json
+"shielded_offers": [
+  {
+    "segment": 0,
+    "part": "guaranteed",
+    "inputs": 1,
+    "outputs": 2,
+    "transients": 1,
+    "applied": true,
+    "output_details": [
+      {
+        "kind": "output",
+        "commitment": "3ca36e69242e4d35…",
+        "contract": null,
+        "status": "decrypted",
+        "value": "50000000000000",
+        "token_type": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      {
+        "kind": "output",
+        "commitment": "66485e616f48ac48…",
+        "contract": null,
+        "status": "no_key"
+      },
+      {
+        "kind": "transient",
+        "commitment": "ff09f7f2ac37c150…",
+        "contract": "68fd36c0f59c3850…",
+        "status": "contract_owned"
+      }
+    ]
+  }
+]
+```
+
+| status | what it means |
+|---|---|
+| `decrypted` | the ciphertext decrypted with the configured key, and the decrypted coin matched the commitment; `value` and `token_type` are present |
+| `no_key` | the ciphertext did not decrypt with the configured key |
+| `no_ciphertext` | the output has no ciphertext |
+| `contract_owned` | the output belongs to a contract, so there is no user ciphertext |
+| `mismatch` | the ciphertext decrypted, but the coin did not match the commitment; do not trust it |
+
+`kind` is `"output"` for a created coin and `"transient"` for a coin created and spent in the
+same transaction. `commitment` is the output's coin commitment, and `contract` is the owning
+contract's address when there is one.
+
+What it cannot read: shielded inputs carry only nullifiers and value commitments, so their
+amounts and owners are not recoverable; contract-owned outputs have no ciphertext; outputs sent
+to other wallets need those wallets' viewing keys. With no `viewing_key_env` and
+`shielded_address_env`, the record is exactly as before, with no `output_details`.
 
 ## What it does
 
 - turns each raw transaction into a transaction record, at the same point, and keeps the
   `extrinsic`, the `block_time` and the bytes, as `hex`;
+- with a viewing key, decrypts the shielded outputs and transients it can, and adds their
+  `output_details` to each shielded offer: see
+  [Decrypting shielded outputs](#decrypting-shielded-outputs);
 - sends a contract event record for each event the transaction's contract calls emit, right
   after the transaction, in the order the chain runs the calls, at the same point;
 - turns an `undo` of a raw transaction into an `undo` of each of its contract events, last

@@ -51,6 +51,17 @@ type = "ParseBlock"
 # [[filters]]
 # type = "ParseTransaction"
 
+# To decrypt the shielded outputs sent to one wallet, give the filter one
+# viewing key and its shielded address. The values live in .env or the
+# process environment; the variable names are yours to choose. A viewing key
+# can read shielded outputs but cannot spend.
+#
+# [[filters]]
+# type = "ParseTransaction"
+# viewing_keys_env_file = "./.env"
+# viewing_key_env = "VIEWING_KEY"
+# shielded_address_env = "SHIELDED_ADDRESS"
+
 # To keep only what you care about, add Select after ParseTransaction. Each
 # list set narrows the selection, and its entries widen it: here, only the
 # SignBidirectionalEvent events this contract emits. Use contracts alone for

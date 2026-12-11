@@ -18,7 +18,10 @@ use std::io;
 use midnight_base_crypto::hash::PersistentHashWriter;
 use midnight_serialize::{tagged_deserialize, tagged_serialize, Tagged};
 
-use super::coin_structure::coin::UserAddress;
+use super::coin_structure::coin::{
+    Commitment, Info as CoinInfo, PublicKey as CoinPublicKey, UserAddress,
+};
+use super::coin_structure::transfer::Recipient;
 use super::ledger::structure::{
     ClaimKind as LedgerClaimKind, ClaimRewardsTransaction, ContractAction as LedgerAction,
     ContractCall, ContractDeploy, ProofMarker, StandardTransaction,
@@ -32,15 +35,19 @@ use super::storage::db::DB;
 use super::storage::storage::Array;
 use super::storage::DefaultDB;
 use super::transient_crypto::commitment::PureGeneratorPedersen;
+use super::transient_crypto::encryption;
 use super::transient_crypto::proofs::Proof;
+use super::zswap::CoinCiphertext;
 use super::zswap::Offer as LedgerShieldedOffer;
 use super::{Signature, LEDGER_VERSION, LOGGED};
 use crate::midnight::ledger::events::{Log, Logged};
 use crate::midnight::ledger::{
     entry_point_name, ActionKind, Claim, ClaimKind, ContractAction, ContractEvent, ContractEvents,
-    DustActions, Kind, Part, ShieldedOffer, Transaction, UnshieldedInput, UnshieldedOutput,
-    MAX_HASHED_BYTES, MAX_ITEMS, MAX_LOGGED_BYTES, MAX_TRANSACTION_SIZE, MAX_TRANSCRIPT_OPS,
+    DustActions, Kind, Part, ShieldedCoinKind, ShieldedDecryption, ShieldedOffer, ShieldedOutput,
+    Transaction, UnshieldedInput, UnshieldedOutput, MAX_HASHED_BYTES, MAX_ITEMS, MAX_LOGGED_BYTES,
+    MAX_TRANSACTION_SIZE, MAX_TRANSCRIPT_OPS,
 };
+use crate::midnight::viewing_key::ViewingKey;
 
 /// A transaction as the chain carries it: signed, proven and bound.
 type Full = LedgerTransaction<Signature, ProofMarker, PureGeneratorPedersen, DefaultDB>;
@@ -61,7 +68,10 @@ pub(in crate::midnight::ledger) fn tag() -> Cow<'static, str> {
 
 /// Reads a transaction of this ledger version, tag included, or says why it
 /// cannot.
-pub(in crate::midnight::ledger) fn read(mut bytes: &[u8]) -> Result<Transaction, String> {
+pub(in crate::midnight::ledger) fn read(
+    mut bytes: &[u8],
+    viewing_key: Option<&ViewingKey>,
+) -> Result<Transaction, String> {
     let transaction: Full = tagged_deserialize(&mut bytes).map_err(|error| error.to_string())?;
 
     if let LedgerTransaction::Standard(standard) = &transaction {
@@ -69,9 +79,12 @@ pub(in crate::midnight::ledger) fn read(mut bytes: &[u8]) -> Result<Transaction,
     }
 
     let hash = transaction.transaction_hash().0 .0;
+    let viewing_key = viewing_key.map(PreparedKey::new).transpose()?;
 
     match &transaction {
-        LedgerTransaction::Standard(standard) => standard_transaction(hash, standard),
+        LedgerTransaction::Standard(standard) => {
+            standard_transaction(hash, standard, viewing_key.as_ref())
+        }
         LedgerTransaction::ClaimRewards(claim) => Ok(claim_transaction(hash, claim)),
     }
 }
@@ -170,7 +183,56 @@ fn claim_transaction(
     }
 }
 
-fn standard_transaction(hash: [u8; 32], standard: &Standard) -> Result<Transaction, String> {
+/// A viewing key prepared for this ledger version.
+struct PreparedKey {
+    secret: encryption::SecretKey,
+    coin_public_key: CoinPublicKey,
+}
+
+impl Drop for PreparedKey {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+
+        self.secret.zeroize();
+    }
+}
+
+impl PreparedKey {
+    fn new(key: &ViewingKey) -> Result<Self, String> {
+        let secret = encryption::SecretKey::from_repr(key.encryption_secret_key())
+            .into_option()
+            .ok_or("the viewing key is not a valid Zswap encryption secret key")?;
+
+        Ok(Self {
+            secret,
+            coin_public_key: CoinPublicKey(midnight_base_crypto::hash::HashOutput(
+                *key.coin_public_key(),
+            )),
+        })
+    }
+
+    fn decrypt(&self, ciphertext: &CoinCiphertext, commitment: &Commitment) -> ShieldedDecryption {
+        let ciphertext: encryption::Ciphertext = ciphertext.clone().into();
+        let Some(coin): Option<CoinInfo> = self.secret.decrypt(&ciphertext) else {
+            return ShieldedDecryption::NoMatchingKey;
+        };
+
+        if coin.commitment(&Recipient::User(self.coin_public_key)) != *commitment {
+            return ShieldedDecryption::Mismatch;
+        }
+
+        ShieldedDecryption::Decrypted {
+            value: coin.value,
+            token_type: coin.type_.0 .0,
+        }
+    }
+}
+
+fn standard_transaction(
+    hash: [u8; 32],
+    standard: &Standard,
+    viewing_key: Option<&PreparedKey>,
+) -> Result<Transaction, String> {
     let mut ttl: Option<u64> = None;
     let mut actions = Actions::default();
     let mut unshielded_inputs = vec![];
@@ -236,7 +298,7 @@ fn standard_transaction(hash: [u8; 32], standard: &Standard) -> Result<Transacti
     let mut shielded_offers = vec![];
 
     if let Some(offer) = &standard.guaranteed_coins {
-        shielded_offers.push(shielded_offer(0, Part::Guaranteed, offer)?);
+        shielded_offers.push(shielded_offer(0, Part::Guaranteed, offer, viewing_key)?);
     }
 
     let mut fallible = standard
@@ -244,7 +306,7 @@ fn standard_transaction(hash: [u8; 32], standard: &Standard) -> Result<Transacti
         .iter()
         .map(|entry| {
             let (segment, offer) = &*entry;
-            shielded_offer(**segment, Part::Fallible, offer)
+            shielded_offer(**segment, Part::Fallible, offer, viewing_key)
         })
         .collect::<Result<Vec<_>, _>>()?;
     fallible.sort_by_key(|offer| offer.segment);
@@ -266,15 +328,83 @@ fn standard_transaction(hash: [u8; 32], standard: &Standard) -> Result<Transacti
     })
 }
 
-/// How many shielded coins `offer`, at `segment` and in `part`, touches.
-fn shielded_offer(segment: u16, part: Part, offer: &CoinOffer) -> Result<ShieldedOffer, String> {
+/// How many shielded coins `offer`, at `segment` and in `part`, touches,
+/// and, when `viewing_key` is given, what its outputs say.
+fn shielded_offer(
+    segment: u16,
+    part: Part,
+    offer: &CoinOffer,
+    viewing_key: Option<&PreparedKey>,
+) -> Result<ShieldedOffer, String> {
+    let output_details = match viewing_key {
+        Some(key) => {
+            let mut details = Vec::with_capacity(offer.outputs.len() + offer.transient.len());
+
+            for output in offer.outputs.iter_deref() {
+                details.push(shielded_output(ShieldedCoinKind::Output, output, key));
+            }
+
+            for transient in offer.transient.iter_deref() {
+                details.push(shielded_transient(transient, key));
+            }
+
+            Some(details)
+        }
+        None => None,
+    };
+
     Ok(ShieldedOffer {
         segment,
         part,
         inputs: count(offer.inputs.len())?,
         outputs: count(offer.outputs.len())?,
         transients: count(offer.transient.len())?,
+        output_details,
     })
+}
+
+fn shielded_output(
+    kind: ShieldedCoinKind,
+    output: &super::zswap::Output<Proof, DefaultDB>,
+    key: &PreparedKey,
+) -> ShieldedOutput {
+    let contract = output.contract_address.as_ref().map(|address| address.0 .0);
+
+    let decryption = match (&contract, output.ciphertext.as_ref()) {
+        (Some(_), _) => ShieldedDecryption::ContractOwned,
+        (None, None) => ShieldedDecryption::NoCiphertext,
+        (None, Some(ciphertext)) => key.decrypt(ciphertext, &output.coin_com),
+    };
+
+    ShieldedOutput {
+        kind,
+        commitment: output.coin_com.0 .0,
+        contract,
+        decryption,
+    }
+}
+
+fn shielded_transient(
+    transient: &super::zswap::Transient<Proof, DefaultDB>,
+    key: &PreparedKey,
+) -> ShieldedOutput {
+    let contract = transient
+        .contract_address
+        .as_ref()
+        .map(|address| address.0 .0);
+
+    let decryption = match (&contract, transient.ciphertext.as_ref()) {
+        (Some(_), _) => ShieldedDecryption::ContractOwned,
+        (None, None) => ShieldedDecryption::NoCiphertext,
+        (None, Some(ciphertext)) => key.decrypt(ciphertext, &transient.coin_com),
+    };
+
+    ShieldedOutput {
+        kind: ShieldedCoinKind::Transient,
+        commitment: transient.coin_com.0 .0,
+        contract,
+        decryption,
+    }
 }
 
 fn unshielded(

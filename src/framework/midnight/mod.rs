@@ -513,13 +513,52 @@ impl From<ledger::UnshieldedOutput> for JsonValue {
 
 impl From<ledger::ShieldedOffer> for JsonValue {
     fn from(offer: ledger::ShieldedOffer) -> Self {
-        json!({
+        let mut json = json!({
             "segment": offer.segment,
             "part": part_name(offer.part),
             "inputs": offer.inputs,
             "outputs": offer.outputs,
             "transients": offer.transients,
-        })
+        });
+
+        if let Some(details) = offer.output_details {
+            json["output_details"] = details
+                .into_iter()
+                .map(JsonValue::from)
+                .collect::<Vec<_>>()
+                .into();
+        }
+
+        json
+    }
+}
+
+impl From<ledger::ShieldedOutput> for JsonValue {
+    fn from(output: ledger::ShieldedOutput) -> Self {
+        let status = match &output.decryption {
+            ledger::ShieldedDecryption::Decrypted { .. } => "decrypted",
+            ledger::ShieldedDecryption::ContractOwned => "contract_owned",
+            ledger::ShieldedDecryption::NoCiphertext => "no_ciphertext",
+            ledger::ShieldedDecryption::NoMatchingKey => "no_key",
+            ledger::ShieldedDecryption::Mismatch => "mismatch",
+        };
+
+        let mut json = json!({
+            "kind": match output.kind {
+                ledger::ShieldedCoinKind::Output => "output",
+                ledger::ShieldedCoinKind::Transient => "transient",
+            },
+            "commitment": hex::encode(output.commitment),
+            "contract": output.contract.map(hex::encode),
+            "status": status,
+        });
+
+        if let ledger::ShieldedDecryption::Decrypted { value, token_type } = &output.decryption {
+            json["value"] = value.to_string().into();
+            json["token_type"] = hex::encode(token_type).into();
+        }
+
+        json
     }
 }
 

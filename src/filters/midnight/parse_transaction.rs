@@ -10,7 +10,9 @@
 //! not settle it, is `unknown`, with why; the latter also logs a warning.
 //!
 //! A transaction's bytes say which ledger version they are in, so the filter
-//! needs nothing but the transaction. A transaction whose bytes cannot be
+//! needs nothing from the node. With a viewing key, it also decrypts the
+//! shielded outputs and transients sent to that wallet: see
+//! [`ViewingKey`]. A transaction whose bytes cannot be
 //! read, of a ledger version Oura does not read among them, does not stop the
 //! pipeline: it goes on as a transaction record with its bytes and why, with
 //! no contract events, and a warning names it. Its hash cannot be computed
@@ -22,6 +24,7 @@
 //! of its transaction, so that undoing reverses applying. Records of other
 //! kinds and resets pass through untouched.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use gasket::framework::*;
@@ -32,6 +35,7 @@ use crate::framework::midnight::{
     ledger, outcome, ExtrinsicEvents, Outcome, RawTransaction, Status, Transaction,
 };
 use crate::framework::*;
+use crate::midnight::viewing_key::{self, ViewingKey};
 
 /// The transaction record of the raw transaction `raw`, at `point`, as
 /// `read` from its bytes says.
@@ -126,12 +130,16 @@ fn settled(point: &Point, raw: &RawTransaction, details: Option<&ledger::Transac
 }
 
 /// Reads a transaction from its bytes.
+#[cfg(test)]
 type Read = fn(&[u8]) -> Result<ledger::Transaction, ledger::ReadError>;
 
 /// What the filter sends for `event`, reading each raw transaction with
 /// `read`: the transaction, then its contract events, in place of the raw
 /// transaction, or the event itself.
-fn parse(event: ChainEvent, read: Read) -> Result<Vec<ChainEvent>, WorkerError> {
+fn parse(
+    event: ChainEvent,
+    read: impl Fn(&[u8]) -> Result<ledger::Transaction, ledger::ReadError>,
+) -> Result<Vec<ChainEvent>, WorkerError> {
     super::split_each(event, |point, record| match record {
         Record::Midnight(midnight::Record::RawTransaction(raw)) => {
             let read = read(&raw.bytes);
@@ -157,6 +165,8 @@ pub struct Stage {
     pub input: FilterInputPort,
     pub output: FilterOutputPort,
 
+    viewing_key: Option<ViewingKey>,
+
     #[metric]
     ops_count: gasket::metrics::Counter,
 }
@@ -171,7 +181,9 @@ impl From<&Stage> for Worker {
 }
 
 gasket::impl_splitter!(|_worker: Worker, stage: Stage, unit: ChainEvent| => {
-    let output = parse(unit.clone(), ledger::read)?;
+    let output = parse(unit.clone(), |bytes| {
+        ledger::read_with_viewing_key(bytes, stage.viewing_key.as_ref())
+    })?;
 
     stage.ops_count.inc(1);
 
@@ -179,11 +191,51 @@ gasket::impl_splitter!(|_worker: Worker, stage: Stage, unit: ChainEvent| => {
 });
 
 #[derive(Default, Deserialize)]
-pub struct Config {}
+pub struct Config {
+    /// The optional `.env` file holding the viewing key and shielded address.
+    /// The process environment takes precedence over values in this file.
+    pub viewing_keys_env_file: Option<PathBuf>,
+
+    /// The name of the environment variable holding the viewing key. With
+    /// `shielded_address_env`, turns on shielded-output decryption.
+    pub viewing_key_env: Option<String>,
+
+    /// The name of the environment variable holding the shielded address.
+    pub shielded_address_env: Option<String>,
+}
 
 impl Config {
     pub fn bootstrapper(self, _ctx: &Context) -> Result<Stage, Error> {
-        Ok(Stage::default())
+        let viewing_key = match (self.viewing_key_env, self.shielded_address_env) {
+            (Some(viewing_key_env), Some(shielded_address_env)) => Some(
+                viewing_key::resolve(
+                    &viewing_key_env,
+                    &shielded_address_env,
+                    self.viewing_keys_env_file.as_deref(),
+                )
+                .map_err(Error::config)?,
+            ),
+            (None, None) => {
+                if self.viewing_keys_env_file.is_some() {
+                    return Err(Error::config(
+                        "viewing_keys_env_file is set, but viewing_key_env and \
+                         shielded_address_env are not",
+                    ));
+                }
+
+                None
+            }
+            _ => {
+                return Err(Error::config(
+                    "viewing_key_env and shielded_address_env must be set together",
+                ))
+            }
+        };
+
+        Ok(Stage {
+            viewing_key,
+            ..Stage::default()
+        })
     }
 }
 

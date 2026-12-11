@@ -17,13 +17,20 @@ use midnight_base_crypto::time::Timestamp;
 use midnight_serialize::{tagged_deserialize, tagged_serialize};
 use oura::midnight::ledger::{
     self as reader, ActionKind, Claim, ClaimKind, ContractAction, DustActions as ReadDustActions,
-    Kind, Part, ReadError, ShieldedOffer, UnshieldedInput, UnshieldedOutput,
+    Kind, Part, ReadError, ShieldedCoinKind, ShieldedDecryption, ShieldedOffer, UnshieldedInput,
+    UnshieldedOutput,
 };
 use oura::midnight::outcome::{settle, Outcome, Status};
+use oura::midnight::viewing_key::ViewingKey;
 use oura::midnight::Event;
+use rand::rngs::OsRng;
 
-use super::coin_structure::coin::{Commitment, Nonce, Nullifier, UnshieldedTokenType, UserAddress};
+use super::coin_structure::coin::{
+    Commitment, Info as CoinInfo, Nonce, Nullifier, ShieldedTokenType, UnshieldedTokenType,
+    UserAddress,
+};
 use super::coin_structure::contract::ContractAddress;
+use super::coin_structure::transfer::Recipient;
 use super::ledger::dust::{DustActions, DustRegistration};
 use super::ledger::structure::{
     ClaimKind as LedgerClaimKind, ClaimRewardsTransaction, ContractAction as LedgerAction,
@@ -41,6 +48,7 @@ use super::transient_crypto::commitment::{Pedersen, PureGeneratorPedersen};
 use super::transient_crypto::curve::Fr;
 use super::transient_crypto::merkle_tree::MerkleTreeDigest;
 use super::transient_crypto::proofs::Proof;
+use super::zswap::keys::{SecretKeys, Seed};
 use super::zswap::{Input, Offer as ShieldedCoins, Output, Transient};
 use crate::common::midnight::runtime_events::{
     extrinsic_success, tx_partial_success, unshielded_tokens,
@@ -109,6 +117,66 @@ pub fn read_bytes(bytes: &[u8]) -> Read {
 /// Writes `standard` and reads it back.
 pub fn read(standard: Standard) -> Read {
     read_bytes(&standard_bytes(standard))
+}
+
+/// Writes `standard` and reads it back with `key`.
+pub fn read_with_key(standard: Standard, key: &ViewingKey) -> Read {
+    reader::read_with_viewing_key(&standard_bytes(standard), Some(key))
+}
+
+/// Zswap secret keys from the one-byte seed `seed`.
+pub fn shielded_keys(seed: u8) -> SecretKeys {
+    SecretKeys::from(Seed::from([seed; 32]))
+}
+
+/// The viewing key for `keys`, as the reader takes it.
+pub fn viewing_key(keys: &SecretKeys) -> ViewingKey {
+    ViewingKey::new(
+        keys.encryption_secret_key.repr(),
+        keys.coin_public_key().0 .0,
+    )
+}
+
+/// A coin of `value` and token byte `token`.
+pub fn shielded_coin(value: u128, token: u8) -> CoinInfo {
+    CoinInfo::new(
+        &mut OsRng,
+        value,
+        ShieldedTokenType(HashOutput([token; 32])),
+    )
+}
+
+/// A user-owned output holding `coin`, encrypted to `keys`.
+pub fn shielded_output_for(coin: &CoinInfo, keys: &SecretKeys) -> Output<Proof, DefaultDB> {
+    Output {
+        coin_com: coin.commitment(&Recipient::User(keys.coin_public_key())),
+        value_commitment: commitment(),
+        contract_address: None,
+        ciphertext: Some(Sp::new(super::zswap::CoinCiphertext::new(
+            &mut OsRng,
+            coin,
+            keys.enc_public_key(),
+        ))),
+        proof: proof(),
+    }
+}
+
+/// A transient holding `coin`, encrypted to `keys`.
+pub fn shielded_transient_for(coin: &CoinInfo, keys: &SecretKeys) -> Transient<Proof, DefaultDB> {
+    Transient {
+        nullifier: Nullifier(hash(9)),
+        coin_com: coin.commitment(&Recipient::User(keys.coin_public_key())),
+        value_commitment_input: commitment(),
+        value_commitment_output: commitment(),
+        contract_address: None,
+        ciphertext: Some(Sp::new(super::zswap::CoinCiphertext::new(
+            &mut OsRng,
+            coin,
+            keys.enc_public_key(),
+        ))),
+        proof_input: proof(),
+        proof_output: proof(),
+    }
 }
 
 /// Reads `bytes`, and how long it took.
@@ -603,6 +671,7 @@ fn constructed_shielded_offers_are_counted_guaranteed_first_then_by_segment() {
         inputs,
         outputs,
         transients,
+        output_details: None,
     };
     assert_eq!(
         tx.shielded_offers,
@@ -612,6 +681,143 @@ fn constructed_shielded_offers_are_counted_guaranteed_first_then_by_segment() {
             offer(7, Part::Fallible, 0, 0, 1),
         ]
     );
+}
+
+#[test]
+fn a_viewing_key_decrypts_its_outputs_and_transients() {
+    let keys = shielded_keys(0x42);
+    let coin = shielded_coin(123, 0x11);
+    let output = shielded_output_for(&coin, &keys);
+    let transient = shielded_transient_for(&coin, &keys);
+
+    let mut standard = real();
+    standard.fallible_coins = Default::default();
+    standard.guaranteed_coins = Some(Sp::new(shielded(
+        Array::new(),
+        vec![output].into(),
+        vec![transient].into(),
+    )));
+
+    let key = viewing_key(&keys);
+    let tx = read_with_key(standard, &key).unwrap();
+    let details = tx.shielded_offers[0]
+        .output_details
+        .as_ref()
+        .expect("the key asks for output details");
+
+    assert_eq!(details.len(), 2);
+    assert_eq!(details[0].kind, ShieldedCoinKind::Output);
+    assert_eq!(
+        details[0].decryption,
+        ShieldedDecryption::Decrypted {
+            value: 123,
+            token_type: [0x11; 32],
+        }
+    );
+    assert_eq!(details[1].kind, ShieldedCoinKind::Transient);
+    assert_eq!(
+        details[1].decryption,
+        ShieldedDecryption::Decrypted {
+            value: 123,
+            token_type: [0x11; 32],
+        }
+    );
+}
+
+#[test]
+fn another_viewing_key_does_not_decrypt_the_output() {
+    let keys = shielded_keys(0x42);
+    let coin = shielded_coin(123, 0x11);
+    let output = shielded_output_for(&coin, &keys);
+
+    let mut standard = real();
+    standard.fallible_coins = Default::default();
+    standard.guaranteed_coins = Some(Sp::new(shielded(
+        Array::new(),
+        vec![output].into(),
+        Array::new(),
+    )));
+
+    let other = viewing_key(&shielded_keys(0x43));
+    let tx = read_with_key(standard, &other).unwrap();
+    let details = tx.shielded_offers[0].output_details.as_ref().unwrap();
+
+    assert_eq!(details[0].decryption, ShieldedDecryption::NoMatchingKey);
+}
+
+#[test]
+fn a_coin_key_that_does_not_own_the_output_is_a_mismatch() {
+    let keys = shielded_keys(0x42);
+    let coin = shielded_coin(123, 0x11);
+    let output = shielded_output_for(&coin, &keys);
+
+    let mut standard = real();
+    standard.fallible_coins = Default::default();
+    standard.guaranteed_coins = Some(Sp::new(shielded(
+        Array::new(),
+        vec![output].into(),
+        Array::new(),
+    )));
+
+    let other = shielded_keys(0x43);
+    let key = ViewingKey::new(
+        keys.encryption_secret_key.repr(),
+        other.coin_public_key().0 .0,
+    );
+    let tx = read_with_key(standard, &key).unwrap();
+    let details = tx.shielded_offers[0].output_details.as_ref().unwrap();
+
+    assert_eq!(details[0].decryption, ShieldedDecryption::Mismatch);
+}
+
+#[test]
+fn contract_owned_and_ciphertext_less_outputs_say_so() {
+    let contract = Output {
+        coin_com: Commitment(hash(1)),
+        value_commitment: commitment(),
+        contract_address: Some(Sp::new(ContractAddress(HashOutput([0x22; 32])))),
+        ciphertext: None,
+        proof: proof(),
+    };
+    let plain = shielded_output(2);
+
+    let mut standard = real();
+    standard.fallible_coins = Default::default();
+    standard.guaranteed_coins = Some(Sp::new(shielded(
+        Array::new(),
+        vec![contract, plain].into(),
+        Array::new(),
+    )));
+
+    let tx = read_with_key(standard, &viewing_key(&shielded_keys(0x42))).unwrap();
+    let details = tx.shielded_offers[0].output_details.as_ref().unwrap();
+
+    assert_eq!(details[0].contract, Some([0x22; 32]));
+    assert_eq!(details[0].decryption, ShieldedDecryption::ContractOwned);
+    assert_eq!(details[1].contract, None);
+    assert_eq!(details[1].decryption, ShieldedDecryption::NoCiphertext);
+}
+
+#[test]
+fn no_viewing_key_leaves_the_outputs_undetailed() {
+    let keys = shielded_keys(0x42);
+    let coin = shielded_coin(123, 0x11);
+    let output = shielded_output_for(&coin, &keys);
+
+    let mut standard = real();
+    standard.fallible_coins = Default::default();
+    standard.guaranteed_coins = Some(Sp::new(shielded(
+        Array::new(),
+        vec![output].into(),
+        Array::new(),
+    )));
+
+    let tx = read(standard).unwrap();
+
+    assert!(tx
+        .shielded_offers
+        .iter()
+        .all(|offer| offer.output_details.is_none()));
 }
 
 #[test]

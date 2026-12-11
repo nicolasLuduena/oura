@@ -5973,6 +5973,7 @@ dependencies = [
  "clap",
  "config",
  "crossterm",
+ "dotenvy",
  "elasticsearch",
  "extism",
  "file-rotate",
@@ -6018,6 +6019,7 @@ dependencies = [
  "pallas",
  "parity-scale-codec",
  "port-selector",
+ "rand 0.8.5",
  "redis",
  "regex",
  "reqwest 0.12.23",
@@ -6038,6 +6040,7 @@ dependencies = [
  "tungstenite",
  "unicode-truncate",
  "utxorpc",
+ "zeroize",
  "zmq",
 ]
 

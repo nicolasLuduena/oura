@@ -5,8 +5,9 @@
 //! to read a block's extrinsics and runtime events with the runtime
 //! metadata, how to read a Midnight transaction with the Midnight ledger
 //! (`ledger`), how a transaction fared, from its extrinsic's runtime events
-//! (`outcome`), and nothing about Oura's pipeline: no stages, chain events or
-//! records. The pipeline side lives in `sources::json_rpc`,
+//! (`outcome`), how to read the viewing keys and shielded addresses that
+//! decrypt shielded outputs (`viewing_key`), and nothing about Oura's
+//! pipeline: no stages, chain events or records. The pipeline side lives in `sources::json_rpc`,
 //! `filters::midnight` and `framework::midnight`.
 //!
 //! What is checked: each block's header is rebuilt from the node's answer and
@@ -23,6 +24,7 @@ mod network;
 pub mod outcome;
 mod rpc;
 mod trail;
+pub mod viewing_key;
 
 /// The node's pallet for Midnight transactions, as its runtime metadata names
 /// it: its `send_mn_transaction` call carries one, and its events say how the

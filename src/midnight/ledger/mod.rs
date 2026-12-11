@@ -41,6 +41,8 @@
 
 use std::thread;
 
+use crate::midnight::viewing_key::ViewingKey;
+
 mod events;
 mod v8;
 mod v9;
@@ -144,8 +146,9 @@ pub struct Transaction {
     /// The unshielded coins it creates, in the same order as the inputs.
     pub unshielded_outputs: Vec<UnshieldedOutput>,
     /// Its shielded offers: the guaranteed one first, then the fallible ones
-    /// in segment order. Shielded coins are private, so only their counts
-    /// are given.
+    /// in segment order. Shielded coins are private, so their counts are
+    /// always given, and their contents only when a viewing key decrypts
+    /// them: see [`read_with_viewing_key`].
     pub shielded_offers: Vec<ShieldedOffer>,
     pub dust_actions: DustActions,
     /// The events its contract calls log, or why they were not read: see
@@ -297,7 +300,8 @@ pub struct UnshieldedOutput {
     pub value: u128,
 }
 
-/// How many shielded coins one shielded offer touches.
+/// How many shielded coins one shielded offer touches, and, when a viewing
+/// key was supplied, what its outputs say after decryption.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShieldedOffer {
     /// 0 for the guaranteed offer, which belongs to no intent, and the
@@ -310,6 +314,53 @@ pub struct ShieldedOffer {
     pub outputs: u32,
     /// The coins it creates and spends at once.
     pub transients: u32,
+    /// The offer's outputs and transients, when a viewing key was supplied.
+    /// `None` when no key was supplied, so the record keeps only the counts.
+    pub output_details: Option<Vec<ShieldedOutput>>,
+}
+
+/// Whether a shielded coin is a regular output or created and spent in the
+/// same transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShieldedCoinKind {
+    Output,
+    Transient,
+}
+
+/// What a supplied viewing key could read of one shielded output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShieldedDecryption {
+    /// The output's ciphertext decrypted with the supplied key, and the coin
+    /// it describes matches the output's commitment.
+    Decrypted {
+        /// The coin's value, in the smallest unit of its token.
+        value: u128,
+        /// The shielded token type, 32 bytes.
+        token_type: [u8; 32],
+    },
+    /// The output belongs to a contract, so it has no ciphertext for a
+    /// wallet's viewing key.
+    ContractOwned,
+    /// The output has no ciphertext to decrypt.
+    NoCiphertext,
+    /// The output has a ciphertext, but it does not decrypt with the
+    /// supplied key.
+    NoMatchingKey,
+    /// The ciphertext decrypted, but the coin it describes does not match
+    /// the output's commitment. A sender can make this happen; it is not
+    /// evidence that the coin belongs to the supplied key.
+    Mismatch,
+}
+
+/// One shielded output or transient, as a viewing key reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShieldedOutput {
+    pub kind: ShieldedCoinKind,
+    /// The output's coin commitment, 32 bytes.
+    pub commitment: [u8; 32],
+    /// The contract that owns the coin, when it is contract-owned.
+    pub contract: Option<[u8; 32]>,
+    pub decryption: ShieldedDecryption,
 }
 
 /// What a transaction's Dust actions say about paying its fees. Fees are
@@ -382,13 +433,16 @@ fn split_tag(bytes: &[u8]) -> Option<(&str, &[u8])> {
 /// Reads a Midnight transaction from its bytes, of any ledger version Oura
 /// reads: Ledger 8 or Ledger 9.
 pub fn read(bytes: &[u8]) -> Result<Transaction, ReadError> {
-    let (tag, _) = split_tag(bytes).ok_or(ReadError::NotTagged)?;
+    read_with_viewing_key(bytes, None)
+}
 
-    let read: fn(&[u8]) -> Result<Transaction, String> = match tag {
-        tag if tag == v9::tag() => v9::read,
-        tag if tag == v8::tag() => v8::read,
-        other => return Err(ReadError::UnsupportedVersion(other.to_string())),
-    };
+/// Reads a Midnight transaction and, when `viewing_key` is given, decrypts
+/// the shielded outputs it can.
+pub fn read_with_viewing_key(
+    bytes: &[u8],
+    viewing_key: Option<&ViewingKey>,
+) -> Result<Transaction, ReadError> {
+    let (tag, _) = split_tag(bytes).ok_or(ReadError::NotTagged)?;
 
     if bytes.len() > MAX_TRANSACTION_SIZE {
         return Err(ReadError::TooLarge {
@@ -397,7 +451,11 @@ pub fn read(bytes: &[u8]) -> Result<Transaction, ReadError> {
         });
     }
 
-    contained(READER_STACK, || read(bytes))
+    match tag {
+        tag if tag == v9::tag() => contained(READER_STACK, || v9::read(bytes, viewing_key)),
+        tag if tag == v8::tag() => contained(READER_STACK, || v8::read(bytes, viewing_key)),
+        other => Err(ReadError::UnsupportedVersion(other.to_string())),
+    }
 }
 
 /// Runs `read` on a thread of its own, with a stack of `stack` bytes, and

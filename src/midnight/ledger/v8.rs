@@ -34,6 +34,8 @@ use onchain_runtime::state::{AlignedValueChecked, StateValue};
 use storage::arena::TopoSortedNodes;
 use storage::DefaultDB;
 
+use crate::midnight::viewing_key::ViewingKey;
+
 use super::events::Log;
 use super::Transaction;
 
@@ -71,9 +73,9 @@ mod read;
 pub(super) use read::tag;
 
 /// Reads a Ledger 8 transaction, tag included, or says why it cannot.
-pub(super) fn read(bytes: &[u8]) -> Result<Transaction, String> {
+pub(super) fn read(bytes: &[u8], viewing_key: Option<&ViewingKey>) -> Result<Transaction, String> {
     within_written_out_size(bytes)?;
-    read::read(bytes)
+    read::read(bytes, viewing_key)
 }
 
 /// What a `log` logs, in this ledger version: nothing the reader reads.

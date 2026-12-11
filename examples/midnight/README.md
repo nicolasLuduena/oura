@@ -76,6 +76,33 @@ flowchart LR
   src[JsonRpc source] --> parse[ParseBlock filter] --> split[SplitBlock filter] --> tx[ParseTransaction filter] --> sink[Stdout sink]
 ```
 
+## Decrypting shielded outputs
+
+With a wallet's **viewing key** and **shielded address**, `ParseTransaction` can decrypt the
+shielded outputs sent to that wallet and say their value and token type. Put them in `.env` next
+to the config:
+
+```dotenv
+VIEWING_KEY=mn_shield-esk_undeployed1...
+SHIELDED_ADDRESS=mn_shield-addr_undeployed1...
+```
+
+and point the filter at the file and the two variable names:
+
+```toml
+[[filters]]
+type = "ParseTransaction"
+viewing_keys_env_file = "./.env"
+viewing_key_env = "VIEWING_KEY"
+shielded_address_env = "SHIELDED_ADDRESS"
+```
+
+The process environment takes precedence over `.env`. A viewing key is decrypt-only but still
+sensitive: it reveals every shielded output sent to its wallet. Keep `.env` private; it is
+already gitignored. Only one key is supported for now. With no key configured, shielded offers
+keep their count-only form, exactly as before. Contract-owned outputs and shielded inputs cannot
+be decrypted this way.
+
 ## Selection
 
 To keep only what you care about, uncomment `Select` as well. Under `name = "midnight"` that

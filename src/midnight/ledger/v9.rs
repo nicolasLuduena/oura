@@ -19,7 +19,10 @@ use onchain_runtime::state::{AlignedValueChecked, StateValue};
 use onchain_runtime::vm::{run_program, MAX_LOG_SIZE};
 use storage::DefaultDB;
 
+use crate::midnight::viewing_key::ViewingKey;
+
 use super::events::{EventType, Log, Logged};
+use super::Transaction;
 
 /// The signature of a Ledger 9 transaction: Schnorr or ECDSA.
 type Signature = ledger::structure::Signature;
@@ -38,7 +41,13 @@ const LOGGED: Option<fn(&Pushed) -> Log> = Some(logged);
 #[path = "read.rs"]
 mod read;
 
-pub(super) use read::{read, tag};
+pub(super) use read::tag;
+
+/// Reads a Ledger 9 transaction, decrypting its shielded outputs when
+/// `viewing_key` is given.
+pub(super) fn read(bytes: &[u8], viewing_key: Option<&ViewingKey>) -> Result<Transaction, String> {
+    read::read(bytes, viewing_key)
+}
 
 /// The event the ledger makes of `value`, logged by a `log`, and the bytes
 /// its VM charges for it, as its VM gives them.

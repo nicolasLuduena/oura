@@ -156,6 +156,84 @@ mod midnight_records {
         );
     }
 
+    /// The output details a viewing key adds to a shielded offer, with one
+    /// decrypted output, one that did not decrypt, and a transient.
+    #[test]
+    fn midnight_shielded_output_details_json() {
+        use ledger::{ShieldedCoinKind, ShieldedDecryption, ShieldedOutput};
+
+        let details = vec![
+            ShieldedOutput {
+                kind: ShieldedCoinKind::Output,
+                commitment: [1; 32],
+                contract: None,
+                decryption: ShieldedDecryption::Decrypted {
+                    value: 100,
+                    token_type: [2; 32],
+                },
+            },
+            ShieldedOutput {
+                kind: ShieldedCoinKind::Output,
+                commitment: [3; 32],
+                contract: None,
+                decryption: ShieldedDecryption::NoMatchingKey,
+            },
+            ShieldedOutput {
+                kind: ShieldedCoinKind::Transient,
+                commitment: [4; 32],
+                contract: Some([5; 32]),
+                decryption: ShieldedDecryption::ContractOwned,
+            },
+        ];
+
+        let tx = Transaction {
+            extrinsic: 2,
+            block_time: None,
+            outcome: oura::midnight::outcome::Outcome {
+                status: oura::midnight::outcome::Status::Applied,
+                reported_hash: None,
+                contract_actions: vec![],
+                unshielded_inputs: vec![],
+                unshielded_outputs: vec![],
+                shielded_offers: vec![Some(true)],
+                contract_events: vec![],
+            },
+            details: Ok(Arc::new(ledger::Transaction {
+                hash: [9; 32],
+                ledger_version: 9,
+                kind: ledger::Kind::Standard,
+                ttl: None,
+                contract_actions: vec![],
+                unshielded_inputs: vec![],
+                unshielded_outputs: vec![],
+                shielded_offers: vec![ledger::ShieldedOffer {
+                    segment: 0,
+                    part: ledger::Part::Guaranteed,
+                    inputs: 0,
+                    outputs: 2,
+                    transients: 1,
+                    output_details: Some(details),
+                }],
+                dust_actions: Default::default(),
+                contract_events: ledger::ContractEvents::Read(vec![]),
+            })),
+            bytes: vec![],
+        };
+
+        let json = ChainEvent::Apply(point(3379902), midnight::Record::Transaction(tx).into())
+            .into_json(Chain::Midnight);
+        let details = &json["record"]["shielded_offers"][0]["output_details"];
+
+        assert_eq!(details[0]["status"], "decrypted");
+        assert_eq!(details[0]["value"], "100");
+        assert_eq!(details[0]["token_type"], hex::encode([2; 32]));
+        assert_eq!(details[1]["status"], "no_key");
+        assert!(details[1].get("value").is_none());
+        assert_eq!(details[2]["status"], "contract_owned");
+        assert_eq!(details[2]["kind"], "transient");
+        assert_eq!(details[2]["contract"], hex::encode([5; 32]));
+    }
+
     #[test]
     fn midnight_metadata_json() {
         // The real metadata is about 118 KB, so its first bytes stand in.
@@ -393,6 +471,7 @@ mod midnight_records {
             inputs: 1,
             outputs: 0,
             transients: 0,
+            output_details: None,
         };
         let event = |action, part, name: &str| {
             let mut data = name.as_bytes().to_vec();

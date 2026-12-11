@@ -239,7 +239,7 @@ they can pass 2^53; counts, segment numbers and times are numbers.
 | `contract_events_error` | only in a transaction whose contract events were not read, as reading them would cost too much: why. No contract event records follow it. See [ParseTransaction](/oura/v2/filters/midnight_parse_transaction#what-it-does) |
 | `unshielded_inputs` | the unshielded coins it spends, in segment order, each intent's guaranteed ones first (see below) |
 | `unshielded_outputs` | the unshielded coins it creates, in the same order (see below) |
-| `shielded_offers` | how many shielded coins it touches, per shielded offer: the guaranteed offer first, then the fallible ones in segment order (see below). Shielded coins are encrypted for their owners, so only their counts are given |
+| `shielded_offers` | how many shielded coins it touches, per shielded offer: the guaranteed offer first, then the fallible ones in segment order (see below). Shielded coins are encrypted for their owners, so their counts are always given, and their contents only when a [viewing key](/oura/v2/filters/midnight_parse_transaction#decrypting-shielded-outputs) decrypts them |
 | `dust_actions` | what its Dust actions say about paying its fees (see below) |
 | `claim` | for a claim: `kind` (`"reward"` for block rewards, `"cardano_bridge"` for Night sent from Cardano), `owner` (the address of who claims) and `value` (the amount claimed, in the smallest unit of Night). `null` for a standard transaction |
 | `hex` | the transaction's bytes, as in the [raw transaction](#raw-transaction) |
@@ -299,6 +299,21 @@ A shielded offer:
 | `inputs` | how many shielded coins it spends |
 | `outputs` | how many shielded coins it creates |
 | `transients` | how many shielded coins it creates and spends at once |
+| `output_details` | only when the filter has a viewing key: the offer's outputs and transients, each with whether the key could decrypt it (see below) |
+
+An entry of `output_details`:
+
+| field | what it is |
+|---|---|
+| `kind` | `"output"` for a created coin, `"transient"` for a coin created and spent in the same transaction |
+| `commitment` | the output's coin commitment, 32 bytes |
+| `contract` | the address of the contract that owns the coin, 32 bytes, or `null` |
+| `status` | `"decrypted"`, `"no_key"`, `"no_ciphertext"`, `"contract_owned"` or `"mismatch"`; see [Decrypting shielded outputs](/oura/v2/filters/midnight_parse_transaction#decrypting-shielded-outputs) |
+| `value` | only when `status` is `"decrypted"`: the coin's value, as decimal text |
+| `token_type` | only when `status` is `"decrypted"`: the shielded token type, 32 bytes |
+
+`mismatch` means the ciphertext decrypted but the coin did not match the commitment. It is not
+evidence that the coin belongs to the configured key.
 
 The Dust actions, with amounts in SPECK, the smallest unit of Dust, as decimal text:
 
