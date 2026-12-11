@@ -6,9 +6,9 @@
 //! argument of a `MidnightSystem.send_mn_system_transaction` extrinsic. The
 //! filter sends each one as it is, without reading it, at its block's point,
 //! in block order, in place of the block, and says which kind it is. An
-//! `undo` of a block undoes its transactions last first, so that undoing
-//! reverses applying. Records of other kinds, raw blocks among them, and
-//! resets pass through untouched.
+//! `undo` of a block undoes its transactions in the same order, as Cardano's
+//! split does. Records of other kinds, raw blocks among them, and resets pass
+//! through untouched.
 //!
 //! Each transaction carries the runtime events of its extrinsic, in block
 //! order, as the parsed block has them, so that `ParseTransaction` can say
@@ -38,7 +38,7 @@ const TRANSACTION_ARGUMENT: &str = "midnight_tx";
 
 /// The pallet, call and argument of the system pallet's extrinsic that
 /// carries a system transaction.
-const SYSTEM_PALLET: &str = "MidnightSystem";
+const MIDNIGHT_SYSTEM_PALLET: &str = "MidnightSystem";
 const SYSTEM_CALL: &str = "send_mn_system_transaction";
 const SYSTEM_ARGUMENT: &str = "midnight_system_tx";
 
@@ -115,10 +115,10 @@ fn transactions(point: &Point, block: &Block) -> Vec<RawTransaction> {
                     TRANSACTION_CALL,
                     TRANSACTION_ARGUMENT,
                 )
-            } else if call.is(SYSTEM_PALLET, SYSTEM_CALL) {
+            } else if call.is(MIDNIGHT_SYSTEM_PALLET, SYSTEM_CALL) {
                 (
                     TransactionKind::System,
-                    SYSTEM_PALLET,
+                    MIDNIGHT_SYSTEM_PALLET,
                     SYSTEM_CALL,
                     SYSTEM_ARGUMENT,
                 )

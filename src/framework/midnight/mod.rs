@@ -293,6 +293,71 @@ mod tests {
         );
     }
 
+    fn raw_transaction(kind: TransactionKind, events: ExtrinsicEvents) -> Record {
+        Record::RawTransaction(RawTransaction {
+            extrinsic: 3,
+            kind,
+            block_time: Some(1_794_420_840_000),
+            bytes: vec![0xab],
+            events,
+        })
+    }
+
+    #[test]
+    fn a_raw_transaction_says_which_kind_it_is() {
+        assert_eq!(
+            JsonValue::from(raw_transaction(
+                TransactionKind::Regular,
+                ExtrinsicEvents::Missing
+            ))["kind"],
+            "regular"
+        );
+        assert_eq!(
+            JsonValue::from(raw_transaction(
+                TransactionKind::System,
+                ExtrinsicEvents::Missing
+            ))["kind"],
+            "system"
+        );
+    }
+
+    #[test]
+    fn a_raw_transaction_without_events_has_null_and_no_reason() {
+        assert_eq!(
+            JsonValue::from(raw_transaction(
+                TransactionKind::Regular,
+                ExtrinsicEvents::Missing
+            )),
+            json!({
+                "extrinsic": 3,
+                "kind": "regular",
+                "block_time": 1_794_420_840_000u64,
+                "hex": "ab",
+                "events": JsonValue::Null,
+            })
+        );
+    }
+
+    #[test]
+    fn a_raw_transaction_whose_events_could_not_be_read_says_why() {
+        let record = raw_transaction(
+            TransactionKind::Regular,
+            ExtrinsicEvents::Unreadable("the events are cut short".into()),
+        );
+
+        assert_eq!(
+            JsonValue::from(record),
+            json!({
+                "extrinsic": 3,
+                "kind": "regular",
+                "block_time": 1_794_420_840_000u64,
+                "hex": "ab",
+                "events": JsonValue::Null,
+                "events_error": "the events are cut short",
+            })
+        );
+    }
+
     #[test]
     fn metadata_json_has_runtime_version_and_metadata() {
         let record = Record::Metadata(RuntimeMetadata {

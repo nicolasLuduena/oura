@@ -6,10 +6,11 @@ pub mod parse_block;
 pub mod split_block;
 
 /// What a filter that splits records sends for `event`: for an `apply` or an
-/// `undo`, the records `split` makes of its record, at the same point, in
-/// order for an `apply` and last first for an `undo`, so that undoing
-/// reverses applying. A record `split` does not split it gives back alone.
-/// A `reset` goes on as it is.
+/// `undo`, the records `split` makes of its record, at the same point, in the
+/// order the block holds them, for an `apply` and for an `undo` alike. Block
+/// order is the rule everywhere in Oura, Cardano included, so a sink sees the
+/// same order whichever chain it follows. A record `split` does not split it
+/// gives back alone. A `reset` goes on as it is.
 pub(super) fn split_each<E>(
     event: ChainEvent,
     split: impl FnOnce(&Point, Record) -> Result<Vec<Record>, E>,
@@ -20,10 +21,7 @@ pub(super) fn split_each<E>(
         other => return Ok(vec![other]),
     };
 
-    let mut records = split(&point, record)?;
-    if undo {
-        records.reverse();
-    }
+    let records = split(&point, record)?;
 
     Ok(records
         .into_iter()
