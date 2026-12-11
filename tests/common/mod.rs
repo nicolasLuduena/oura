@@ -165,6 +165,11 @@ pub mod midnight {
         filters::Config::MidnightParseBlock(Default::default())
     }
 
+    /// The settings of Midnight's `SplitBlock` filter.
+    pub fn split_block() -> filters::Config {
+        filters::Config::MidnightSplitBlock(Default::default())
+    }
+
     /// Bytes from hex, with or without `0x`.
     pub fn unhex(text: &str) -> Vec<u8> {
         hex::decode(text.trim().trim_start_matches("0x")).unwrap()

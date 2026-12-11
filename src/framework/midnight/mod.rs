@@ -76,11 +76,71 @@ pub struct Call {
     pub signed: bool,
 }
 
+impl Call {
+    /// Whether this is the call `name` of `pallet`, such as
+    /// `call.is("Midnight", "send_mn_transaction")`.
+    pub fn is(&self, pallet: &str, name: &str) -> bool {
+        self.pallet == pallet && self.name == name
+    }
+}
+
+/// Which kind of transaction a raw transaction carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransactionKind {
+    /// A transaction a user submitted with `Midnight.send_mn_transaction`.
+    Regular,
+    /// A system transaction the runtime applied with
+    /// `MidnightSystem.send_mn_system_transaction`.
+    System,
+}
+
+impl TransactionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Regular => "regular",
+            Self::System => "system",
+        }
+    }
+}
+
+/// A Midnight transaction as its block holds it: the bytes of the
+/// `midnight_tx` argument of a `Midnight.send_mn_transaction` extrinsic, or
+/// the `midnight_system_tx` argument of a
+/// `MidnightSystem.send_mn_system_transaction` extrinsic, with the runtime
+/// events of that extrinsic.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RawTransaction {
+    /// The `index` of the extrinsic of the block that carries the
+    /// transaction.
+    pub extrinsic: u32,
+    /// Which kind of transaction this is.
+    pub kind: TransactionKind,
+    /// When the block was made, in milliseconds since the Unix epoch.
+    pub block_time: Option<u64>,
+    /// The transaction, which says which ledger version it is in.
+    pub bytes: Vec<u8>,
+    /// The runtime events of the extrinsic that carries the transaction.
+    pub events: ExtrinsicEvents,
+}
+
+/// The runtime events of the extrinsic that carries a raw transaction.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExtrinsicEvents {
+    /// The extrinsic's events, in order, each with its index among its
+    /// block's events.
+    Read(Vec<(usize, Event)>),
+    /// The block's events could not be read, and why.
+    Unreadable(String),
+    /// No events came with the transaction.
+    Missing,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Record {
     RawBlock(RawBlock),
     Metadata(RuntimeMetadata),
     ParsedBlock(Block),
+    RawTransaction(RawTransaction),
 }
 
 impl From<Record> for JsonValue {
@@ -96,6 +156,30 @@ impl From<Record> for JsonValue {
                 "metadata": hex::encode(x.bytes),
             }),
             Record::ParsedBlock(x) => x.into(),
+            Record::RawTransaction(x) => {
+                let mut json = json!({
+                    "extrinsic": x.extrinsic,
+                    "kind": x.kind.as_str(),
+                    "block_time": x.block_time,
+                    "hex": hex::encode(x.bytes),
+                });
+
+                match x.events {
+                    ExtrinsicEvents::Read(events) => {
+                        json["events"] = events
+                            .into_iter()
+                            .map(|(index, event)| event_json(index, event))
+                            .collect();
+                    }
+                    ExtrinsicEvents::Unreadable(why) => {
+                        json["events"] = JsonValue::Null;
+                        json["events_error"] = why.into();
+                    }
+                    ExtrinsicEvents::Missing => json["events"] = JsonValue::Null,
+                }
+
+                json
+            }
         }
     }
 }
@@ -206,6 +290,71 @@ mod tests {
         assert_eq!(
             JsonValue::from(record),
             json!({ "runtime_version": 9, "hex": "0102", "events": "03" })
+        );
+    }
+
+    fn raw_transaction(kind: TransactionKind, events: ExtrinsicEvents) -> Record {
+        Record::RawTransaction(RawTransaction {
+            extrinsic: 3,
+            kind,
+            block_time: Some(1_794_420_840_000),
+            bytes: vec![0xab],
+            events,
+        })
+    }
+
+    #[test]
+    fn a_raw_transaction_says_which_kind_it_is() {
+        assert_eq!(
+            JsonValue::from(raw_transaction(
+                TransactionKind::Regular,
+                ExtrinsicEvents::Missing
+            ))["kind"],
+            "regular"
+        );
+        assert_eq!(
+            JsonValue::from(raw_transaction(
+                TransactionKind::System,
+                ExtrinsicEvents::Missing
+            ))["kind"],
+            "system"
+        );
+    }
+
+    #[test]
+    fn a_raw_transaction_without_events_has_null_and_no_reason() {
+        assert_eq!(
+            JsonValue::from(raw_transaction(
+                TransactionKind::Regular,
+                ExtrinsicEvents::Missing
+            )),
+            json!({
+                "extrinsic": 3,
+                "kind": "regular",
+                "block_time": 1_794_420_840_000u64,
+                "hex": "ab",
+                "events": JsonValue::Null,
+            })
+        );
+    }
+
+    #[test]
+    fn a_raw_transaction_whose_events_could_not_be_read_says_why() {
+        let record = raw_transaction(
+            TransactionKind::Regular,
+            ExtrinsicEvents::Unreadable("the events are cut short".into()),
+        );
+
+        assert_eq!(
+            JsonValue::from(record),
+            json!({
+                "extrinsic": 3,
+                "kind": "regular",
+                "block_time": 1_794_420_840_000u64,
+                "hex": "ab",
+                "events": JsonValue::Null,
+                "events_error": "the events are cut short",
+            })
         );
     }
 
