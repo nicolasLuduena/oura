@@ -22,27 +22,35 @@ oura = { git = "https://github.com/txpipe/oura.git", branch = "v3" }
 
 Follow the example code and the dependencies used to build a custom filter and sink. [Example Code](https://github.com/txpipe/oura/tree/v3/examples/lib).
 
-## Positions in the chain
+## Points
 
-Every event carries a `Point` from `oura::framework`. A point is either `Point::Origin`, the
-start of the chain, or `Point::Specific(number, id)`, a block named by its number and its id
-bytes. On Cardano the number is the slot and the id is the block hash.
-
-Read a point with `index()` and `id()`. They return `0` and an empty slice for the origin.
+Every event a stage receives is at a `Point`, the position in the chain it applies to:
 
 ```rust
-use oura::framework::*;
+pub enum Point {
+    Origin,
+    Specific(u64, Vec<u8>),
+}
+```
+
+`Origin` is the start of the chain, before any block. `Specific` names a block by its number
+and its id bytes, usually the block hash. The chain decides what the number is: a slot on
+Cardano, a block height on Midnight.
+
+Read the number and the id bytes through the methods rather than matching the variants, so the
+same stage works on every chain:
+
+```rust
+use oura::framework::Point;
 
 fn describe(point: &Point) -> String {
     match point {
-        Point::Origin => "origin".to_string(),
-        point => format!("{} {}", point.index(), hex::encode(point.id())),
+        Point::Origin => "origin".to_owned(),
+        point => format!("block {} ({} id bytes)", point.index(), point.id().len()),
     }
 }
 ```
 
-The example's `hex::encode(point.id())` needs the `hex` crate in your project; Oura does not
-re-export it.
+`index()` gives the number, or `0` for `Origin`. `id()` gives the id bytes, or an empty slice
+for `Origin`.
 
-Oura's sources convert from Pallas's own point type before an event leaves them. If you write
-a Cardano source of your own on top of Pallas, use `Point::from` to do the same.

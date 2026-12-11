@@ -15,3 +15,17 @@ git clone git@github.com:txpipe/oura.git
 cd oura
 cargo install --all-features --path .
 ```
+
+## Optional features
+
+The default build follows Cardano. Sources and stages for other chains and integrations sit
+behind Cargo features. In particular, the [Midnight JSON-RPC source](/oura/v3/sources/midnight),
+its filters and the Midnight ledger need the `midnight` feature:
+
+```
+cargo install --features midnight --path .
+```
+
+`--all-features` builds every optional feature, `midnight` included. The `midnight` feature is
+built and tested on Linux only.
+

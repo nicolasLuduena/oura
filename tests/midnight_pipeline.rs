@@ -474,3 +474,11 @@ flush_interval = 1
 
     (lines, saved)
 }
+
+#[test]
+fn the_midnight_example_config_loads() {
+    let path =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/midnight/daemon.toml");
+
+    oura::daemon::ConfigRoot::from_file(&path).unwrap();
+}
