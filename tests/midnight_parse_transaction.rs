@@ -128,6 +128,34 @@ async fn an_undone_raw_transaction_undoes_its_transaction() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_system_transaction_comes_out_as_a_system_record() {
+    // The fixtures hold no system transaction, so these bytes name a ledger
+    // version Oura does not read and the record carries the reason. What this
+    // checks is the routing: a `system` kind never becomes a `Transaction`,
+    // which would be read as a user's transaction and report the wrong hash.
+    let raw = midnight::Record::RawTransaction(RawTransaction {
+        extrinsic: 1,
+        kind: TransactionKind::System,
+        block_time: None,
+        bytes: b"midnight:system-transaction[v0]:".to_vec(),
+        events: ExtrinsicEvents::Missing,
+    });
+
+    let out = parse(vec![ChainEvent::Apply(point(3379902), raw.into())], 1).await;
+
+    assert_eq!(out.len(), 1, "{out:?}");
+
+    match out[0].record() {
+        Some(Record::Midnight(midnight::Record::SystemTransaction(tx))) => {
+            assert_eq!(tx.extrinsic, 1);
+            assert_eq!(tx.block_time, None);
+            assert!(tx.details.is_err(), "the bytes name no version Oura reads");
+        }
+        other => panic!("expected a system transaction, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn resets_and_other_records_pass_through_untouched() {
     let cardano = Record::Cardano(cardano::Record::CborBlock(vec![0x82, 0x00]));
     let json = Record::GenericJson(json!({ "tag": "hello" }));
