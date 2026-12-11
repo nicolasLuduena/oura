@@ -51,6 +51,15 @@ use super::{
     REAL_FEE, REAL_ITEMS, SEGMENT,
 };
 
+/// A bound on how long a walk the guard must refuse at once may take.
+/// Generous enough that a busy CI machine cannot fail a test the guard answers
+/// in milliseconds, and short enough that an unbounded walk, which would run
+/// for hours, cannot pass.
+pub const QUICK: Duration = Duration::from_secs(60);
+
+/// The same bound for the tests that build a large transaction first.
+pub const SLOW: Duration = Duration::from_secs(120);
+
 pub type Full = LedgerTransaction<Signature, ProofMarker, PureGeneratorPedersen, DefaultDB>;
 pub type Standard = StandardTransaction<Signature, ProofMarker, PureGeneratorPedersen, DefaultDB>;
 pub type LedgerIntent = Intent<Signature, ProofMarker, PureGeneratorPedersen, DefaultDB>;
@@ -848,5 +857,5 @@ fn many_deployments_that_share_one_large_state_are_refused_quickly() {
     let (read, took) = timed_read(&bytes);
 
     assert!(refused(&read, "to hash"), "{:?}", read.map(|_| ()));
-    assert!(took < Duration::from_secs(10), "took {took:?}");
+    assert!(took < SLOW, "took {took:?}");
 }

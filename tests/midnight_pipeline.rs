@@ -241,7 +241,44 @@ fn read_out(path: &std::path::Path) -> Vec<Value> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_short_fork_is_absorbed_and_the_cursor_ends_on_the_fork_block() {
+async fn a_short_fork_sends_the_transaction_and_event_once() {
+    let (lines, cursor) = run_pipeline("").await;
+
+    let transaction = lines
+        .iter()
+        .find(|line| {
+            line["record"]["hash"]
+                == "48ed7dc287694fc23c78ab54ecbbb21a6ccc837275ab9395ebbfe1f0aa300a45"
+        })
+        .expect("the transaction did not reach the sink");
+    assert_eq!(transaction["record"]["status"], "applied");
+
+    let event = lines
+        .iter()
+        .find(|line| line["record"]["name"] == "SignBidirectionalEvent")
+        .expect("the contract event did not reach the sink");
+    assert_eq!(
+        event["record"]["contract"],
+        "798e602d58ca65bae159464f43091bd790b3ef23f10abb49d962bc0efeb00c5e"
+    );
+
+    assert_eq!(lines.len(), 2, "the sink wrote {lines:?}");
+    assert!(
+        lines.iter().all(|line| line["event"] != "reset"),
+        "the short fork reached the sink as a reset: {lines:?}"
+    );
+
+    assert_eq!(
+        cursor.first().map(|(height, _)| *height),
+        Some(3379902),
+        "the cursor does not end on the fork block"
+    );
+}
+
+/// Runs the daemon on the pipeline with `extra` after its filters, against the
+/// node above, and collects the lines the sink wrote and the points the cursor
+/// saved, newest first.
+async fn run_pipeline(extra: &str) -> (Vec<Value>, Vec<(u64, String)>) {
     let _ = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::WARN)
         .try_init();
@@ -317,6 +354,12 @@ min_depth = 2
 [[filters]]
 type = "MidnightParseBlock"
 
+[[filters]]
+type = "MidnightSplitBlock"
+
+[[filters]]
+type = "MidnightParseTransaction"
+{extra}
 [sink]
 type = "FileRotate"
 output_path = "{out}"
@@ -342,28 +385,32 @@ flush_interval = 1
     let config = oura::daemon::ConfigRoot::from_file(&file).unwrap();
     let daemon = oura::daemon::run_daemon(config).unwrap();
 
+    // The fork's 3379902 is the last block that reaches the sink: the blocks
+    // after it carry no transactions, so the sink writes nothing for them and
+    // the cursor does not move past it.
     let fork_3379902 = hash_bytes(&block_3379902_again());
-    let fork_3379903 = hash_bytes(&fork[1]);
-    let wanted = vec![
-        json!({ "event": "apply", "height": 3379901, "hash": hash_bytes(&block(3379901)) }),
-        json!({ "event": "apply", "height": 3379902, "hash": fork_3379902 }),
-        json!({ "event": "apply", "height": 3379903, "hash": fork_3379903 }),
-    ];
-
-    // Wait for the last block of the final chain: a sink that is short of it,
-    // or has anything else, fails the comparison below rather than passing on
-    // one block that happens to be there.
     let started = Instant::now();
 
-    loop {
+    let saved = loop {
+        let now = read_cursor(&cursor);
         let lines = read_out(&out);
 
-        if lines.iter().any(|line| {
+        // The cursor can hold the fork block before the sink has written
+        // everything the block holds: the sink tracks the cursor as it goes.
+        // Wait for its last record too, so a test compares a finished run.
+        let wrote_the_event = lines.iter().any(|line| {
             line["event"] == "apply"
-                && line["record"]["header"]["height"] == 3379903
-                && line["record"]["header"]["hash"] == fork_3379903
-        }) {
-            break;
+                && line["point"]["slot"] == 3379902
+                && line["record"]["name"] == "SignBidirectionalEvent"
+        });
+
+        let ends_on_the_head = now
+            .as_ref()
+            .and_then(|saved| saved.first())
+            .is_some_and(|(height, hash)| *height == 3379902 && hash == &fork_3379902);
+
+        if ends_on_the_head && wrote_the_event {
+            break now.unwrap();
         }
 
         assert_eq!(daemon.stop_reason(), None, "the pipeline stopped");
@@ -375,58 +422,9 @@ flush_interval = 1
         );
 
         tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-
-    // The sink, exactly: the chain's own 3379901, then the fork's blocks from
-    // 3379902. The buffer held both blocks the fork took back, so no reset
-    // reached the sink and the block both forks share came out once.
-    let lines = read_out(&out);
-    let got: Vec<Value> = lines
-        .iter()
-        .map(|line| {
-            json!({
-                "event": line["event"],
-                "height": line["record"]["header"]["height"],
-                "hash": line["record"]["header"]["hash"],
-            })
-        })
-        .collect();
-
-    assert_eq!(
-        got, wanted,
-        "the sink did not write the final chain exactly"
-    );
-
-    // The cursor ends on the same block the sink does, not on a block the
-    // buffer held back.
-    let started = Instant::now();
-
-    let saved = loop {
-        let now = read_cursor(&cursor);
-
-        let ends_on_the_head = now
-            .as_ref()
-            .and_then(|saved| saved.first())
-            .is_some_and(|(height, hash)| *height == 3379903 && hash == &fork_3379903);
-
-        if ends_on_the_head {
-            break now.unwrap();
-        }
-
-        assert!(
-            started.elapsed() < WAIT,
-            "after {WAIT:?}, the cursor saved {:?}",
-            read_cursor(&cursor)
-        );
-
-        tokio::time::sleep(Duration::from_millis(20)).await;
     };
 
-    assert_eq!(
-        saved.first(),
-        Some(&(3379903, fork_3379903.clone())),
-        "the cursor does not end on the fork head"
-    );
+    let lines = read_out(&out);
 
     assert_eq!(
         counts.lock().unwrap().metadata,
@@ -448,4 +446,6 @@ flush_interval = 1
     if let Err(error) = server.await {
         assert!(!error.is_panic(), "the scripted node panicked");
     }
+
+    (lines, saved)
 }

@@ -253,6 +253,17 @@ pub mod midnight {
         extrinsic[start..].to_vec()
     }
 
+    /// The serialization tag of a Ledger 8 transaction, such as
+    /// [`preprod_ledger_8_transaction`].
+    pub const LEDGER_8_TAG: &str =
+        "midnight:transaction[v9](signature[v1],proof,pedersen-schnorr[v1]):";
+
+    /// A Ledger 8 Midnight transaction from preprod, from before the
+    /// network's Ledger 9 fork, as its extrinsic holds it.
+    pub fn preprod_ledger_8_transaction() -> Vec<u8> {
+        unhex(include_str!("../midnight/preprod_transaction_ledger_8.hex"))
+    }
+
     /// The fixture metadata as a metadata record, said to be of
     /// `runtime_version`.
     pub fn metadata(runtime_version: u32) -> midnight::Record {

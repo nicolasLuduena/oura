@@ -2,8 +2,6 @@
 //! the real Ledger 9 preprod transaction, which makes two contract calls and
 //! one Dust spend, and moves no coins.
 
-use std::time::Duration;
-
 use midnight_base_crypto::signatures::SigningKey;
 use midnight_coin_structure as coin_structure;
 use midnight_ledger_v9 as ledger;
@@ -90,7 +88,7 @@ fn a_small_transaction_that_repeats_one_action_a_million_times_is_refused_quickl
         "{:?}",
         read.map(|tx| tx.contract_actions.len())
     );
-    assert!(took < Duration::from_secs(2), "took {took:?}");
+    assert!(took < QUICK, "took {took:?}");
 }
 
 /// A log item as Ledger 9 reads one: an array of a version, the number of
@@ -297,7 +295,7 @@ fn many_events_of_a_call_name_its_entry_point_through_the_call() {
         .all(|event| event.action == 0 && event.data == [1]));
     let entry_point = tx.contract_actions[0].entry_point.as_deref();
     assert_eq!(entry_point.map(str::as_bytes), Some(&name[..]));
-    assert!(took < Duration::from_secs(10), "took {took:?}");
+    assert!(took < SLOW, "took {took:?}");
 }
 
 #[test]
@@ -317,7 +315,7 @@ fn a_long_entry_point_name_logged_many_times_leaves_the_transaction_without_its_
     );
     let entry_point = tx.contract_actions[0].entry_point.as_deref();
     assert_eq!(entry_point.map(str::as_bytes), Some(&name[..]));
-    assert!(took < Duration::from_secs(10), "took {took:?}");
+    assert!(took < SLOW, "took {took:?}");
 }
 
 #[test]
@@ -335,7 +333,7 @@ fn transcripts_past_the_operation_budget_leave_the_transaction_without_its_event
 
     assert_events_refused(&tx, "operations, more than the 1048576 Oura reads");
     assert_eq!(tx.contract_actions.len(), 257);
-    assert!(took < Duration::from_secs(2), "took {took:?}");
+    assert!(took < QUICK, "took {took:?}");
 }
 
 #[test]

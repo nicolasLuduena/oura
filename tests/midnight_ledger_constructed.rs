@@ -19,5 +19,8 @@
 
 mod common;
 
+#[path = "midnight_ledger_constructed/v8.rs"]
+mod v8;
+
 #[path = "midnight_ledger_constructed/v9.rs"]
 mod v9;
