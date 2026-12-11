@@ -138,6 +138,46 @@ mod midnight_records {
         assert_eq!(parsed.len(), 2);
         assert_golden("midnight_parsed_block.jsonl", parsed);
     }
+    /// Block 3379902's one Midnight transaction, as a raw transaction record.
+    async fn raw_transaction() -> ChainEvent {
+        let events = vec![
+            ChainEvent::Apply(point(3379900), metadata(PREPROD_VERSION).into()),
+            ChainEvent::Apply(point(3379902), raw_block(3379902, PREPROD_VERSION).into()),
+        ];
+
+        let parsed = run_stage_on(PREPROD, parse_block(), events, Some(1)).await;
+
+        let raw = run_stage_on(PREPROD, split_block(), parsed, Some(1)).await;
+
+        raw[0].clone()
+    }
+
+    fn parse_transaction() -> filters::Config {
+        filters::Config::MidnightParseTransaction(Default::default())
+    }
+
+    /// The real transaction, and a copy of it with its last byte cut off, so
+    /// the golden holds one that reads and one that does not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn midnight_transaction_json() {
+        let raw = raw_transaction().await;
+
+        let cut = match raw.clone() {
+            ChainEvent::Apply(
+                point,
+                Record::Midnight(midnight::Record::RawTransaction(mut tx)),
+            ) => {
+                tx.bytes.pop();
+                ChainEvent::Apply(point, midnight::Record::RawTransaction(tx).into())
+            }
+            other => panic!("expected a raw Midnight transaction, got {other:?}"),
+        };
+
+        let txs = run_stage_on(PREPROD, parse_transaction(), vec![raw, cut], Some(2)).await;
+        assert_eq!(txs.len(), 2);
+
+        assert_golden("midnight_transaction.jsonl", txs);
+    }
 
     /// Block 3379902's one Midnight transaction, split from its block,
     /// applied, then undone.

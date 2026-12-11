@@ -266,7 +266,6 @@ impl Config {
 mod tests {
     use super::*;
     use ledger::ReadError;
-    use serde_json::{Value, Value as JsonValue};
 
     fn raw() -> RawTransaction {
         RawTransaction {
@@ -302,89 +301,5 @@ mod tests {
             Err("the transaction is malformed: it is cut short".into())
         );
         assert_eq!((sent.extrinsic, sent.bytes), (2, vec![1, 2, 3]));
-    }
-
-    fn fixture(height: u64) -> Value {
-        let blocks: Vec<Value> =
-            serde_json::from_str(include_str!("../../../tests/midnight/preprod_blocks.json"))
-                .unwrap();
-
-        blocks
-            .into_iter()
-            .find(|block| block["height"] == height)
-            .unwrap()
-    }
-
-    fn unhex(text: &str) -> Vec<u8> {
-        hex::decode(text.trim().trim_start_matches("0x")).unwrap()
-    }
-
-    /// The raw transaction of preprod block 3379902, extrinsic 3, with the
-    /// runtime events of its extrinsic.
-    fn preprod_transaction() -> (RawTransaction, Point) {
-        let block = fixture(3379902);
-        let extrinsic = unhex(
-            block["chain_getBlock"]["block"]["extrinsics"][3]
-                .as_str()
-                .unwrap(),
-        );
-        let tag = b"midnight:transaction[";
-        let start = extrinsic
-            .windows(tag.len())
-            .position(|window| window == tag)
-            .unwrap();
-
-        let metadata_hex = include_str!("../../../tests/midnight/preprod_metadata.hex");
-        let metadata = crate::midnight::Metadata::decode(
-            &hex::decode(metadata_hex.trim().trim_start_matches("0x")).unwrap(),
-        )
-        .unwrap();
-
-        let events = metadata
-            .events(&unhex(block["events"].as_str().unwrap()))
-            .unwrap();
-        let events = events
-            .into_iter()
-            .enumerate()
-            .filter(|(_, event)| event.phase == crate::midnight::Phase::ApplyExtrinsic(3))
-            .collect();
-
-        let point = Point::Specific(
-            3379902,
-            crate::midnight::parse_hash(block["hash"].as_str().unwrap())
-                .unwrap()
-                .to_vec(),
-        );
-
-        (
-            RawTransaction {
-                extrinsic: 3,
-                kind: TransactionKind::Regular,
-                block_time: Some(1794420840000),
-                bytes: extrinsic[start..].to_vec(),
-                events: ExtrinsicEvents::Read(events),
-            },
-            point,
-        )
-    }
-
-    #[test]
-    fn a_real_preprod_transaction_reads_to_the_golden_record() {
-        let (raw, point) = preprod_transaction();
-        let read = ledger::read(&raw.bytes);
-        let transaction = transaction_record(&point, raw, read).unwrap();
-
-        let golden: Value = serde_json::from_str(
-            include_str!("../../../tests/record_json/midnight_transaction.jsonl")
-                .lines()
-                .next()
-                .expect("the transaction golden line"),
-        )
-        .unwrap();
-
-        assert_eq!(
-            JsonValue::from(midnight::Record::Transaction(transaction)),
-            golden["record"]
-        );
     }
 }
