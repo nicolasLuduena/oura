@@ -41,6 +41,17 @@ impl ConfigRoot {
 
         s.build()?.try_deserialize()
     }
+
+    /// Reads one file and nothing else: no `/etc/oura/daemon.toml`, no
+    /// `./oura.toml`, and no `OURA_*` variables. A test, or a program that
+    /// embeds Oura, loads a pipeline this way so that the machine it runs on
+    /// cannot change it.
+    pub fn from_file(path: &std::path::Path) -> Result<Self, config::ConfigError> {
+        config::Config::builder()
+            .add_source(config::File::from(path.to_path_buf()).required(true))
+            .build()?
+            .try_deserialize()
+    }
 }
 
 fn define_gasket_policy(config: Option<&gasket::retries::Policy>) -> gasket::runtime::Policy {
