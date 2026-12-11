@@ -48,6 +48,28 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --all-features --all-targets -- -D warnings
 
+  example:
+    name: Example (library)
+    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Install Protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-example
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The example is its own workspace, so the root checks never build it.
+      - name: Check the library example
+        run: cargo check --manifest-path examples/lib/Cargo.toml
+        env:
+          SQLX_OFFLINE: "true"
+
   test:
     name: Test Suite
     runs-on: ubuntu-latest
