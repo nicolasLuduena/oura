@@ -8,7 +8,7 @@
 //! Reading through the metadata needs no code per runtime version, so a
 //! runtime upgrade needs no new Oura.
 
-use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
+use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed, META_RESERVED};
 use parity_scale_codec::{Compact, Decode};
 use scale_info::{form::PortableForm, PortableRegistry, TypeDef, TypeDefPrimitive};
 use scale_value::{Composite, Primitive, Value, ValueDef};
@@ -134,8 +134,31 @@ impl Metadata {
     /// Reads the bytes a node gives for `state_getMetadata`. Metadata
     /// versions 14 and 15 are read.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
-        let prefixed = RuntimeMetadataPrefixed::decode(&mut &bytes[..])
+        let mut input = bytes;
+
+        let prefixed = RuntimeMetadataPrefixed::decode(&mut input)
             .map_err(|error| unreadable("cannot read the runtime metadata", error))?;
+
+        // The first word says these are runtime metadata, not some other blob
+        // the node sent. Without it, a wrong answer is decoded as far as it
+        // goes and then fails with a message about a missing type.
+        if prefixed.0 != META_RESERVED {
+            return Err(DecodeError(format!(
+                "the node's answer is not runtime metadata: it starts with {:#010x}, not the \
+                 metadata magic {:#010x}",
+                prefixed.0, META_RESERVED,
+            )));
+        }
+
+        // A metadata blob is one value. Bytes after it mean the node sent
+        // something else, or the encoding changed, and reading them as
+        // metadata would be a guess.
+        if !input.is_empty() {
+            return Err(DecodeError(format!(
+                "the runtime metadata ends {} bytes before the answer does",
+                input.len(),
+            )));
+        }
 
         match prefixed.1 {
             RuntimeMetadata::V14(metadata) => {
@@ -446,6 +469,56 @@ mod tests {
         let bytes = hex::decode(hex.trim().trim_start_matches("0x")).unwrap();
 
         Metadata::decode(&bytes).unwrap()
+    }
+
+    /// The metadata bytes the preprod node answers with, as they arrive.
+    fn preprod_metadata_bytes() -> Vec<u8> {
+        let hex = include_str!("../../tests/midnight/preprod_metadata.hex");
+        hex::decode(hex.trim().trim_start_matches("0x")).unwrap()
+    }
+
+    #[test]
+    fn an_answer_that_is_not_runtime_metadata_is_refused() {
+        let mut bytes = preprod_metadata_bytes();
+        bytes[..4].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+
+        let Err(error) = Metadata::decode(&bytes) else {
+            panic!("the metadata was accepted");
+        };
+
+        assert!(
+            error.to_string().contains("not runtime metadata"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn metadata_with_bytes_after_it_is_refused() {
+        let mut bytes = preprod_metadata_bytes();
+        bytes.push(0);
+
+        let Err(error) = Metadata::decode(&bytes) else {
+            panic!("the metadata was accepted");
+        };
+
+        assert!(error.to_string().contains("ends 1 bytes before"), "{error}");
+    }
+
+    #[test]
+    fn a_cut_metadata_blob_is_refused() {
+        let mut bytes = preprod_metadata_bytes();
+        bytes.truncate(bytes.len() / 2);
+
+        let Err(error) = Metadata::decode(&bytes) else {
+            panic!("the metadata was accepted");
+        };
+
+        assert!(
+            error
+                .to_string()
+                .contains("cannot read the runtime metadata"),
+            "{error}"
+        );
     }
 
     /// The fixture entry of the preprod block at `height`.

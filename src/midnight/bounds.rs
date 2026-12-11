@@ -32,7 +32,8 @@
 //! `scale-value` takes 80 bytes of memory for each value, and 24 more for a
 //! field with a name, plus the name itself, copied from the metadata. So the
 //! values read from `n` bytes take at most `(3 * n + 2 * 1024) * 104` bytes:
-//! about 312 bytes per input byte, plus the field names, and the
+//! about 312 bytes per input byte, plus the field names, which may be at most
+//! [`MAX_NAME_BYTES`] each and are copied once per value, and the
 //! [`MAX_EMPTY_VALUES`] values that take no bytes add a fixed few hundred
 //! kilobytes.
 
@@ -60,6 +61,13 @@ pub const MAX_DEPTH: usize = 256;
 pub fn values_allowed(bytes: usize) -> usize {
     bytes.saturating_mul(3).saturating_add(1024)
 }
+
+/// The longest a field name may be. `scale-value` copies a field's name for
+/// every value of its type, so a struct with one long name and a field that
+/// takes no bytes, repeated by an array, would copy the name many times over:
+/// about 400 MB from 100 KB of metadata and a three-byte extrinsic. Real names
+/// are Rust identifiers.
+pub const MAX_NAME_BYTES: usize = 256;
 
 /// The most values that take no bytes the pass lets `scale-value` make from
 /// one input, however long. Real extrinsics and events make none, or a
@@ -215,6 +223,18 @@ impl Walk<'_> {
         T::decode(&mut self.input).map_err(|_| cut_short())
     }
 
+    /// Refuses a field name `scale-value` would copy for every value of the
+    /// type it names.
+    fn named(&self, name: Option<&String>) -> Result<(), DecodeError> {
+        match name {
+            Some(name) if name.len() > MAX_NAME_BYTES => Err(error(format!(
+                "a field name is {} bytes long, more than the {MAX_NAME_BYTES} allowed",
+                name.len()
+            ))),
+            _ => Ok(()),
+        }
+    }
+
     /// Checks that the bytes left can hold `count` items of type `item`, each
     /// taking at least its smallest encoding. An item that can take no bytes
     /// is held to the empty-value budget instead. An empty list or array is
@@ -303,6 +323,7 @@ impl Walk<'_> {
                 }
 
                 for field in &composite.fields {
+                    self.named(field.name.as_ref())?;
                     self.value(field.ty.id, compact, inner)?;
                 }
             }
@@ -329,6 +350,7 @@ impl Walk<'_> {
                     .ok_or_else(|| error(format!("type {id} has no variant {index}")))?;
 
                 for field in &chosen.fields {
+                    self.named(field.name.as_ref())?;
                     self.value(field.ty.id, false, inner)?;
                 }
             }
@@ -541,6 +563,54 @@ mod tests {
         let mut sizes = MinSizes::new(&types);
 
         assert_eq!(sizes.of(id, 0), 1);
+    }
+
+    #[test]
+    fn a_field_name_longer_than_allowed_is_refused() {
+        let mut types = PortableRegistryBuilder::new();
+        let unit = types.register_type(unit_type());
+        let named = types.register_type(Type {
+            path: Path::default(),
+            type_params: vec![],
+            type_def: TypeDef::Composite(TypeDefComposite {
+                fields: vec![Field {
+                    name: Some("n".repeat(MAX_NAME_BYTES + 1)),
+                    ty: unit.into(),
+                    type_name: None,
+                    docs: vec![],
+                }],
+            }),
+            docs: vec![],
+        });
+        let list = list(&mut types, named);
+        let types = types.finish();
+
+        let error = check(&types, list, &[0x04]).unwrap_err().to_string();
+
+        assert!(error.contains("field name"), "{error}");
+    }
+
+    #[test]
+    fn a_field_name_of_the_longest_allowed_length_is_read() {
+        let mut types = PortableRegistryBuilder::new();
+        let unit = types.register_type(unit_type());
+        let named = types.register_type(Type {
+            path: Path::default(),
+            type_params: vec![],
+            type_def: TypeDef::Composite(TypeDefComposite {
+                fields: vec![Field {
+                    name: Some("n".repeat(MAX_NAME_BYTES)),
+                    ty: unit.into(),
+                    type_name: None,
+                    docs: vec![],
+                }],
+            }),
+            docs: vec![],
+        });
+        let list = list(&mut types, named);
+        let types = types.finish();
+
+        assert!(check(&types, list, &[0x04]).is_ok());
     }
 
     #[test]
