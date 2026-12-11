@@ -23,8 +23,8 @@ hydra = ["tungstenite", "tokio-tungstenite", "futures-util", "bytes"]
 eth = ["futures-util", "alloy"]
 btc = ["bitcoind-async-client", "corepc-types"]
 substrate = ["futures-util", "subxt"]
-# Midnight's raw block and metadata records. The source, filters and ledger
-# arrive in later batches, with the dependencies they need.
+# Midnight: its records, decoder, RPC source, filters and ledger. The ledger
+# crates are heavy, so this feature is off by default.
 midnight = [
     "frame-metadata",
     "scale-info",
