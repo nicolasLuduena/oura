@@ -1,5 +1,4 @@
 use gasket::framework::*;
-use pallas::network::miniprotocols::Point;
 use serde::Deserialize;
 use std::{collections::HashMap, time::Duration};
 
@@ -16,7 +15,7 @@ fn build_request(
 
     let point_header = match point {
         Point::Origin => String::from("origin"),
-        Point::Specific(a, b) => format!("{a},{}", hex::encode(b)),
+        Point::Specific(..) => format!("{},{}", point.index(), hex::encode(point.id())),
     };
 
     let (action, body) = match unit {
@@ -28,9 +27,9 @@ fn build_request(
                 "event": "reset",
                 "point": match point {
                     Point::Origin => serde_json::Value::from("origin"),
-                    Point::Specific(slot, hash) => serde_json::json!({
-                        "slot": slot,
-                        "hash": hex::encode(hash),
+                    Point::Specific(..) => serde_json::json!({
+                        "slot": point.index(),
+                        "hash": hex::encode(point.id()),
                     }),
                 },
             }),
@@ -90,7 +89,7 @@ impl gasket::framework::Worker<Stage> for Worker {
 
         stage.ops_count.inc(1);
 
-        stage.latest_block.set(point.slot_or_default() as i64);
+        stage.latest_block.set(point.index() as i64);
         stage.cursor.send(point.clone().into()).await.or_panic()?;
 
         Ok(())

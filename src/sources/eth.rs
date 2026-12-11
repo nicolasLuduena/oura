@@ -55,10 +55,7 @@ impl gasket::framework::Worker<Stage> for Worker {
         info!("requesting next block");
         if let Some(block) = self.provider.get_block(block_id).await.or_retry()? {
             let event = ChainEvent::Apply(
-                pallas::network::miniprotocols::Point::Specific(
-                    block.header.number,
-                    block.header.hash.to_vec(),
-                ),
+                Point::Specific(block.header.number, block.header.hash.to_vec()),
                 Record::Ethereum(ethereum::Record::ParsedBlock(Box::new(block))),
             );
             stage.output.send(event.into()).await.or_panic()?;
