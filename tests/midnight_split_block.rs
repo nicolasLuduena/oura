@@ -209,7 +209,7 @@ async fn transactions_come_out_in_block_order() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_undone_block_undoes_its_transactions_last_first() {
+async fn an_undone_block_undoes_its_transactions_in_block_order() {
     let block = block_with_three_transactions().await;
     let undo = ChainEvent::Undo(point(3379902), midnight::Record::ParsedBlock(block).into());
 
@@ -224,7 +224,9 @@ async fn an_undone_block_undoes_its_transactions_last_first() {
         })
         .collect();
 
-    assert_eq!(found, [6, 4, 3]);
+    // In block order, as an apply, and as Cardano's split does: the rule is
+    // the same on every chain.
+    assert_eq!(found, [3, 4, 6]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -5,13 +5,32 @@ use crate::framework::*;
 pub mod parse_block;
 pub mod split_block;
 
-/// What a filter that splits records sends for `event`: for an `apply` or an
-/// `undo`, the records `split` makes of its record, at the same point, in
-/// order for an `apply` and last first for an `undo`, so that undoing
-/// reverses applying. A record `split` does not split it gives back alone.
-/// A `reset` goes on as it is.
+/// What a filter that splits one record into several sends for `event`: for
+/// an `apply` or an `undo`, the records `split` makes of its record, at the
+/// same point, in the order it made them, and last first for an `undo`, so
+/// that undoing a record reverses applying it. A record `split` does not
+/// split it gives back alone. A `reset` goes on as it is.
 pub(super) fn split_each<E>(
     event: ChainEvent,
+    split: impl FnOnce(&Point, Record) -> Result<Vec<Record>, E>,
+) -> Result<Vec<ChainEvent>, E> {
+    split_each_with(event, true, split)
+}
+
+/// As [`split_each`], for a filter that splits a whole block into records that
+/// are peers: an `undo` keeps them in the order the block holds them, which is
+/// block order, as Cardano's split does, so a sink sees the same order
+/// whichever chain it follows.
+pub(super) fn split_each_in_order<E>(
+    event: ChainEvent,
+    split: impl FnOnce(&Point, Record) -> Result<Vec<Record>, E>,
+) -> Result<Vec<ChainEvent>, E> {
+    split_each_with(event, false, split)
+}
+
+fn split_each_with<E>(
+    event: ChainEvent,
+    reverse_on_undo: bool,
     split: impl FnOnce(&Point, Record) -> Result<Vec<Record>, E>,
 ) -> Result<Vec<ChainEvent>, E> {
     let (point, record, undo) = match event {
@@ -21,7 +40,8 @@ pub(super) fn split_each<E>(
     };
 
     let mut records = split(&point, record)?;
-    if undo {
+
+    if undo && reverse_on_undo {
         records.reverse();
     }
 
