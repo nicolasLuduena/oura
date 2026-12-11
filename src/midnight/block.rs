@@ -329,6 +329,11 @@ pub fn parse_hash(text: &str) -> Option<Hash> {
     hex::decode(hex).ok()?.try_into().ok()
 }
 
+/// A block hash as the node's JSON writes it: hex after `0x`.
+pub(super) fn hex_hash(hash: &Hash) -> String {
+    format!("0x{}", hex::encode(hash))
+}
+
 fn shape(message: impl Into<String>) -> Error {
     Error::Shape(message.into())
 }
