@@ -165,7 +165,9 @@ mod tests {
         let mut bytes = vec![];
         tagged_serialize(&transaction, &mut bytes).unwrap();
 
-        let read = read_system(&bytes).unwrap();
+        // Through the dispatcher, so that a Ledger 8 tag is routed to this
+        // reader and not to the Ledger 9 one.
+        let read = super::super::read_system(&bytes).unwrap();
 
         assert_eq!(read.ledger_version, 8);
         assert_eq!(read.variant, "distribute_reserve");

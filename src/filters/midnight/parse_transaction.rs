@@ -270,7 +270,7 @@ impl Config {
 mod tests {
     use super::*;
     use ledger::ReadError;
-    use serde_json::{Value, Value as JsonValue};
+    use serde_json::Value;
 
     fn raw() -> RawTransaction {
         RawTransaction {
