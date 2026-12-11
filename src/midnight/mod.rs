@@ -6,12 +6,19 @@
 
 mod block;
 mod bounds;
+pub mod ledger;
 mod metadata;
+pub mod outcome;
 
 /// The node's pallet for Midnight transactions, as its runtime metadata names
 /// it: its `send_mn_transaction` call carries one, and its events say how the
 /// transaction fared.
 pub const MIDNIGHT_PALLET: &str = "Midnight";
+
+/// The node's pallet for system transactions, as its runtime metadata names
+/// it: its `send_mn_system_transaction` call carries one, and its
+/// `SystemTransactionApplied` event reports the hash it applied.
+pub const MIDNIGHT_SYSTEM_PALLET: &str = "MidnightSystem";
 
 /// Substrate's own pallet, as the runtime metadata names it: its events say
 /// whether each extrinsic went through.

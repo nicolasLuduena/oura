@@ -1,0 +1,143 @@
+//! Reading Midnight transactions with the Midnight ledger, outside any
+//! pipeline: `oura::midnight::ledger::read`.
+
+#![cfg(feature = "midnight")]
+
+mod common;
+
+use common::midnight::preprod_transaction;
+use oura::midnight::ledger::{
+    self, ActionKind, ContractEvent, ContractEvents, DustActions, EventType, Kind, Part, ReadError,
+};
+
+#[test]
+fn a_real_ledger_9_transaction_reads_to_its_hash() {
+    let tx = ledger::read(&preprod_transaction()).unwrap();
+
+    // The hash the chain's own `Midnight.TxApplied` event gives for it.
+    assert_eq!(
+        hex::encode(tx.hash),
+        "48ed7dc287694fc23c78ab54ecbbb21a6ccc837275ab9395ebbfe1f0aa300a45"
+    );
+    assert_eq!(tx.ledger_version, 9);
+    assert_eq!(tx.kind, Kind::Standard);
+}
+
+#[test]
+fn a_real_transaction_names_the_contracts_it_calls_and_their_entry_points() {
+    let tx = ledger::read(&preprod_transaction()).unwrap();
+
+    let actions: Vec<_> = tx
+        .contract_actions
+        .iter()
+        .map(|action| {
+            (
+                action.kind,
+                hex::encode(action.contract),
+                action.entry_point.as_deref(),
+            )
+        })
+        .collect();
+
+    // The contracts the chain's own `Midnight.ContractCall` events name for
+    // it, in the same order.
+    assert_eq!(
+        actions,
+        [
+            (
+                ActionKind::Call,
+                "68fd36c0f59c3850185ffcf631e885a963f1931093b5497c9b01c0134843b7b7".to_string(),
+                Some("submitNative"),
+            ),
+            (
+                ActionKind::Call,
+                "798e602d58ca65bae159464f43091bd790b3ef23f10abb49d962bc0efeb00c5e".to_string(),
+                Some("signBidirectional"),
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_real_transaction_says_what_its_dust_spends_offer_and_when_it_expires() {
+    let tx = ledger::read(&preprod_transaction()).unwrap();
+
+    assert_eq!(
+        tx.dust_actions,
+        DustActions {
+            spends: 1,
+            fee_offered_by_spends: 994745061203658,
+            registrations: 0,
+            fee_allowed_from_registrations: 0,
+        }
+    );
+    assert_eq!(tx.ttl, Some(1794422618));
+}
+
+#[test]
+fn a_real_transaction_without_coins_has_none() {
+    let tx = ledger::read(&preprod_transaction()).unwrap();
+
+    assert_eq!(tx.unshielded_inputs, []);
+    assert_eq!(tx.unshielded_outputs, []);
+    assert_eq!(tx.shielded_offers, []);
+}
+
+#[test]
+fn the_event_a_real_contract_call_emitted_is_read_off_its_transcript() {
+    let tx = ledger::read(&preprod_transaction()).unwrap();
+
+    // From the second call, to `signBidirectional`, a Misc event named
+    // `SignBidirectionalEvent`: the event the ledger's own VM logs when it
+    // runs that call's transcript (see `midnight_ledger_constructed`). The
+    // ledger keeps its data without its trailing zero bytes.
+    let data = hex::decode(
+        "5369676e4269646972656374696f6e616c4576656e7400000000000000000000\
+         014d0e72c05dc8f269d6824639c349aa29a5f5db1fba30ff1b8308d0532c5546\
+         00\
+         68fd36c0f59c3850185ffcf631e885a963f1931093b5497c9b01c0134843b7b7\
+         01",
+    )
+    .unwrap();
+
+    let event = ContractEvent {
+        action: 1,
+        part: Part::Guaranteed,
+        version: 1,
+        event_type: EventType::Misc,
+        data,
+    };
+    assert_eq!(
+        tx.contract_events,
+        ContractEvents::Read(vec![event.clone()])
+    );
+    assert_eq!(event.name(), Some("SignBidirectionalEvent"));
+
+    // The call that logged it.
+    let call = &tx.contract_actions[1];
+    assert_eq!(
+        hex::encode(call.contract),
+        "798e602d58ca65bae159464f43091bd790b3ef23f10abb49d962bc0efeb00c5e"
+    );
+    assert_eq!(call.entry_point.as_deref(), Some("signBidirectional"));
+    assert_eq!(call.segment, 59864);
+
+    // Every `log` of its transcripts gave an event.
+    assert_eq!(tx.unreadable_logs(), Some(0));
+    assert!(tx
+        .contract_actions
+        .iter()
+        .all(|a| a.unreadable_logs == Some(0)));
+}
+
+#[test]
+fn a_transaction_larger_than_the_limit_is_refused_before_it_is_read() {
+    // The real transaction, padded a byte over the limit: the size is checked
+    // before any of it is read.
+    let mut huge = preprod_transaction();
+    huge.resize(ledger::MAX_TRANSACTION_SIZE + 1, 0);
+
+    let error = ledger::read(&huge).err().expect("it was read");
+
+    assert!(matches!(error, ReadError::TooLarge { .. }), "{error:?}");
+}

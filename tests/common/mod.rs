@@ -229,6 +229,30 @@ pub mod midnight {
         })
     }
 
+    /// The serialization tag of a Ledger 9 transaction, such as
+    /// [`preprod_transaction`].
+    pub const LEDGER_9_TAG: &str =
+        "midnight:transaction[v12](signature[v2],proof,pedersen-schnorr[v1]):";
+
+    /// The Midnight transaction of the fixture block at height 3379902, a
+    /// Ledger 9 transaction, as its extrinsic 3 holds it: the extrinsic ends
+    /// with the transaction, which starts with its serialization tag.
+    pub fn preprod_transaction() -> Vec<u8> {
+        let block = preprod_block(3379902);
+        let extrinsic = unhex(
+            block["chain_getBlock"]["block"]["extrinsics"][3]
+                .as_str()
+                .unwrap(),
+        );
+        let tag = b"midnight:transaction[";
+        let start = extrinsic
+            .windows(tag.len())
+            .position(|window| window == tag)
+            .unwrap();
+
+        extrinsic[start..].to_vec()
+    }
+
     /// The fixture metadata as a metadata record, said to be of
     /// `runtime_version`.
     pub fn metadata(runtime_version: u32) -> midnight::Record {
@@ -236,5 +260,61 @@ pub mod midnight {
             runtime_version,
             bytes: preprod_metadata(),
         })
+    }
+    /// Runtime events of extrinsic 3, built as `ParseBlock` gives the events
+    /// of the preprod runtime: each event of the Midnight pallet has one
+    /// unnamed field, a struct of its details, under `"0"`. They are made up;
+    /// the fixture blocks hold only applied transactions.
+    pub mod runtime_events {
+        use oura::midnight::outcome::{EXTRINSIC_SUCCESS, TX_PARTIAL_SUCCESS, UNSHIELDED_TOKENS};
+        use oura::midnight::{Event, Phase, MIDNIGHT_PALLET, SYSTEM_PALLET};
+        use serde_json::{json, Value};
+
+        fn event(pallet: &str, name: &str, fields: Value) -> Event {
+            Event {
+                phase: Phase::ApplyExtrinsic(3),
+                pallet: pallet.into(),
+                name: name.into(),
+                fields: fields.as_object().unwrap().clone(),
+                topics: vec![],
+            }
+        }
+
+        fn midnight(name: &str, details: Value) -> Event {
+            event(MIDNIGHT_PALLET, name, json!({ "0": details }))
+        }
+
+        pub fn extrinsic_success() -> Event {
+            let dispatch_info = json!({ "class": "Normal", "pays_fee": "Yes",
+                                        "weight": { "proof_size": "0", "ref_time": "1" } });
+            event(
+                SYSTEM_PALLET,
+                EXTRINSIC_SUCCESS,
+                json!({ "dispatch_info": dispatch_info }),
+            )
+        }
+
+        pub fn tx_partial_success(hash: [u8; 32]) -> Event {
+            midnight(TX_PARTIAL_SUCCESS, json!({ "tx_hash": hex::encode(hash) }))
+        }
+
+        /// The `UnshieldedTokens` event, spending the coins `spent`, each
+        /// named by the hash of the intent that made it and its output
+        /// number.
+        pub fn unshielded_tokens(spent: &[([u8; 32], u32)]) -> Event {
+            let coins: Vec<Value> = spent
+                .iter()
+                .map(|(intent, output_no)| {
+                    json!({
+                        "address": hex::encode([0; 32]),
+                        "token_type": hex::encode([0; 32]),
+                        "intent_hash": hex::encode(intent),
+                        "value": "1",
+                        "output_no": output_no,
+                    })
+                })
+                .collect();
+            midnight(UNSHIELDED_TOKENS, json!({ "spent": coins, "created": [] }))
+        }
     }
 }
