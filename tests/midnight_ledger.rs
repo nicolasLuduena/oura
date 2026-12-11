@@ -7,7 +7,7 @@ mod common;
 
 use common::midnight::preprod_transaction;
 use oura::midnight::ledger::{
-    self, ActionKind, ContractEvent, ContractEvents, DustActions, EventType, Kind, Part,
+    self, ActionKind, ContractEvent, ContractEvents, DustActions, EventType, Kind, Part, ReadError,
 };
 
 #[test]
@@ -128,4 +128,16 @@ fn the_event_a_real_contract_call_emitted_is_read_off_its_transcript() {
         .contract_actions
         .iter()
         .all(|a| a.unreadable_logs == Some(0)));
+}
+
+#[test]
+fn a_transaction_larger_than_the_limit_is_refused_before_it_is_read() {
+    // The real transaction, padded a byte over the limit: the size is checked
+    // before any of it is read.
+    let mut huge = preprod_transaction();
+    huge.resize(ledger::MAX_TRANSACTION_SIZE + 1, 0);
+
+    let error = ledger::read(&huge).err().expect("it was read");
+
+    assert!(matches!(error, ReadError::TooLarge { .. }), "{error:?}");
 }
