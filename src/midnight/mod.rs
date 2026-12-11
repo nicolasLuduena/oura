@@ -28,3 +28,31 @@ pub enum Error {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct DecodeError(pub String);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_connection_error_says_what_failed() {
+        let error = Error::Connection("the socket closed".into());
+
+        assert_eq!(
+            error.to_string(),
+            "connection to the node failed: the socket closed"
+        );
+    }
+
+    #[test]
+    fn a_rejection_names_the_method_and_what_the_node_said() {
+        let error = Error::Rejected {
+            method: "state_getStorage".into(),
+            message: "the state has been pruned".into(),
+        };
+
+        assert_eq!(
+            error.to_string(),
+            "the node rejected `state_getStorage`: the state has been pruned"
+        );
+    }
+}

@@ -435,6 +435,59 @@ mod tests {
         }
     }
 
+    /// The fixture entry of the preprod block at `height`.
+    fn fixture(height: u64) -> serde_json::Value {
+        let blocks: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../../tests/midnight/preprod_blocks.json")).unwrap();
+
+        blocks
+            .into_iter()
+            .find(|block| block["height"] == height)
+            .unwrap()
+    }
+
+    fn hash(height: u64) -> Hash {
+        parse_hash(fixture(height)["hash"].as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_node_s_answer_reads_as_the_block_the_chain_stores() {
+        let entry = fixture(3379902);
+
+        let block = Block::from_json(&entry["chain_getBlock"]).unwrap();
+
+        let raw = hex::decode(entry["raw"].as_str().unwrap()).unwrap();
+
+        assert_eq!(block.encode(), raw);
+        assert_eq!(block.hash(), hash(3379902));
+    }
+
+    #[test]
+    fn an_answer_without_a_block_is_refused() {
+        let error = Block::from_json(&serde_json::json!({})).unwrap_err();
+
+        assert!(error.to_string().contains("no block"), "{error}");
+    }
+
+    #[test]
+    fn a_block_follows_the_fixture_block_before_it() {
+        let before = Block::from_json(&fixture(3379901)["chain_getBlock"]).unwrap();
+        let block = Block::from_json(&fixture(3379902)["chain_getBlock"]).unwrap();
+
+        assert!(block.header.follows(&before.header.block_ref()));
+        assert!(block
+            .header
+            .check_follows(&before.header.block_ref())
+            .is_ok());
+
+        assert!(!block.header.follows(&block.header.block_ref()));
+        let error = block
+            .header
+            .check_follows(&block.header.block_ref())
+            .unwrap_err();
+        assert!(error.contains("does not follow"), "{error}");
+    }
+
     #[test]
     fn a_block_reads_back_from_its_bytes() {
         let block = small_block();
