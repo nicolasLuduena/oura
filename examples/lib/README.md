@@ -24,3 +24,9 @@ cargo sqlx migrate run --source ./src/migrations
 ```
 
 Execute `cargo run` to execute. The source will connect to cardano foundation node using N2N source.
+
+The example's `Cargo.toml` uses the path dependency `oura = { path = "../.." }`, so it only builds inside a full clone of the repository. If you copy the example into a standalone project, replace that dependency with the git dependency:
+
+```toml
+oura = { git = "https://github.com/txpipe/oura.git", branch = "v3" }
+```
