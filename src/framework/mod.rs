@@ -24,6 +24,9 @@ pub mod bitcoin;
 #[cfg(feature = "eth")]
 pub mod ethereum;
 
+#[cfg(feature = "midnight")]
+pub mod midnight;
+
 #[cfg(feature = "substrate")]
 pub mod substrate;
 
@@ -99,6 +102,9 @@ pub enum Record {
 
     #[cfg(feature = "substrate")]
     Substrate(substrate::Record),
+
+    #[cfg(feature = "midnight")]
+    Midnight(midnight::Record),
 }
 impl From<Record> for JsonValue {
     fn from(value: Record) -> Self {
@@ -111,6 +117,9 @@ impl From<Record> for JsonValue {
             Record::Bitcoin(record) => record.into(),
             #[cfg(feature = "substrate")]
             Record::Substrate(record) => record.into(),
+
+            #[cfg(feature = "midnight")]
+            Record::Midnight(record) => record.into(),
         }
     }
 }
