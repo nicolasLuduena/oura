@@ -35,7 +35,7 @@ impl gasket::framework::Worker<Stage> for Worker {
 
         if let Some(record) = record {
             match record {
-                Record::ParsedTx(tx) => {
+                Record::Cardano(cardano::Record::ParsedTx(tx)) => {
                     if tx.certificates.iter().any(|c| {
                         if let Some(certificate) = &c.certificate {
                             return match certificate {

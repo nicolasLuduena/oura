@@ -4,7 +4,7 @@ use dotenv::dotenv;
 use gasket::{daemon::Daemon, messaging::tokio::connect_ports, runtime::Policy};
 use oura::{
     cursor, filters,
-    framework::{ChainConfig, Context, IntersectConfig},
+    framework::{Chain, ChainConfig, Context, IntersectConfig},
     sources,
 };
 use tracing::{Level, info};
@@ -26,7 +26,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with(env_filter)
         .init();
 
-    let chain = ChainConfig::Mainnet;
+    let chain = Chain::Cardano(ChainConfig::Mainnet);
     //let intersect = IntersectConfig::Tip;
     let intersect = IntersectConfig::Point(
         146787124,
@@ -77,20 +77,18 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let policy = Policy::default();
 
-    let daemon = Daemon(vec![
+    let daemon = Daemon::new(vec![
         source.spawn(policy.clone()),
         filter_parse.spawn(policy.clone()),
         filter_split.spawn(policy.clone()),
         gasket::runtime::spawn_stage(my_filter, policy.clone()),
         gasket::runtime::spawn_stage(my_sink, policy.clone()),
-        //sink.spawn(policy.clone()),
+        cursor.spawn(policy.clone()),
     ]);
 
     daemon.block();
 
     info!("oura is stopping");
-
-    daemon.teardown();
 
     Ok(())
 }
