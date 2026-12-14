@@ -134,21 +134,29 @@ impl Metadata {
     /// Reads the bytes a node gives for `state_getMetadata`. Metadata
     /// versions 14 and 15 are read.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        // The first word says these are runtime metadata, not some other blob
+        // the node sent. Check it before decoding the rest, so a wrong answer
+        // is refused without trying to read it as metadata.
+        let prefix = bytes.get(..4).ok_or_else(|| {
+            DecodeError(format!(
+                "the node's answer is {} bytes long, too short to be runtime metadata",
+                bytes.len()
+            ))
+        })?;
+        let magic = u32::from_le_bytes(prefix.try_into().expect("4 bytes were taken"));
+
+        if magic != META_RESERVED {
+            return Err(DecodeError(format!(
+                "the node's answer is not runtime metadata: it starts with {magic:#010x}, not \
+                 the metadata magic {META_RESERVED:#010x}",
+            )));
+        }
+
         let mut input = bytes;
 
         let prefixed = RuntimeMetadataPrefixed::decode(&mut input)
             .map_err(|error| unreadable("cannot read the runtime metadata", error))?;
-
-        // The first word says these are runtime metadata, not some other blob
-        // the node sent. Without it, a wrong answer is decoded as far as it
-        // goes and then fails with a message about a missing type.
-        if prefixed.0 != META_RESERVED {
-            return Err(DecodeError(format!(
-                "the node's answer is not runtime metadata: it starts with {:#010x}, not the \
-                 metadata magic {:#010x}",
-                prefixed.0, META_RESERVED,
-            )));
-        }
+        debug_assert_eq!(prefixed.0, META_RESERVED);
 
         // A metadata blob is one value. Bytes after it mean the node sent
         // something else, or the encoding changed, and reading them as
@@ -458,10 +466,9 @@ impl Metadata {
 /// Fixtures and helpers the tests of this module and of [`events`] share.
 #[cfg(test)]
 mod tests {
-    use serde_json::Value as Json;
-
     use super::*;
-    use crate::midnight::{parse_hash, Block};
+    use crate::midnight::tests::{fixture, fixture_hash};
+    use crate::midnight::Block;
 
     /// The metadata of the Midnight preprod runtime, spec version 2001100.
     pub(super) fn preprod_metadata() -> Metadata {
@@ -478,6 +485,37 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_too_short_for_the_metadata_magic_is_refused() {
+        for bytes in [&b""[..], &b"\x6d"[..], &b"\x6d\x65\x74"[..]] {
+            let Err(error) = Metadata::decode(bytes) else {
+                panic!("the metadata was accepted");
+            };
+            let error = error.to_string();
+
+            assert!(
+                error.contains("too short to be runtime metadata"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_wrong_magic_is_refused_before_the_metadata_is_decoded() {
+        // A wrong magic followed by a byte that could not be metadata.
+        let Err(error) = Metadata::decode(&[0xef, 0xbe, 0xad, 0xde, 0xff]) else {
+            panic!("the metadata was accepted");
+        };
+        let error = error.to_string();
+
+        assert!(error.contains("not runtime metadata"), "{error}");
+        assert!(error.contains("0xdeadbeef"), "{error}");
+        assert!(
+            !error.contains("cannot read the runtime metadata"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn an_answer_that_is_not_runtime_metadata_is_refused() {
         let mut bytes = preprod_metadata_bytes();
         bytes[..4].copy_from_slice(&0xdead_beefu32.to_le_bytes());
@@ -490,6 +528,14 @@ mod tests {
             error.to_string().contains("not runtime metadata"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn an_answer_with_the_metadata_magic_is_decoded() {
+        let bytes = preprod_metadata_bytes();
+
+        assert_eq!(&bytes[..4], &META_RESERVED.to_le_bytes());
+        assert!(Metadata::decode(&bytes).is_ok());
     }
 
     #[test]
@@ -521,17 +567,6 @@ mod tests {
         );
     }
 
-    /// The fixture entry of the preprod block at `height`.
-    fn fixture(height: u64) -> Json {
-        let blocks: Vec<Json> =
-            serde_json::from_str(include_str!("../../tests/midnight/preprod_blocks.json")).unwrap();
-
-        blocks
-            .into_iter()
-            .find(|block| block["height"] == height)
-            .unwrap()
-    }
-
     /// The value of `System.Events` in the state of the preprod block at
     /// `height`, as a preprod node gives it.
     pub(super) fn preprod_events(height: u64) -> Vec<u8> {
@@ -547,10 +582,6 @@ mod tests {
     /// The preprod block at `height`, as the chain stores it.
     fn raw(height: u64) -> Vec<u8> {
         hex::decode(fixture(height)["raw"].as_str().unwrap()).unwrap()
-    }
-
-    fn hash(height: u64) -> [u8; 32] {
-        parse_hash(fixture(height)["hash"].as_str().unwrap()).unwrap()
     }
 
     fn calls(height: u64) -> Vec<Extrinsic> {
@@ -577,8 +608,8 @@ mod tests {
         let header = &block.header;
 
         assert_eq!(header.number, 3379902);
-        assert_eq!(header.hash(), hash(3379902));
-        assert_eq!(header.parent_hash, hash(3379901));
+        assert_eq!(header.hash(), fixture_hash(3379902));
+        assert_eq!(header.parent_hash, fixture_hash(3379901));
         assert_eq!(
             hex::encode(header.state_root),
             "75af5c4a040769291d800cf943ddeca5c6f30bf32ca8bf6bc712869c12d08b05"
@@ -596,7 +627,7 @@ mod tests {
         for height in 3379899..=3379903 {
             let block = Block::decode(&raw(height)).unwrap();
 
-            assert_eq!(block.hash(), hash(height), "height {height}");
+            assert_eq!(block.hash(), fixture_hash(height), "height {height}");
             assert_eq!(block.encode(), raw(height), "height {height}");
         }
     }
@@ -1220,5 +1251,154 @@ mod tests {
         let error = Metadata::decode(b"not metadata").err().unwrap();
 
         assert!(error.to_string().contains("metadata"), "{error}");
+    }
+
+    #[derive(scale_info::TypeInfo, parity_scale_codec::Encode)]
+    #[allow(dead_code)]
+    struct V15Address([u8; 2]);
+
+    #[derive(scale_info::TypeInfo, parity_scale_codec::Encode)]
+    #[allow(dead_code)]
+    struct V15Signature([u8; 3]);
+
+    #[derive(scale_info::TypeInfo, parity_scale_codec::Encode)]
+    #[allow(dead_code)]
+    struct V15Extra([u8; 1]);
+
+    #[derive(scale_info::TypeInfo, parity_scale_codec::Encode)]
+    #[allow(dead_code)]
+    enum V15Call {
+        Utility(V15UtilityCall),
+    }
+
+    #[derive(scale_info::TypeInfo, parity_scale_codec::Encode)]
+    #[allow(dead_code)]
+    enum V15UtilityCall {
+        Ping(u32),
+    }
+
+    #[derive(scale_info::TypeInfo, parity_scale_codec::Encode)]
+    #[allow(dead_code)]
+    enum V15Event {
+        Utility(V15UtilityEvent),
+    }
+
+    #[derive(scale_info::TypeInfo, parity_scale_codec::Encode)]
+    #[allow(dead_code)]
+    enum V15UtilityEvent {
+        Pong(u32),
+    }
+
+    #[derive(scale_info::TypeInfo, parity_scale_codec::Encode)]
+    #[allow(dead_code)]
+    enum V15Phase {
+        Initialization,
+        ApplyExtrinsic(u32),
+        Finalization,
+    }
+
+    #[derive(scale_info::TypeInfo, parity_scale_codec::Encode)]
+    #[allow(dead_code)]
+    struct V15EventRecord {
+        phase: V15Phase,
+        event: V15Event,
+        topics: Vec<[u8; 32]>,
+    }
+
+    /// Valid metadata version 15 whose extrinsic types and `System.Events`
+    /// storage entry are the hand-made types above.
+    fn v15_metadata_bytes() -> Vec<u8> {
+        use frame_metadata::v15::{
+            CustomMetadata, ExtrinsicMetadata, OuterEnums, PalletMetadata, PalletStorageMetadata,
+            RuntimeMetadataV15, StorageEntryMetadata, StorageEntryModifier, StorageEntryType,
+        };
+
+        let system = PalletMetadata {
+            name: "System",
+            storage: Some(PalletStorageMetadata {
+                prefix: "System",
+                entries: vec![StorageEntryMetadata {
+                    name: "Events",
+                    modifier: StorageEntryModifier::Default,
+                    ty: StorageEntryType::Plain(scale_info::meta_type::<Vec<V15EventRecord>>()),
+                    default: vec![],
+                    docs: vec![],
+                }],
+            }),
+            calls: None,
+            event: None,
+            constants: vec![],
+            error: None,
+            index: 0,
+            docs: vec![],
+        };
+
+        let extrinsic = ExtrinsicMetadata {
+            version: 4,
+            address_ty: scale_info::meta_type::<V15Address>(),
+            call_ty: scale_info::meta_type::<V15Call>(),
+            signature_ty: scale_info::meta_type::<V15Signature>(),
+            extra_ty: scale_info::meta_type::<V15Extra>(),
+            signed_extensions: vec![],
+        };
+
+        let outer_enums = OuterEnums {
+            call_enum_ty: scale_info::meta_type::<V15Call>(),
+            event_enum_ty: scale_info::meta_type::<V15Event>(),
+            error_enum_ty: scale_info::meta_type::<()>(),
+        };
+
+        let metadata = RuntimeMetadataV15::new(
+            vec![system],
+            extrinsic,
+            scale_info::meta_type::<()>(),
+            vec![],
+            outer_enums,
+            CustomMetadata {
+                map: std::collections::BTreeMap::new(),
+            },
+        );
+
+        RuntimeMetadataPrefixed::from(metadata).encode()
+    }
+
+    #[test]
+    fn metadata_v15_decodes_and_reads_extrinsics_and_events() {
+        let bytes = v15_metadata_bytes();
+
+        assert_eq!(&bytes[..4], &META_RESERVED.to_le_bytes());
+        let metadata = Metadata::decode(&bytes).unwrap();
+
+        // A signed format 4 extrinsic: address, signature, extra data, call.
+        let mut body = vec![0x84];
+        body.extend_from_slice(&V15Address([0x11, 0x22]).encode());
+        body.extend_from_slice(&V15Signature([0x33, 0x44, 0x55]).encode());
+        body.extend_from_slice(&V15Extra([0x66]).encode());
+        body.extend_from_slice(&V15Call::Utility(V15UtilityCall::Ping(7)).encode());
+
+        let mut extrinsic = vec![];
+        Compact(body.len() as u32).encode_to(&mut extrinsic);
+        extrinsic.extend(body);
+
+        let read = metadata.extrinsic(&extrinsic).unwrap();
+
+        assert!(read.signed);
+        assert_eq!(read.call.pallet, "Utility");
+        assert_eq!(read.call.name, "Ping");
+        assert_eq!(json!(read.call.args), json!({ "0": 7 }));
+
+        let records = vec![V15EventRecord {
+            phase: V15Phase::ApplyExtrinsic(2),
+            event: V15Event::Utility(V15UtilityEvent::Pong(9)),
+            topics: vec![[0xab; 32]],
+        }];
+        let events = metadata.events(&records.encode()).unwrap();
+
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].phase, Phase::ApplyExtrinsic(2));
+        assert_eq!(events[0].pallet, "Utility");
+        assert_eq!(events[0].name, "Pong");
+        assert_eq!(json!(events[0].fields), json!({ "0": 9 }));
+        assert_eq!(events[0].topics, vec![[0xab; 32]]);
     }
 }

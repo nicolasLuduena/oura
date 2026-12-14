@@ -33,6 +33,22 @@ pub struct DecodeError(pub String);
 mod tests {
     use super::*;
 
+    /// The fixture entry of the preprod block at `height`.
+    pub(super) fn fixture(height: u64) -> serde_json::Value {
+        let blocks: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../../tests/midnight/preprod_blocks.json")).unwrap();
+
+        blocks
+            .into_iter()
+            .find(|block| block["height"] == height)
+            .unwrap()
+    }
+
+    /// The hash of the fixture block at `height`.
+    pub(super) fn fixture_hash(height: u64) -> Hash {
+        parse_hash(fixture(height)["hash"].as_str().unwrap()).unwrap()
+    }
+
     #[test]
     fn a_connection_error_says_what_failed() {
         let error = Error::Connection("the socket closed".into());

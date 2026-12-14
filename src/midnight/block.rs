@@ -68,10 +68,10 @@ impl Header {
             .ok_or_else(|| shape("a header has no digest logs"))?;
 
         Ok(Self {
-            parent_hash: hash(field(value, "parentHash")?)?,
-            number: number(field(value, "number")?)?,
-            state_root: hash(field(value, "stateRoot")?)?,
-            extrinsics_root: hash(field(value, "extrinsicsRoot")?)?,
+            parent_hash: hash(field(value, "parentHash", "a header")?)?,
+            number: number(field(value, "number", "a header")?)?,
+            state_root: hash(field(value, "stateRoot", "a header")?)?,
+            extrinsics_root: hash(field(value, "extrinsicsRoot", "a header")?)?,
             digest: logs.iter().map(bytes).collect::<Result<_, _>>()?,
         })
     }
@@ -174,7 +174,7 @@ impl Block {
             .ok_or_else(|| shape("a block has no extrinsics"))?;
 
         Ok(Self {
-            header: Header::from_json(field(block, "header")?)?,
+            header: Header::from_json(field(block, "header", "a block")?)?,
             extrinsics: extrinsics.iter().map(bytes).collect::<Result<_, _>>()?,
         })
     }
@@ -333,10 +333,10 @@ fn shape(message: impl Into<String>) -> Error {
     Error::Shape(message.into())
 }
 
-fn field<'a>(value: &'a Value, name: &str) -> Result<&'a Value, Error> {
+fn field<'a>(value: &'a Value, name: &str, owner: &str) -> Result<&'a Value, Error> {
     value
         .get(name)
-        .ok_or_else(|| shape(format!("a header has no `{name}`")))
+        .ok_or_else(|| shape(format!("{owner} has no `{name}`")))
 }
 
 fn bytes(value: &Value) -> Result<Vec<u8>, Error> {
@@ -384,6 +384,8 @@ fn compact(n: u64, out: &mut Vec<u8>) {
 
 #[cfg(test)]
 mod tests {
+    use crate::midnight::tests::{fixture, fixture_hash};
+
     use super::*;
 
     fn compacted(n: u64) -> Vec<u8> {
@@ -435,21 +437,6 @@ mod tests {
         }
     }
 
-    /// The fixture entry of the preprod block at `height`.
-    fn fixture(height: u64) -> serde_json::Value {
-        let blocks: Vec<serde_json::Value> =
-            serde_json::from_str(include_str!("../../tests/midnight/preprod_blocks.json")).unwrap();
-
-        blocks
-            .into_iter()
-            .find(|block| block["height"] == height)
-            .unwrap()
-    }
-
-    fn hash(height: u64) -> Hash {
-        parse_hash(fixture(height)["hash"].as_str().unwrap()).unwrap()
-    }
-
     #[test]
     fn a_node_s_answer_reads_as_the_block_the_chain_stores() {
         let entry = fixture(3379902);
@@ -459,7 +446,7 @@ mod tests {
         let raw = hex::decode(entry["raw"].as_str().unwrap()).unwrap();
 
         assert_eq!(block.encode(), raw);
-        assert_eq!(block.hash(), hash(3379902));
+        assert_eq!(block.hash(), fixture_hash(3379902));
     }
 
     #[test]
@@ -467,6 +454,30 @@ mod tests {
         let error = Block::from_json(&serde_json::json!({})).unwrap_err();
 
         assert!(error.to_string().contains("no block"), "{error}");
+    }
+
+    #[test]
+    fn an_answer_without_a_block_header_is_refused() {
+        let error = Block::from_json(&serde_json::json!({
+            "block": { "extrinsics": [] }
+        }))
+        .unwrap_err();
+
+        assert!(
+            error.to_string().contains("a block has no `header`"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_header_without_a_field_is_refused() {
+        let error =
+            Header::from_json(&serde_json::json!({ "digest": { "logs": [] } })).unwrap_err();
+
+        assert!(
+            error.to_string().contains("a header has no `parentHash`"),
+            "{error}"
+        );
     }
 
     #[test]
