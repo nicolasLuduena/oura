@@ -132,20 +132,9 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::cursor::tests::{assert_saved_points, SAVED};
 
-    /// A cursor file as Oura has always written it: newest point first, each
-    /// one a slot and a hex hash.
-    const SAVED: &str = r#"[
-  [
-    149077346,
-    "b8f8f6b4d7b0f8a0b2f45c1e7e8b5c4bb1d7a2b5b2a9e8d2a4c6c1d5b3e7f9a1"
-  ],
-  [
-    149077320,
-    "5ec7ef6a3f1e2a9c2b7d9d1e5a2b5f8c6d3e4a1b9c7d2e8f0a3b6c5d4e1f2a9b"
-  ]
-]"#;
+    use super::*;
 
     fn config_for(path: &std::path::Path) -> Config {
         Config {
@@ -162,13 +151,6 @@ mod tests {
 
         let crumbs = config_for(&path).initial_load().unwrap();
 
-        let points = crumbs.points();
-        assert_eq!(points.len(), 2);
-        assert_eq!(points[0].index(), 149077346);
-        assert_eq!(
-            hex::encode(points[0].id()),
-            "b8f8f6b4d7b0f8a0b2f45c1e7e8b5c4bb1d7a2b5b2a9e8d2a4c6c1d5b3e7f9a1"
-        );
-        assert_eq!(points[1].index(), 149077320);
+        assert_saved_points(&crumbs.points());
     }
 }

@@ -23,9 +23,12 @@ pub(crate) fn breadcrumbs_to_data(crumbs: &Breadcrumbs) -> Vec<(u64, String)> {
 /// The points a store holds, read back into breadcrumbs keeping the highest
 /// `max`.
 pub(crate) fn breadcrumbs_from_data(
-    data: Vec<(u64, String)>,
+    mut data: Vec<(u64, String)>,
     max: usize,
 ) -> Result<Breadcrumbs, Error> {
+    // stores write newest first, so keeping the first `max` keeps the newest.
+    data.truncate(max);
+
     let points: Vec<_> = data
         .into_iter()
         .map::<Result<_, Error>, _>(|(slot, hash)| {
@@ -113,7 +116,7 @@ mod tests {
 
     /// A cursor as Oura has always written it: newest point first, each one a
     /// number and a hex id. The file and Redis cursors both read this shape.
-    const SAVED: &str = r#"[
+    pub(super) const SAVED: &str = r#"[
   [
     149077346,
     "b8f8f6b4d7b0f8a0b2f45c1e7e8b5c4bb1d7a2b5b2a9e8d2a4c6c1d5b3e7f9a1"
@@ -124,12 +127,7 @@ mod tests {
   ]
 ]"#;
 
-    #[test]
-    fn a_saved_cursor_reads_back() {
-        let data: Vec<(u64, String)> = serde_json::from_str(SAVED).unwrap();
-        let crumbs = breadcrumbs_from_data(data, 10).unwrap();
-
-        let points = crumbs.points();
+    pub(super) fn assert_saved_points(points: &[Point]) {
         assert_eq!(points.len(), 2);
         assert_eq!(points[0].index(), 149077346);
         assert_eq!(
@@ -137,6 +135,34 @@ mod tests {
             "b8f8f6b4d7b0f8a0b2f45c1e7e8b5c4bb1d7a2b5b2a9e8d2a4c6c1d5b3e7f9a1"
         );
         assert_eq!(points[1].index(), 149077320);
+    }
+
+    #[test]
+    fn a_saved_cursor_reads_back() {
+        let data: Vec<(u64, String)> = serde_json::from_str(SAVED).unwrap();
+        let crumbs = breadcrumbs_from_data(data, 10).unwrap();
+
+        assert_saved_points(&crumbs.points());
+    }
+
+    #[test]
+    fn loading_keeps_only_the_newest_max_points() {
+        let data = vec![
+            (30, String::from("cc")),
+            (20, String::from("bb")),
+            (10, String::from("aa")),
+        ];
+
+        let crumbs = breadcrumbs_from_data(data, 2).unwrap();
+        let points = crumbs.points();
+
+        assert_eq!(
+            points,
+            vec![
+                Point::Specific(30, vec![0xcc]),
+                Point::Specific(20, vec![0xbb]),
+            ]
+        );
     }
 
     #[test]
