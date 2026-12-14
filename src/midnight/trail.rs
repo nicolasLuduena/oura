@@ -51,6 +51,9 @@ impl Trail {
 
     /// A trail holding `blocks`, in any order, keeping the highest
     /// `capacity` of them.
+    ///
+    /// Blocks are sorted by height. A block whose height or hash repeats one
+    /// already kept is ignored, as [`Trail::push`] does.
     pub fn from_blocks(blocks: impl IntoIterator<Item = BlockRef>, capacity: usize) -> Self {
         let mut blocks: Vec<_> = blocks.into_iter().collect();
         blocks.sort_by_key(|block| block.height);
@@ -77,9 +80,21 @@ impl Trail {
 
     /// Adds `block` as the highest one, dropping the lowest when the trail is
     /// full.
-    pub fn push(&mut self, block: BlockRef) {
+    ///
+    /// Returns whether `block` was added. A block at the same or a lower
+    /// height than the last block on the trail, or with a hash already on the
+    /// trail, is ignored and leaves the trail unchanged.
+    pub fn push(&mut self, block: BlockRef) -> bool {
         if self.capacity == 0 {
-            return;
+            return false;
+        }
+
+        if self.last().is_some_and(|last| block.height <= last.height) {
+            return false;
+        }
+
+        if self.blocks.iter().any(|held| held.hash == block.hash) {
+            return false;
         }
 
         if self.blocks.len() == self.capacity {
@@ -87,6 +102,7 @@ impl Trail {
         }
 
         self.blocks.push_back(block);
+        true
     }
 
     /// Drops every block above `block`. Returns `false`, and leaves the trail
@@ -151,21 +167,22 @@ impl Trail {
         TooDeep {
             lowest,
             remembered: self.blocks.front().copied(),
-            capacity: self.capacity,
+            remembered_count: self.blocks.len(),
         }
     }
 }
 
-/// A fork that leaves a [`Trail`] further back than its lowest block, so
-/// where the fork meets the trail cannot be told.
+/// A fork that leaves a [`Trail`] further back than its lowest block, or a
+/// fork walk that exceeds the bounded rejoin budget, so where the fork meets
+/// the trail cannot be told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TooDeep {
     /// The lowest block of the new fork found.
     pub lowest: BlockRef,
     /// The lowest block on the trail.
     pub remembered: Option<BlockRef>,
-    /// How many blocks the trail holds at most.
-    pub capacity: usize,
+    /// How many blocks the trail actually held.
+    pub remembered_count: usize,
 }
 
 impl std::fmt::Display for TooDeep {
@@ -173,7 +190,7 @@ impl std::fmt::Display for TooDeep {
         let Self {
             lowest,
             remembered,
-            capacity,
+            remembered_count,
         } = self;
 
         let remembered = remembered.map_or_else(|| "no block".to_owned(), |b| b.to_string());
@@ -182,13 +199,44 @@ impl std::fmt::Display for TooDeep {
             f,
             "the Midnight node changed to a fork that leaves the blocks followed before the \
              lowest one remembered, {remembered}: {lowest} of the new fork has another parent. \
-             Only the last {capacity} blocks followed are remembered, so where the forks meet \
-             cannot be told"
+             Only the last {remembered_count} blocks followed are remembered, so where the forks \
+             meet cannot be told"
         )
     }
 }
 
 impl std::error::Error for TooDeep {}
+
+/// The most blocks a rejoin walk fetches and holds, including the block it
+/// starts from. This bounds both the RPC calls and the memory a hostile head
+/// far above the trail can ask for.
+const MAX_REJOIN_BLOCKS: usize = 512;
+
+/// The most block bytes a rejoin walk holds, including the block it starts
+/// from.
+const MAX_REJOIN_BYTES: usize = 8 * 1024 * 1024;
+
+fn block_size(block: &Block) -> usize {
+    let header = 3 * 32
+        + 8
+        + block
+            .header
+            .digest
+            .iter()
+            .map(|log| log.len() + std::mem::size_of::<Vec<u8>>())
+            .sum::<usize>();
+    let extrinsics = block
+        .extrinsics
+        .iter()
+        .map(|extrinsic| extrinsic.len() + std::mem::size_of::<Vec<u8>>())
+        .sum::<usize>();
+
+    header + extrinsics
+}
+
+fn walk_fits(blocks: usize, bytes: usize) -> bool {
+    blocks <= MAX_REJOIN_BLOCKS && bytes <= MAX_REJOIN_BYTES
+}
 
 /// A search for where a block of the node's chain joins a [`Trail`]: from
 /// that block back through its parents, until a parent is on the trail.
@@ -197,12 +245,18 @@ impl std::error::Error for TooDeep {}
 /// and the caller fetches it and adds it. Each parent must be one block lower
 /// than its child, so a search takes at most one block per height between
 /// the first block and the lowest block on the trail.
+///
+/// The walk is bounded to 512 blocks and 8 MiB of block bytes, so a head that
+/// claims to be enormously far above the trail cannot make the caller fetch
+/// and hold an unbounded chain.
 #[derive(Debug)]
 pub struct Rejoin {
     /// The lowest block found so far.
     lowest: Block,
     /// The blocks found above it, highest first.
     above: Vec<Block>,
+    /// The bytes held in `lowest` and `above`.
+    bytes: usize,
 }
 
 /// What a [`Rejoin`] needs or found.
@@ -223,6 +277,7 @@ impl Rejoin {
     /// A search from `block`.
     pub fn from(block: Block) -> Self {
         Self {
+            bytes: block_size(&block),
             lowest: block,
             above: vec![],
         }
@@ -240,8 +295,22 @@ impl Rejoin {
         }
     }
 
+    fn held(&self) -> usize {
+        self.above.len() + 1
+    }
+
+    fn has_room(&self) -> bool {
+        self.held() < MAX_REJOIN_BLOCKS && self.bytes < MAX_REJOIN_BYTES
+    }
+
+    fn would_exceed(&self, next: &Block) -> bool {
+        !walk_fits(self.held() + 1, self.bytes.saturating_add(block_size(next)))
+    }
+
     /// Adds the parent the search asked for. It must be the parent of the
     /// lowest block found so far, and one block lower.
+    ///
+    /// Fails when adding it would pass the rejoin walk bound.
     pub fn add(&mut self, parent: Block) -> Result<(), Error> {
         self.lowest
             .header
@@ -252,6 +321,14 @@ impl Rejoin {
                 ))
             })?;
 
+        if self.would_exceed(&parent) {
+            return Err(Error::Shape(format!(
+                "the fork walk exceeds the rejoin limit of {MAX_REJOIN_BLOCKS} blocks or \
+                 {MAX_REJOIN_BYTES} bytes"
+            )));
+        }
+
+        self.bytes = self.bytes.saturating_add(block_size(&parent));
         let child = std::mem::replace(&mut self.lowest, parent);
         self.above.push(child);
 
@@ -302,14 +379,18 @@ pub async fn rejoin(
     loop {
         match search.step(trail) {
             Step::Fetch(parent) => {
-                // A node that pruned the block cannot answer: say so and
-                // stop, rather than ask again for a block it will not have.
-                let block = client.block_if_kept(&parent).await?.ok_or_else(|| {
-                    Error::Shape(format!(
-                        "the node no longer has block {}",
-                        hex::encode(parent)
-                    ))
-                })?;
+                if !search.has_room() {
+                    return Err(trail.too_deep(search.lowest.header.block_ref()).into());
+                }
+
+                // A node that pruned the block cannot answer: `Client::block`
+                // reports it as permanently gone, so the walk stops instead
+                // of asking again for a block the node will not have.
+                let block = client.block(&parent).await?;
+
+                if search.would_exceed(&block) {
+                    return Err(trail.too_deep(block.header.block_ref()).into());
+                }
 
                 search.add(block)?
             }
@@ -362,6 +443,12 @@ pub async fn find_start(client: &mut Client, trail: &Trail) -> Result<StartOnNod
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
+    use serde_json::{json, Value};
+
+    use crate::midnight::tests::{result_answer, scripted_server, ScriptedServer};
+
     use super::*;
 
     /// A header at `height` with `parent` as its parent hash. `fork` sets its
@@ -429,6 +516,85 @@ mod tests {
         }
 
         panic!("the search did not end");
+    }
+
+    fn node_hash(hash: &Hash) -> String {
+        format!("0x{}", hex::encode(hash))
+    }
+
+    /// A block in the node's `chain_getBlock` JSON shape.
+    fn node_block(block: &Block) -> Value {
+        json!({
+            "block": {
+                "header": {
+                    "parentHash": node_hash(&block.header.parent_hash),
+                    "number": format!("0x{:x}", block.header.number),
+                    "stateRoot": node_hash(&block.header.state_root),
+                    "extrinsicsRoot": node_hash(&block.header.extrinsics_root),
+                    "digest": {
+                        "logs": block
+                            .header
+                            .digest
+                            .iter()
+                            .map(|log| format!("0x{}", hex::encode(log)))
+                            .collect::<Vec<_>>(),
+                    },
+                },
+                "extrinsics": block
+                    .extrinsics
+                    .iter()
+                    .map(|extrinsic| format!("0x{}", hex::encode(extrinsic)))
+                    .collect::<Vec<_>>(),
+            },
+        })
+    }
+
+    fn node_blocks(blocks: &[Block]) -> HashMap<String, Value> {
+        blocks
+            .iter()
+            .map(|block| (node_hash(&block.hash()), node_block(block)))
+            .collect()
+    }
+
+    async fn node_server(blocks: Vec<Block>) -> ScriptedServer {
+        let map = node_blocks(&blocks);
+
+        scripted_server(move |request| match request["method"].as_str() {
+            Some("chain_getBlock") => {
+                let hash = request["params"][0].as_str().unwrap();
+                let result = map.get(hash).cloned().unwrap_or(Value::Null);
+                vec![result_answer(request, result)]
+            }
+            other => panic!("unexpected method {other:?}"),
+        })
+        .await
+    }
+
+    async fn find_start_against(
+        trail: &Trail,
+        hashes: &[(u64, Option<Hash>)],
+    ) -> (StartOnNode, usize) {
+        let hashes: HashMap<u64, Option<Hash>> = hashes.iter().copied().collect();
+        let server = scripted_server(move |request| match request["method"].as_str() {
+            Some("chain_getBlockHash") => {
+                let height = request["params"][0].as_u64().unwrap();
+                let result = hashes
+                    .get(&height)
+                    .and_then(|hash| *hash)
+                    .map_or(Value::Null, |hash| json!(node_hash(&hash)));
+                vec![result_answer(request, result)]
+            }
+            other => panic!("unexpected method {other:?}"),
+        })
+        .await;
+
+        let mut client = Client::connect(&server.url).await.unwrap();
+        let outcome = find_start(&mut client, trail).await.unwrap();
+        let requests = server.requests().len();
+        drop(client);
+        server.abort();
+
+        (outcome, requests)
     }
 
     #[test]
@@ -590,5 +756,249 @@ mod tests {
         assert!(rejoin.add(other[0].clone()).is_err(), "another hash");
 
         assert!(rejoin.add(blocks[4].clone()).is_ok());
+    }
+
+    #[test]
+    fn a_trail_only_accepts_strictly_higher_unique_blocks() {
+        let blocks = chain([0; 32], 0, 5, 1);
+        let mut trail = Trail::new(3);
+
+        assert!(trail.push(blocks[1].header.block_ref()));
+        assert!(!trail.push(blocks[1].header.block_ref()), "duplicate");
+        assert!(!trail.push(blocks[0].header.block_ref()), "lower");
+        assert!(
+            !trail.push(blocks[1].header.block_ref()),
+            "same height and hash"
+        );
+
+        let sibling = chain(blocks[0].hash(), 1, 1, 2);
+        assert!(
+            !trail.push(sibling[0].header.block_ref()),
+            "same height, another fork"
+        );
+
+        assert!(trail.push(blocks[2].header.block_ref()));
+        assert!(trail.push(blocks[3].header.block_ref()));
+
+        // The trail is full; an ignored push must not drop its lowest block.
+        assert!(!trail.push(blocks[2].header.block_ref()));
+        assert_eq!(
+            trail.newest_first().collect::<Vec<_>>(),
+            refs(&blocks[1..4]).into_iter().rev().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn pushing_too_deep_reports_how_many_blocks_the_trail_holds() {
+        let blocks = chain([0; 32], 0, 9, 1);
+        let saved = [1, 3, 5].map(|height| blocks[height].header.block_ref());
+        let trail = Trail::from_blocks(saved, 10);
+
+        let too_deep = trail.too_deep(blocks[0].header.block_ref());
+
+        assert_eq!(too_deep.remembered_count, 3);
+        assert_eq!(too_deep.remembered, Some(blocks[1].header.block_ref()));
+        assert!(
+            too_deep
+                .to_string()
+                .contains("Only the last 3 blocks followed are remembered"),
+            "{too_deep}"
+        );
+    }
+
+    #[test]
+    fn the_rejoin_walk_budget_checks_both_count_and_bytes() {
+        assert!(walk_fits(MAX_REJOIN_BLOCKS, MAX_REJOIN_BYTES));
+        assert!(!walk_fits(MAX_REJOIN_BLOCKS + 1, 0));
+        assert!(!walk_fits(0, MAX_REJOIN_BYTES + 1));
+    }
+
+    #[test]
+    fn a_rejoin_add_past_the_block_budget_is_refused() {
+        let blocks = chain([0; 32], 0, (MAX_REJOIN_BLOCKS + 2) as u64, 1);
+        let mut rejoin = Rejoin::from(blocks.last().unwrap().clone());
+
+        let mut added = 0;
+        for block in blocks.iter().rev().skip(1) {
+            match rejoin.add(block.clone()) {
+                Ok(()) => added += 1,
+                Err(error) => {
+                    assert!(error.to_string().contains("rejoin limit"), "{error}");
+                    assert_eq!(added, MAX_REJOIN_BLOCKS - 1);
+                    return;
+                }
+            }
+        }
+
+        panic!("the walk was not bounded");
+    }
+
+    #[test]
+    fn find_start_finds_the_highest_older_not_reached_and_missing_blocks() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+
+        runtime.block_on(async move {
+            let blocks = chain([0; 32], 0, 9, 1);
+            let trail = Trail::from_blocks(
+                [3, 5, 9].map(|height| blocks[height].header.block_ref()),
+                10,
+            );
+            let other = chain(blocks[8].hash(), 9, 9, 2);
+
+            let empty = Trail::new(10);
+            let (outcome, requests) = find_start_against(&empty, &[]).await;
+            assert_eq!(outcome, StartOnNode::Highest);
+            assert_eq!(requests, 0, "an empty trail needs no request");
+
+            let (outcome, requests) =
+                find_start_against(&trail, &[(9, Some(blocks[9].hash()))]).await;
+            assert_eq!(outcome, StartOnNode::Highest);
+            assert_eq!(requests, 1);
+
+            let (outcome, requests) = find_start_against(
+                &trail,
+                &[(9, Some(other[0].hash())), (5, Some(blocks[5].hash()))],
+            )
+            .await;
+            assert_eq!(outcome, StartOnNode::Older(blocks[5].header.block_ref()));
+            assert_eq!(requests, 2);
+
+            let (outcome, requests) = find_start_against(&trail, &[(9, None)]).await;
+            assert_eq!(
+                outcome,
+                StartOnNode::NotReached(blocks[9].header.block_ref())
+            );
+            assert_eq!(requests, 1);
+
+            let (outcome, requests) =
+                find_start_against(&trail, &[(9, Some(other[0].hash())), (5, None)]).await;
+            assert_eq!(
+                outcome,
+                StartOnNode::NotReached(blocks[5].header.block_ref())
+            );
+            assert_eq!(requests, 2);
+
+            let (outcome, requests) = find_start_against(
+                &trail,
+                &[
+                    (9, Some(other[0].hash())),
+                    (5, Some([0xaa; 32])),
+                    (3, Some([0xbb; 32])),
+                ],
+            )
+            .await;
+            assert_eq!(
+                outcome,
+                StartOnNode::Missing {
+                    highest: blocks[9].header.block_ref(),
+                    node: other[0].hash(),
+                }
+            );
+            assert_eq!(requests, 3);
+        });
+    }
+
+    #[test]
+    fn rejoin_against_a_node_returns_the_shared_join_block() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+
+        runtime.block_on(async move {
+            let blocks = chain([0; 32], 0, 8, 1);
+            let trail = trail_of(&blocks[4..], 10);
+            let fork = chain(blocks[5].hash(), 6, 10, 2);
+            let mut all = blocks.clone();
+            all.extend_from_slice(&fork);
+
+            let server = node_server(all).await;
+            let mut client = Client::connect(&server.url).await.unwrap();
+
+            let found = rejoin(&mut client, &trail, fork[4].clone()).await.unwrap();
+
+            assert_eq!(
+                found,
+                Found {
+                    after: blocks[5].header.block_ref(),
+                    blocks: fork.clone(),
+                }
+            );
+            assert_eq!(server.count("chain_getBlock"), 4);
+            drop(client);
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn a_pruned_parent_stops_rejoin_as_permanently_gone() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+
+        runtime.block_on(async move {
+            let blocks = chain([0; 32], 0, 8, 1);
+            let trail = trail_of(&blocks[4..], 10);
+            let fork = chain(blocks[5].hash(), 6, 10, 2);
+
+            // The node has the fork's parent at height 9, but pruned the one
+            // at height 8.
+            let server = node_server(vec![fork[3].clone()]).await;
+            let mut client = Client::connect(&server.url).await.unwrap();
+
+            let error = rejoin(&mut client, &trail, fork[4].clone())
+                .await
+                .unwrap_err();
+
+            let RejoinError::Node(error) = error else {
+                panic!("expected a node error, got {error:?}");
+            };
+
+            match &error {
+                Error::Gone {
+                    method,
+                    code: None,
+                    message,
+                } => {
+                    assert_eq!(method, "chain_getBlock");
+                    assert!(
+                        message.contains("the node no longer has block"),
+                        "{message}"
+                    );
+                    assert!(message.contains(&hex::encode(fork[2].hash())), "{message}");
+                }
+                other => panic!("expected Gone, got {other:?}"),
+            }
+            assert!(error.is_permanent());
+            assert_eq!(server.count("chain_getBlock"), 2);
+            drop(client);
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn rejoin_against_a_huge_head_is_bounded() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+
+        runtime.block_on(async move {
+            let blocks = chain([0; 32], 0, 3, 1);
+            let trail = trail_of(&blocks, 10);
+
+            // A self-consistent fabricated chain from the top of the u64
+            // height range down far past the trail.
+            let from = u64::MAX - MAX_REJOIN_BLOCKS as u64 * 2;
+            let huge = chain([0; 32], from, u64::MAX, 2);
+            let start = huge.last().unwrap().clone();
+
+            let server = node_server(huge).await;
+            let mut client = Client::connect(&server.url).await.unwrap();
+
+            let error = rejoin(&mut client, &trail, start).await.unwrap_err();
+            assert!(matches!(error, RejoinError::TooDeep(_)), "{error:?}");
+
+            let asked = server.count("chain_getBlock");
+            assert!(asked > 0, "the walk did not start");
+            assert!(
+                asked < MAX_REJOIN_BLOCKS,
+                "asked for {asked} blocks, expected fewer than {MAX_REJOIN_BLOCKS}"
+            );
+            drop(client);
+            server.abort();
+        });
     }
 }
