@@ -12,6 +12,9 @@ pub mod select;
 pub mod split_block;
 pub mod work_stats;
 
+#[cfg(feature = "midnight")]
+pub mod midnight;
+
 #[cfg(feature = "wasm")]
 pub mod wasm_plugin;
 
@@ -28,6 +31,9 @@ pub enum Bootstrapper {
 
     #[cfg(feature = "wasm")]
     WasmPlugin(wasm_plugin::Stage),
+
+    #[cfg(feature = "midnight")]
+    MidnightParseBlock(midnight::parse_block::Stage),
 }
 
 impl Bootstrapper {
@@ -44,6 +50,9 @@ impl Bootstrapper {
 
             #[cfg(feature = "wasm")]
             Bootstrapper::WasmPlugin(p) => &mut p.input,
+
+            #[cfg(feature = "midnight")]
+            Bootstrapper::MidnightParseBlock(p) => &mut p.input,
         }
     }
 
@@ -60,6 +69,9 @@ impl Bootstrapper {
 
             #[cfg(feature = "wasm")]
             Bootstrapper::WasmPlugin(p) => &mut p.output,
+
+            #[cfg(feature = "midnight")]
+            Bootstrapper::MidnightParseBlock(p) => &mut p.output,
         }
     }
 
@@ -76,6 +88,9 @@ impl Bootstrapper {
 
             #[cfg(feature = "wasm")]
             Bootstrapper::WasmPlugin(x) => gasket::runtime::spawn_stage(x, policy),
+
+            #[cfg(feature = "midnight")]
+            Bootstrapper::MidnightParseBlock(x) => gasket::runtime::spawn_stage(x, policy),
         }
     }
 }
@@ -94,6 +109,9 @@ pub enum Config {
 
     #[cfg(feature = "wasm")]
     WasmPlugin(wasm_plugin::Config),
+
+    #[cfg(feature = "midnight")]
+    MidnightParseBlock(midnight::parse_block::Config),
 }
 
 impl Config {
@@ -110,6 +128,11 @@ impl Config {
 
             #[cfg(feature = "wasm")]
             Config::WasmPlugin(c) => Ok(Bootstrapper::WasmPlugin(c.bootstrapper(ctx)?)),
+
+            #[cfg(feature = "midnight")]
+            Config::MidnightParseBlock(c) => {
+                Ok(Bootstrapper::MidnightParseBlock(c.bootstrapper(ctx)?))
+            }
         }
     }
 }

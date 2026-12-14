@@ -111,3 +111,29 @@ fn generic_json_json() {
         vec![ChainEvent::Apply(block_point(), record)],
     );
 }
+
+/// The parsed Midnight blocks, through the stage, as the source sends them.
+/// Every line of `midnight_parsed_block.jsonl` is checked, and
+/// `UPDATE_GOLDENFILES=1` rewrites them.
+#[cfg(feature = "midnight")]
+mod midnight_records {
+    use super::*;
+    use common::midnight::{metadata, parse_block, point, raw_block, PREPROD, PREPROD_VERSION};
+    use common::run_stage_on;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn midnight_parsed_block_json() {
+        // The metadata, at the point of the block before 3379901, as the
+        // source sends it ahead of that block.
+        let events = vec![
+            ChainEvent::Apply(point(3379900), metadata(PREPROD_VERSION).into()),
+            ChainEvent::Apply(point(3379901), raw_block(3379901, PREPROD_VERSION).into()),
+            ChainEvent::Apply(point(3379902), raw_block(3379902, PREPROD_VERSION).into()),
+        ];
+
+        let parsed = run_stage_on(PREPROD, parse_block(), events, Some(2)).await;
+
+        assert_eq!(parsed.len(), 2);
+        assert_golden("midnight_parsed_block.jsonl", parsed);
+    }
+}
