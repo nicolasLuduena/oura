@@ -107,7 +107,7 @@ impl gasket::framework::Worker<Stage> for Worker {
             );
 
             let event = ChainEvent::Apply(
-                pallas::network::miniprotocols::Point::Specific(
+                Point::Specific(
                     height,
                     hex::decode(block_hash.to_string()).unwrap_or_default(),
                 ),

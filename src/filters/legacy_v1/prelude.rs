@@ -4,7 +4,6 @@ use crate::framework::*;
 use gasket::framework::WorkerError;
 use merge::Merge;
 use pallas::ledger::traverse::wellknown::GenesisValues;
-use pallas::network::miniprotocols::Point;
 
 use super::Config;
 

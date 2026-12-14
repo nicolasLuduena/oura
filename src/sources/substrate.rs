@@ -115,8 +115,7 @@ impl gasket::framework::Worker<Stage> for Worker {
         );
 
         // Create the point for this block
-        let point =
-            pallas::network::miniprotocols::Point::Specific(block_number, block_hash.0.to_vec());
+        let point = Point::Specific(block_number, block_hash.0.to_vec());
 
         // Create and send the chain event
         let event = ChainEvent::Apply(

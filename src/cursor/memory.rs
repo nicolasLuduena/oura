@@ -1,5 +1,4 @@
 use gasket::framework::*;
-use pallas::network::miniprotocols::Point;
 use serde::Deserialize;
 
 use crate::framework::*;

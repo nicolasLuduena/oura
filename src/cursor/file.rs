@@ -1,34 +1,12 @@
 use std::path::PathBuf;
 
 use gasket::framework::*;
-use pallas::network::miniprotocols::Point;
 use serde::Deserialize;
 use tokio::select;
 
 use crate::framework::*;
 
-fn breadcrumbs_to_data(crumbs: &Breadcrumbs) -> Vec<(u64, String)> {
-    crumbs
-        .points()
-        .into_iter()
-        .filter_map(|p| match p {
-            Point::Origin => None,
-            Point::Specific(slot, hash) => Some((slot, hex::encode(hash))),
-        })
-        .collect()
-}
-
-fn breadcrumbs_from_data(data: Vec<(u64, String)>, max: usize) -> Result<Breadcrumbs, Error> {
-    let points: Vec<_> = data
-        .into_iter()
-        .map::<Result<_, Error>, _>(|(slot, hash)| {
-            let hash = hex::decode(hash).map_err(Error::custom)?;
-            Ok(Point::Specific(slot, hash))
-        })
-        .collect::<Result<_, _>>()?;
-
-    Ok(Breadcrumbs::from_points(points, max))
-}
+use super::{breadcrumbs_from_data, breadcrumbs_to_data};
 
 pub enum Unit {
     Track(Point),
@@ -149,5 +127,30 @@ impl Config {
         };
 
         Ok(stage)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::cursor::tests::{assert_saved_points, SAVED};
+
+    use super::*;
+
+    fn config_for(path: &std::path::Path) -> Config {
+        Config {
+            path: Some(path.to_path_buf()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn loads_a_cursor_file_written_by_earlier_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cursor.json");
+        std::fs::write(&path, SAVED).unwrap();
+
+        let crumbs = config_for(&path).initial_load().unwrap();
+
+        assert_saved_points(&crumbs.points());
     }
 }
