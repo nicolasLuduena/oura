@@ -46,13 +46,9 @@ fn legacy_v1() -> filters::Config {
     filters::Config::LegacyV1(filters::legacy_v1::Config::default())
 }
 
+/// Writes each event's JSON envelope, as [`serde_json::Value::from`] encodes
+/// `ChainEvent`, to the golden file `name`, one line per event.
 fn assert_golden(name: &str, events: Vec<ChainEvent>) {
-    assert_golden_on(Chain::default(), name, events);
-}
-
-/// Writes each event as JSON, as a pipeline on `chain` writes it, to the
-/// golden file `name`.
-fn assert_golden_on(_chain: Chain, name: &str, events: Vec<ChainEvent>) {
     assert!(!events.is_empty(), "{name}: no events");
 
     let mut mint = Mint::new("tests/record_json");

@@ -6,15 +6,11 @@
 //! it: a block older than the last rollback was dropped from the buffer and
 //! never reached the sink.
 
-use std::time::Duration;
+mod common;
 
-use gasket::messaging::tokio::connect_ports;
 use oura::filters;
 use oura::framework::*;
 use serde_json::json;
-
-/// How long to wait for each event the stage should send.
-const TIMEOUT: Duration = Duration::from_secs(5);
 
 fn point(height: u64, fork: char) -> Point {
     Point::Specific(height, vec![fork as u8])
@@ -55,70 +51,17 @@ fn label(event: &ChainEvent) -> String {
     }
 }
 
-/// A context the buffer does not read from.
-fn context() -> Context {
-    Context {
-        chain: Chain::default(),
-        intersect: IntersectConfig::Origin,
-        current_dir: std::env::temp_dir(),
-        breadcrumbs: Breadcrumbs::from_points(vec![], 1),
-    }
-}
-
-/// The policy a stage runs under: no retries, as a filter that fails should
-/// not hide the failure.
-fn policy() -> gasket::runtime::Policy {
-    let retry = gasket::retries::Policy {
-        max_retries: 0,
-        backoff_unit: Duration::from_millis(1),
-        backoff_factor: 1,
-        max_backoff: Duration::from_millis(1),
-        dismissible: false,
-    };
-
-    gasket::runtime::Policy {
-        tick_timeout: None,
-        bootstrap_retry: retry.clone(),
-        work_retry: retry.clone(),
-        teardown_retry: retry,
-    }
-}
-
-/// Sends `events` through a buffer of `min_depth`, collects exactly
-/// `expected` events from the stage, and gives what it sends on.
+/// Sends `events` through a buffer of `min_depth`, collects everything it
+/// sends on (the caller asserts it got the `expected` events), and labels
+/// each event.
 async fn run(min_depth: usize, events: Vec<ChainEvent>, expected: usize) -> Vec<String> {
     let config = filters::Config::RollbackBuffer(filters::rollback_buffer::Config { min_depth });
-    let mut stage = config.bootstrapper(&context()).unwrap();
 
-    let mut input = FilterOutputPort::default();
-    let mut output = FilterInputPort::default();
-    connect_ports(&mut input, stage.borrow_input(), 1000);
-    connect_ports(stage.borrow_output(), &mut output, 1000);
-
-    let tether = stage.spawn(policy());
-
-    for event in events {
-        input.send(event.into()).await.unwrap();
-    }
-
-    let mut out = Vec::new();
-
-    for index in 0..expected {
-        let message = tokio::time::timeout(TIMEOUT, output.recv())
-            .await
-            .unwrap_or_else(|_| panic!("timed out waiting for event {} of {expected}", index + 1))
-            .unwrap_or_else(|err| {
-                panic!(
-                    "output closed before event {} of {expected}: {err}",
-                    index + 1
-                )
-            });
-        out.push(label(&message.payload));
-    }
-
-    tether.dismiss_stage().ok();
-
-    out
+    common::run_stage(config, events, Some(expected))
+        .await
+        .iter()
+        .map(label)
+        .collect()
 }
 
 #[tokio::test(flavor = "multi_thread")]
