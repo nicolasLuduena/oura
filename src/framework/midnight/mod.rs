@@ -36,11 +36,12 @@ pub struct Block {
     /// The block's extrinsics, in block order.
     pub extrinsics: Vec<Extrinsic>,
     /// The block's runtime events, in the order the chain recorded them, or
-    /// why there are none.
+    /// why the runtime event list could not be read as a whole.
     pub events: Result<Vec<Event>, String>,
 }
 
-/// The header fields of a block.
+/// The header fields of a block. The header's digest logs other than the
+/// runtime version are not part of the record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Header {
     pub height: u64,
