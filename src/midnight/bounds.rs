@@ -20,22 +20,27 @@
 //! run forever or overflow the stack cannot. Once it passes, `scale-value`
 //! reads the same structure within the same bounds.
 //!
-//! Values are counted in two budgets. A value that takes bytes, such as an
-//! integer or a struct holding one, draws from [`values_allowed`], which grows
-//! with the bytes. A value that takes none, such as an empty tuple or struct,
-//! or an array of them, draws from [`MAX_EMPTY_VALUES`], which does not: an
-//! array repeats such a value as often as the metadata says, so arrays of
-//! arrays of it could make billions of values from a few bytes. An item that
-//! can encode to no bytes is the only case where an item count may exceed the
-//! bytes left; it is held to that second budget instead.
+//! Values are counted in two budgets. A value that carries data itself, such
+//! as an integer, an enum tag, a list or a bit sequence, draws from
+//! [`values_allowed`], which grows with the bytes. A structural value, such
+//! as a struct, tuple, array or compact type, only wraps the values inside
+//! it: when those take bytes it draws from neither budget, so a chain of
+//! newtype wrappers around one byte does not exhaust the data budget. When a
+//! value takes no bytes, such as an empty tuple or struct, an array of them,
+//! or any wrapper around them, it draws from [`MAX_EMPTY_VALUES`], which does
+//! not grow: an array repeats such a value as often as the metadata says, so
+//! arrays of arrays of it could make billions of values from a few bytes. An
+//! item that can encode to no bytes is the only case where an item count may
+//! exceed the bytes left; it is held to that second budget instead.
 //!
 //! `scale-value` takes 80 bytes of memory for each value, and 24 more for a
 //! field with a name, plus the name itself, copied from the metadata. So the
-//! values read from `n` bytes take at most `(3 * n + 2 * 1024) * 104` bytes:
-//! about 312 bytes per input byte, plus the field names, which may be at most
-//! [`MAX_NAME_BYTES`] each and are copied once per value, and the
-//! [`MAX_EMPTY_VALUES`] values that take no bytes add a fixed few hundred
-//! kilobytes.
+//! data-bearing values read from `n` bytes take at most `(3 * n + 1024) * 104`
+//! bytes, plus their field and enum variant names, which may be at most
+//! [`MAX_NAME_BYTES`] each and are copied once per value. The structural
+//! wrappers around them add at most [`MAX_DEPTH`] nodes per value, and the
+//! [`MAX_EMPTY_VALUES`] values that take no bytes, with their wrappers, add a
+//! fixed few hundred kilobytes.
 
 use std::collections::HashMap;
 
@@ -62,11 +67,12 @@ pub fn values_allowed(bytes: usize) -> usize {
     bytes.saturating_mul(3).saturating_add(1024)
 }
 
-/// The longest a field name may be. `scale-value` copies a field's name for
-/// every value of its type, so a struct with one long name and a field that
-/// takes no bytes, repeated by an array, would copy the name many times over:
-/// about 400 MB from 100 KB of metadata and a three-byte extrinsic. Real names
-/// are Rust identifiers.
+/// The longest a field or enum variant name may be. `scale-value` copies a
+/// field's name for every value of its type, and an enum variant's name for
+/// every value of the variant, so a struct or enum with one long name and a
+/// field that takes no bytes, repeated by an array, would copy the name many
+/// times over: about 400 MB from 100 KB of metadata and a three-byte
+/// extrinsic. Real names are Rust identifiers.
 pub const MAX_NAME_BYTES: usize = 256;
 
 /// The most values that take no bytes the pass lets `scale-value` make from
@@ -80,15 +86,7 @@ pub const MAX_EMPTY_VALUES: usize = 4096;
 /// Checks that a value of type `ty`, read from the start of `bytes`, stays
 /// within the bounds above. Bytes after the value are not looked at.
 pub fn check(types: &PortableRegistry, ty: u32, bytes: &[u8]) -> Result<(), DecodeError> {
-    let allowed = values_allowed(bytes.len());
-
-    let mut walk = Walk {
-        types,
-        input: bytes,
-        allowed,
-        values_left: allowed,
-        empty_values_left: MAX_EMPTY_VALUES,
-    };
+    let mut walk = Walk::new(types, bytes);
 
     walk.value(ty, false, 1)
 }
@@ -193,6 +191,9 @@ struct Walk<'a> {
     allowed: usize,
     values_left: usize,
     empty_values_left: usize,
+    /// The smallest sizes of the types met so far, kept across all the list
+    /// and array checks of this walk.
+    sizes: MinSizes<'a>,
 }
 
 fn error(message: impl Into<String>) -> DecodeError {
@@ -207,7 +208,20 @@ fn not_compact(ty: u32) -> DecodeError {
     error(format!("type {ty} cannot be read in compact form"))
 }
 
-impl Walk<'_> {
+impl<'a> Walk<'a> {
+    fn new(types: &'a PortableRegistry, input: &'a [u8]) -> Self {
+        let allowed = values_allowed(input.len());
+
+        Self {
+            types,
+            input,
+            allowed,
+            values_left: allowed,
+            empty_values_left: MAX_EMPTY_VALUES,
+            sizes: MinSizes::new(types),
+        }
+    }
+
     fn take(&mut self, count: usize) -> Result<&[u8], DecodeError> {
         if count > self.input.len() {
             return Err(cut_short());
@@ -223,12 +237,12 @@ impl Walk<'_> {
         T::decode(&mut self.input).map_err(|_| cut_short())
     }
 
-    /// Refuses a field name `scale-value` would copy for every value of the
-    /// type it names.
-    fn named(&self, name: Option<&String>) -> Result<(), DecodeError> {
+    /// Refuses a field or enum variant name `scale-value` would copy for
+    /// every value of the type it names.
+    fn named(&self, name: Option<&String>, what: &str) -> Result<(), DecodeError> {
         match name {
             Some(name) if name.len() > MAX_NAME_BYTES => Err(error(format!(
-                "a field name is {} bytes long, more than the {MAX_NAME_BYTES} allowed",
+                "a {what} name is {} bytes long, more than the {MAX_NAME_BYTES} allowed",
                 name.len()
             ))),
             _ => Ok(()),
@@ -239,13 +253,13 @@ impl Walk<'_> {
     /// taking at least its smallest encoding. An item that can take no bytes
     /// is held to the empty-value budget instead. An empty list or array is
     /// not measured at all: it holds no item, whatever its type.
-    fn fits(&self, count: u64, item: u32, what: &str) -> Result<(), DecodeError> {
+    fn fits(&mut self, count: u64, item: u32, what: &str) -> Result<(), DecodeError> {
         if count == 0 {
             return Ok(());
         }
 
         let left = self.input.len();
-        let min = MinSizes::new(self.types).of(item, 0);
+        let min = self.sizes.of(item, 0);
 
         if min == 0 {
             if count > self.empty_values_left as u64 {
@@ -290,9 +304,9 @@ impl Walk<'_> {
 
     /// Skips a value of type `id`, `depth` levels deep, in compact form when
     /// `compact`, as `scale-decode` reads it. The value is counted once
-    /// walked, when it is known whether it took bytes. Its parts are counted
-    /// before it, so a walk that would make too many values stops at the
-    /// first one too many.
+    /// walked, when it is known whether it took bytes and whether it is a
+    /// structural wrapper. Its parts are counted before it, so a walk that
+    /// would make too many values stops at the first one too many.
     fn value(&mut self, id: u32, compact: bool, depth: usize) -> Result<(), DecodeError> {
         if depth > MAX_DEPTH {
             return Err(error(format!(
@@ -301,12 +315,21 @@ impl Walk<'_> {
         }
 
         let before = self.input.len();
-        self.walk(id, compact, depth)?;
+        let structural = self.walk(id, compact, depth)?;
+        let took_bytes = self.input.len() < before;
 
-        self.count(self.input.len() < before)
+        // A structural wrapper around values that take bytes only adds a node
+        // around them: count the values inside, not the wrapper chain.
+        if structural && took_bytes {
+            Ok(())
+        } else {
+            self.count(took_bytes)
+        }
     }
 
-    fn walk(&mut self, id: u32, compact: bool, depth: usize) -> Result<(), DecodeError> {
+    /// Whether the value's type is a structural wrapper around other values,
+    /// rather than one that carries data itself.
+    fn walk(&mut self, id: u32, compact: bool, depth: usize) -> Result<bool, DecodeError> {
         let ty = self
             .types
             .resolve(id)
@@ -314,7 +337,7 @@ impl Walk<'_> {
 
         let inner = depth + 1;
 
-        match &ty.type_def {
+        let structural = match &ty.type_def {
             // Only a struct or tuple of one field can be compact: its field
             // is then compact.
             TypeDef::Composite(composite) => {
@@ -323,9 +346,11 @@ impl Walk<'_> {
                 }
 
                 for field in &composite.fields {
-                    self.named(field.name.as_ref())?;
+                    self.named(field.name.as_ref(), "field")?;
                     self.value(field.ty.id, compact, inner)?;
                 }
+
+                true
             }
             TypeDef::Tuple(tuple) => {
                 if compact && tuple.fields.len() != 1 {
@@ -335,6 +360,8 @@ impl Walk<'_> {
                 for field in &tuple.fields {
                     self.value(field.id, compact, inner)?;
                 }
+
+                true
             }
             TypeDef::Variant(variant) => {
                 if compact {
@@ -349,10 +376,14 @@ impl Walk<'_> {
                     .find(|variant| variant.index == index)
                     .ok_or_else(|| error(format!("type {id} has no variant {index}")))?;
 
+                self.named(Some(&chosen.name), "variant")?;
+
                 for field in &chosen.fields {
-                    self.named(field.name.as_ref())?;
+                    self.named(field.name.as_ref(), "field")?;
                     self.value(field.ty.id, false, inner)?;
                 }
+
+                false
             }
             TypeDef::Sequence(sequence) => {
                 if compact {
@@ -365,6 +396,8 @@ impl Walk<'_> {
                 for _ in 0..count {
                     self.value(sequence.type_param.id, false, inner)?;
                 }
+
+                false
             }
             TypeDef::Array(array) => {
                 if compact {
@@ -376,9 +409,17 @@ impl Walk<'_> {
                 for _ in 0..array.len {
                     self.value(array.type_param.id, false, inner)?;
                 }
+
+                true
             }
-            TypeDef::Compact(inside) => self.value(inside.type_param.id, true, inner)?,
-            TypeDef::Primitive(primitive) => self.primitive(id, primitive, compact)?,
+            TypeDef::Compact(inside) => {
+                self.value(inside.type_param.id, true, inner)?;
+                true
+            }
+            TypeDef::Primitive(primitive) => {
+                self.primitive(id, primitive, compact)?;
+                false
+            }
             TypeDef::BitSequence(bits) => {
                 if compact {
                     return Err(not_compact(id));
@@ -390,10 +431,12 @@ impl Walk<'_> {
 
                 let bytes = count.div_ceil(store_bits) * store as u64;
                 self.take(usize::try_from(bytes).map_err(|_| cut_short())?)?;
-            }
-        }
 
-        Ok(())
+                false
+            }
+        };
+
+        Ok(structural)
     }
 
     /// The bytes of each item a bit sequence is stored in.
@@ -449,7 +492,7 @@ impl Walk<'_> {
 mod tests {
     use scale_info::{
         form::PortableForm, Field, Path, PortableRegistryBuilder, Type, TypeDefComposite,
-        TypeDefSequence,
+        TypeDefSequence, TypeDefVariant, Variant,
     };
 
     use super::*;
@@ -491,6 +534,37 @@ mod tests {
             path: Path::default(),
             type_params: vec![],
             type_def: TypeDef::Sequence(TypeDefSequence {
+                type_param: item.into(),
+            }),
+            docs: vec![],
+        })
+    }
+
+    /// Registers an enum whose only variant, index 0, is named `name` and
+    /// holds `inner`.
+    fn variant(types: &mut PortableRegistryBuilder, name: impl Into<String>, inner: u32) -> u32 {
+        types.register_type(Type {
+            path: Path::default(),
+            type_params: vec![],
+            type_def: TypeDef::Variant(TypeDefVariant {
+                variants: vec![Variant {
+                    name: name.into(),
+                    fields: vec![field(inner)],
+                    index: 0,
+                    docs: vec![],
+                }],
+            }),
+            docs: vec![],
+        })
+    }
+
+    /// Registers an array of `len` items of type `item`.
+    fn array(types: &mut PortableRegistryBuilder, item: u32, len: u32) -> u32 {
+        types.register_type(Type {
+            path: Path::default(),
+            type_params: vec![],
+            type_def: TypeDef::Array(scale_info::TypeDefArray {
+                len,
                 type_param: item.into(),
             }),
             docs: vec![],
@@ -611,6 +685,86 @@ mod tests {
         let types = types.finish();
 
         assert!(check(&types, list, &[0x04]).is_ok());
+    }
+
+    #[test]
+    fn an_enum_variant_name_longer_than_allowed_is_refused() {
+        let mut types = PortableRegistryBuilder::new();
+        let unit = types.register_type(unit_type());
+        let named = variant(&mut types, "v".repeat(MAX_NAME_BYTES + 1), unit);
+        let types = types.finish();
+
+        let error = check(&types, named, &[0x00]).unwrap_err().to_string();
+
+        assert!(error.contains("variant name"), "{error}");
+    }
+
+    #[test]
+    fn an_enum_variant_name_of_the_longest_allowed_length_is_read() {
+        let mut types = PortableRegistryBuilder::new();
+        let unit = types.register_type(unit_type());
+        let named = variant(&mut types, "v".repeat(MAX_NAME_BYTES), unit);
+        let types = types.finish();
+
+        assert!(check(&types, named, &[0x00]).is_ok());
+    }
+
+    #[test]
+    fn repeated_list_occurrences_reuse_measurement() {
+        let (types, list) = forking(42);
+        let item = match &types.resolve(list).unwrap().type_def {
+            TypeDef::Sequence(sequence) => sequence.type_param.id,
+            other => panic!("the forking type is not a list: {other:?}"),
+        };
+
+        let mut walk = Walk::new(&types, &[0x04]);
+        walk.fits(1, item, "a list").unwrap();
+
+        let measured = walk.sizes.measured.len();
+        assert!(measured > 0);
+        assert!(walk.sizes.measured.contains_key(&item));
+
+        // A second list occurrence is the same measurement, already cached.
+        walk.fits(1, item, "a list").unwrap();
+        assert_eq!(walk.sizes.measured.len(), measured);
+    }
+
+    #[test]
+    fn a_chain_of_newtype_wrappers_around_data_is_not_counted_as_many_values() {
+        let mut types = PortableRegistryBuilder::new();
+        let byte = types.register_type(Type {
+            path: Path::default(),
+            type_params: vec![],
+            type_def: TypeDef::Primitive(TypeDefPrimitive::U8),
+            docs: vec![],
+        });
+        let mut wrapped = byte;
+        for _ in 0..5 {
+            wrapped = composite(&mut types, wrapped, 1);
+        }
+        let array = array(&mut types, wrapped, 10_000);
+        let types = types.finish();
+
+        // The old counting saw six values per byte and refused 10 000 bytes
+        // against a budget of 31 024 values.
+        let bytes = vec![0u8; 10_000];
+        assert!(check(&types, array, &bytes).is_ok());
+    }
+
+    #[test]
+    fn a_chain_of_newtype_wrappers_around_empty_values_is_still_budgeted() {
+        let mut types = PortableRegistryBuilder::new();
+        let unit = types.register_type(unit_type());
+        let mut wrapped = unit;
+        for _ in 0..5 {
+            wrapped = composite(&mut types, wrapped, 1);
+        }
+        let array = array(&mut types, wrapped, 1000);
+        let types = types.finish();
+
+        let error = check(&types, array, &[]).unwrap_err().to_string();
+
+        assert!(error.contains("take no bytes"), "{error}");
     }
 
     #[test]
