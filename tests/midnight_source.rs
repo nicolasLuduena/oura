@@ -28,32 +28,6 @@ use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
-fn context(intersect: IntersectConfig) -> Context {
-    Context {
-        chain: Chain::default(),
-        intersect,
-        current_dir: std::env::temp_dir(),
-        breadcrumbs: Breadcrumbs::from_points(vec![], 1),
-    }
-}
-
-fn policy(max_retries: usize) -> gasket::runtime::Policy {
-    let retry = gasket::retries::Policy {
-        max_retries,
-        backoff_unit: Duration::from_millis(1),
-        backoff_factor: 1,
-        max_backoff: Duration::from_millis(1),
-        dismissible: false,
-    };
-
-    gasket::runtime::Policy {
-        tick_timeout: None,
-        bootstrap_retry: retry.clone(),
-        work_retry: retry.clone(),
-        teardown_retry: retry,
-    }
-}
-
 /// The metadata the node gives for runtime version `version`: the real one
 /// for the fixture version, made-up bytes that name the version for any
 /// other.
@@ -62,6 +36,19 @@ fn metadata_of(version: u32) -> Vec<u8> {
         PREPROD_VERSION => preprod_metadata(),
         other => format!("the metadata of runtime version {other}").into_bytes(),
     }
+}
+
+/// The metadata the node gives for runtime version `version` when a block
+/// asks for `size` bytes: large enough for cache bounds to matter, and
+/// different for each version.
+fn sized_metadata(version: u32, size: usize) -> Vec<u8> {
+    let mut bytes = vec![version as u8; size];
+
+    for (slot, byte) in bytes.iter_mut().zip(version.to_le_bytes()) {
+        *slot = byte;
+    }
+
+    bytes
 }
 
 /// The storage key of `System.Events`, where a block's state holds its
@@ -206,13 +193,17 @@ fn made_up_blocks(parent: &str, heights: &[u64], state: &str, versions: &[u32]) 
 /// height once the node answered that many `chain_getBlock` requests, as
 /// when the node changes fork.
 fn answer(blocks: &[Value], request: &Value, answered: usize) -> Message {
+    let state_block = || {
+        blocks
+            .iter()
+            .find(|block| block["hash"] == request["params"][0])
+    };
+
     // The runtime version in the state of the block named by the first
     // parameter. A block the node does not list, such as the parent of the
     // first fixture block, holds the fixture version.
     let state_version = || {
-        blocks
-            .iter()
-            .find(|block| block["hash"] == request["params"][0])
+        state_block()
             .and_then(|block| block["state_version"].as_u64())
             .map_or(PREPROD_VERSION, |version| version as u32)
     };
@@ -221,7 +212,15 @@ fn answer(blocks: &[Value], request: &Value, answered: usize) -> Message {
         "state_getRuntimeVersion" => {
             json!({ "specName": "midnight", "specVersion": state_version() })
         }
-        "state_getMetadata" => json!(format!("0x{}", hex::encode(metadata_of(state_version())))),
+        "state_getMetadata" => {
+            let version = state_version();
+            let bytes = match state_block().and_then(|block| block["metadata_size"].as_u64()) {
+                Some(size) => sized_metadata(version, size as usize),
+                None => metadata_of(version),
+            };
+
+            json!(format!("0x{}", hex::encode(bytes)))
+        }
         "chain_subscribeNewHeads" => json!("subscription-1"),
         "chain_getBlock" => blocks
             .iter()
@@ -452,6 +451,36 @@ async fn serve_one(
         let request: Value = serde_json::from_str(&text).unwrap();
         log.0.lock().unwrap().push(request.clone());
 
+        // A block marked `method_not_found` refuses the listed methods as
+        // a node that does not implement them.
+        let method_not_found = blocks.iter().any(|block| {
+            block["method_not_found"].as_array().is_some_and(|methods| {
+                methods
+                    .iter()
+                    .any(|method| method.as_str() == request["method"].as_str())
+            })
+        });
+
+        // A block marked `unknown_block` has its block refused as one the
+        // node no longer has.
+        let unknown_block = blocks
+            .iter()
+            .filter(|_| request["method"] == "chain_getBlock")
+            .find(|block| block["hash"] == request["params"][0])
+            .and_then(|block| block["unknown_block"].as_bool())
+            .unwrap_or(false);
+
+        // A block marked `block_busy` has its block refused as temporarily
+        // unavailable for its first that many `chain_getBlock` requests.
+        let block_busy = blocks
+            .iter()
+            .filter(|_| request["method"] == "chain_getBlock")
+            .find(|block| block["hash"] == request["params"][0])
+            .and_then(|block| block["block_busy"].as_u64())
+            .is_some_and(|times| {
+                log.count("chain_getBlock", &request["params"][0]) as u64 <= times
+            });
+
         // A block marked `unavailable` is answered with null for its
         // first that many `chain_getBlock` requests.
         let unavailable = blocks
@@ -465,20 +494,28 @@ async fn serve_one(
 
         // A block marked `events_unavailable` has its events refused,
         // as by a node that is busy, for the first that many
-        // `state_getStorage` requests.
-        let events_unavailable = blocks
+        // `state_getStorage` requests. It can say with which code and
+        // message they are refused.
+        let events_block = blocks
             .iter()
             .filter(|_| request["method"] == "state_getStorage")
-            .find(|block| block["hash"] == request["params"][1])
+            .find(|block| block["hash"] == request["params"][1]);
+
+        let events_unavailable = events_block
             .and_then(|block| block["events_unavailable"].as_u64())
             .is_some_and(|times| log.count_events(&request["params"][1]) as u64 <= times);
 
+        let events_unavailable_code = events_block
+            .and_then(|block| block["events_unavailable_code"].as_i64())
+            .unwrap_or(-32603);
+
+        let events_unavailable_message = events_block
+            .and_then(|block| block["events_unavailable_message"].as_str())
+            .unwrap_or("the node is busy");
+
         // A block marked `events_pruned` has its events refused for
         // good, as by a node that threw the state away.
-        let events_pruned = blocks
-            .iter()
-            .filter(|_| request["method"] == "state_getStorage")
-            .find(|block| block["hash"] == request["params"][1])
+        let events_pruned = events_block
             .and_then(|block| block["events_pruned"].as_bool())
             .unwrap_or(false);
 
@@ -494,9 +531,28 @@ async fn serve_one(
                 log.count("chain_getBlockHash", &request["params"][0]) as u64 <= times
             });
 
-        if hash_unavailable {
+        if method_not_found {
+            socket
+                .send(error_answer(&request, -32601, "Method not found"))
+                .await
+                .ok();
+        } else if hash_unavailable {
             socket
                 .send(error_answer(&request, -32603, "the node is still starting"))
+                .await
+                .ok();
+        } else if unknown_block {
+            socket
+                .send(error_answer(
+                    &request,
+                    -32000,
+                    "Client error: UnknownBlock: Header was not found in the database",
+                ))
+                .await
+                .ok();
+        } else if block_busy {
+            socket
+                .send(error_answer(&request, -32603, "the node is busy"))
                 .await
                 .ok();
         } else if unavailable {
@@ -504,7 +560,11 @@ async fn serve_one(
             socket.send(Message::text(null.to_string())).await.ok();
         } else if events_unavailable {
             socket
-                .send(error_answer(&request, -32603, "the node is busy"))
+                .send(error_answer(
+                    &request,
+                    events_unavailable_code,
+                    events_unavailable_message,
+                ))
                 .await
                 .ok();
         } else if events_pruned {
@@ -638,15 +698,39 @@ fn start_from(
     saved: Vec<Point>,
     max_retries: usize,
 ) -> (SinkInputPort, gasket::runtime::Tether) {
-    let mut context = context(intersect);
+    let retry = sources::midnight::RetryConfig {
+        max_retries: Some(max_retries),
+        ..Default::default()
+    };
+
+    start_with_retry(node, intersect, saved, max_retries, retry)
+}
+
+/// Starts the source against `node` with `retry` as its `[source.retry]`
+/// settings, and gasket's step retries set to `max_retries`.
+fn start_with_retry(
+    node: Node,
+    intersect: IntersectConfig,
+    saved: Vec<Point>,
+    max_retries: usize,
+    retry: sources::midnight::RetryConfig,
+) -> (SinkInputPort, gasket::runtime::Tether) {
+    let mut context = common::context(Chain::default(), intersect);
     context.breadcrumbs = Breadcrumbs::from_points(saved, 10);
 
-    let mut source = json_rpc(&node, max_retries).bootstrapper(&context).unwrap();
+    let mut source = sources::Config::MidnightRpc(sources::midnight::Config {
+        url: node.url.clone(),
+        network: node.network.clone(),
+        genesis_hash: node.genesis_hash.clone(),
+        retry,
+    })
+    .bootstrapper(&context)
+    .unwrap();
 
     let mut output = SinkInputPort::default();
     connect_ports(source.borrow_output(), &mut output, 100);
 
-    let tether = source.spawn(policy(max_retries));
+    let tether = source.spawn(common::policy(max_retries));
 
     (output, tether)
 }
@@ -996,6 +1080,10 @@ async fn a_fork_below_every_block_remembered_stops_the_source() {
         logs.contains("fork that leaves the blocks followed before the lowest one remembered"),
         "the source did not say why it stopped"
     );
+    assert!(
+        logs.contains("Only the last 1 blocks followed are remembered"),
+        "the source did not report the remembered block count: {logs}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1032,6 +1120,12 @@ async fn a_fork_deeper_than_the_blocks_remembered_stops_the_source() {
         logs.contains("fork that leaves the blocks followed before the lowest one remembered"),
         "the source did not say why it stopped"
     );
+    assert!(
+        logs.contains(&format!(
+            "Only the last {remembered} blocks followed are remembered"
+        )),
+        "the source did not report the remembered block count: {logs}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1040,7 +1134,10 @@ async fn a_fork_found_during_a_catch_up_resets_and_the_catch_up_goes_on() {
     let mut fork = fork_after(&chain[19], 199);
 
     // After 30 blocks read, the node serves the fork at each height it
-    // covers, and announces the fork's head.
+    // covers, and announces the fork's head. The source is reading height 29
+    // when the node switches, and the second hash check after reading the
+    // block sees the fork: the source never sends the old block at height 29
+    // and goes on with the fork's chain from height 20.
     for block in &mut fork {
         block["canonical_after"] = json!(30);
     }
@@ -1048,9 +1145,9 @@ async fn a_fork_found_during_a_catch_up_resets_and_the_catch_up_goes_on() {
     let session = Session::open(vec![chain[199].clone()]).then_after(30, vec![fork[179].clone()]);
     let node = node([chain.clone(), fork.clone()].concat(), vec![session]).await;
 
-    let events = follow_from(node, IntersectConfig::Origin, vec![], 211).await;
+    let events = follow_from(node, IntersectConfig::Origin, vec![], 210).await;
 
-    let mut wanted = applies(&chain[..30]);
+    let mut wanted = applies(&chain[..29]);
     wanted.push(reset_to(&chain[19]));
     wanted.extend(applies(&fork));
 
@@ -1189,6 +1286,92 @@ async fn a_node_that_is_not_up_yet_is_retried() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_connection_after_a_block_waits_before_reconnecting() {
+    let retry = sources::midnight::RetryConfig {
+        max_retries: Some(4),
+        backoff_unit_sec: 1,
+        backoff_factor: 2,
+        max_backoff_sec: 4,
+    };
+    let sessions = vec![
+        Session::hanging_up_after(2, heads(&[3379899])).then_after(1, heads(&[3379900])),
+        Session::open(heads(&[3379903])),
+    ];
+    let node = node(vec![], sessions).await;
+
+    let (mut output, tether) = start_with_retry(node, IntersectConfig::Tip, vec![], 4, retry);
+    let first = take(&mut output, 1).await;
+    assert_eq!(summary(&first), expected(3379899, 3379899));
+
+    // A block was sent, then the connection dropped: the reconnected worker
+    // still waits before connecting again instead of resetting the backoff
+    // when the earlier connection succeeded.
+    let early = tokio::time::timeout(Duration::from_millis(300), output.recv()).await;
+    assert!(early.is_err(), "reconnected without waiting after a drop");
+
+    let rest = take(&mut output, 4).await;
+    tether.dismiss_stage().ok();
+    assert_eq!(summary(&rest), expected(3379900, 3379903));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reconnect_backoff_grows_across_restarts() {
+    let retry = sources::midnight::RetryConfig {
+        max_retries: Some(4),
+        backoff_unit_sec: 1,
+        backoff_factor: 2,
+        max_backoff_sec: 4,
+    };
+    // Each connection hangs up after giving the head block, before the
+    // source can send it, so no block resets the backoff.
+    let sessions = vec![
+        Session::hanging_up_after(1, heads(&[3379899])),
+        Session::hanging_up_after(1, heads(&[3379899])),
+        Session::open(heads(&[3379899])),
+    ];
+    let node = node(vec![], sessions).await;
+
+    let started = std::time::Instant::now();
+    let (mut output, tether) = start_with_retry(node, IntersectConfig::Tip, vec![], 4, retry);
+    let events = take(&mut output, 1).await;
+    let elapsed = started.elapsed();
+    tether.dismiss_stage().ok();
+
+    assert_eq!(summary(&events), expected(3379899, 3379899));
+    assert!(
+        elapsed >= Duration::from_millis(2500),
+        "reconnect delays did not grow across restarts: {elapsed:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn max_retries_counts_restarts() {
+    let retry = sources::midnight::RetryConfig {
+        max_retries: Some(1),
+        backoff_unit_sec: 1,
+        backoff_factor: 2,
+        max_backoff_sec: 4,
+    };
+    let sessions = vec![
+        Session::hanging_up_after(1, heads(&[3379899])),
+        Session::hanging_up_after(1, heads(&[3379899])),
+        Session::open(heads(&[3379899])),
+    ];
+    let (node, requests) = node_with_requests(vec![], sessions).await;
+
+    let (mut output, tether) = start_with_retry(node, IntersectConfig::Tip, vec![], 1, retry);
+    let end = end_of(&tether).await;
+
+    assert_eq!(end, Some(gasket::runtime::EndCause::Errored));
+    assert!(!sends_more(&mut output).await, "a block was sent");
+    assert_eq!(
+        requests.count_method("chain_getBlock"),
+        2,
+        "the source reconnected more than max_retries allows"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_origin_starts_at_the_genesis_block() {
     let chain = made_up_chain(5);
     let session = Session::open(vec![chain[4].clone()]);
@@ -1293,6 +1476,55 @@ async fn the_metadata_arrives_before_the_first_block_at_the_point_of_its_parent(
         }
         other => panic!("expected metadata, got {other:?}"),
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn many_runtime_versions_with_large_metadata_evict_and_refetch_metadata() {
+    // Each runtime version lasts two blocks, so its metadata is fetched once
+    // per run. The metadata is large enough that the cache bound evicts the
+    // first version before it returns at the end, so the source must fetch it
+    // again while still sending every block in order.
+    let mut versions = Vec::new();
+    for version in 1..=10u32 {
+        versions.extend([version, version]);
+    }
+    versions.extend([1, 1]);
+
+    let mut chain = chain_with_versions(&versions);
+    for block in &mut chain {
+        block["metadata_size"] = json!(300_000);
+    }
+
+    let session = Session::open(vec![chain.last().unwrap().clone()]);
+    let (node, requests) = node_with_requests(chain.clone(), vec![session]).await;
+
+    let events = follow_all(node, IntersectConfig::Origin, vec![], chain.len() + 11).await;
+
+    let mut expected_metadata = vec!["metadata 1 at origin".to_owned()];
+    for version in 2..=10 {
+        expected_metadata.push(format!("metadata {version} at {}", 2 * (version - 2) + 1));
+    }
+    expected_metadata.push("metadata 1 at 19".to_owned());
+
+    let trace = trace(&events);
+    let metadata: Vec<_> = trace
+        .iter()
+        .filter(|event| event.starts_with("metadata"))
+        .cloned()
+        .collect();
+    let blocks = trace
+        .iter()
+        .filter(|event| event.starts_with("block"))
+        .count();
+
+    assert_eq!(metadata, expected_metadata);
+    assert_eq!(blocks, chain.len());
+    assert_eq!(events.len(), chain.len() + 11);
+    assert_eq!(
+        requests.count_method("state_getMetadata"),
+        11,
+        "the evicted version was not fetched again"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1630,21 +1862,25 @@ async fn runtime_events_of_a_block_the_node_pruned_stop_the_source_at_once() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn runtime_events_asked_for_again_are_sent_once_and_in_order() {
-    // The node cannot give the events of the block at height 60 the first
-    // two times it is asked, then gives them: a server that is briefly busy,
-    // not one that lost the state.
+async fn transient_events_that_mention_pruning_are_sent_once_and_in_order() {
+    // The node refuses the events of the block at height 60 twice with
+    // Substrate's server-error code and a message that mentions pruning, but
+    // not one of the causes that says the state is gone for good. The source
+    // must ask again and then send the block, not stop as if it were pruned.
     let mut chain = made_up_chain(200);
     chain[60]["events_unavailable"] = json!(2);
+    chain[60]["events_unavailable_code"] = json!(-32000);
+    chain[60]["events_unavailable_message"] = json!("the state has been pruned");
 
     let session = Session::open(vec![chain[199].clone()]);
-    let node = node(chain.clone(), vec![session]).await;
+    let (node, requests) = node_with_requests(chain.clone(), vec![session]).await;
 
     let (mut output, tether) = start_from(node, IntersectConfig::Origin, vec![], 3);
     let events = take(&mut output, 200).await;
     tether.dismiss_stage().ok();
 
     assert_eq!(positions(&events), positions_of(&chain));
+    assert_eq!(requests.count_events(&chain[60]["hash"]), 3);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1708,7 +1944,9 @@ async fn after_a_dropped_connection_the_blocks_missed_are_filled_in() {
     ];
     let (node, requests) = node_with_requests(vec![], sessions).await;
 
-    let events = follow_all(node, IntersectConfig::Tip, vec![], 6).await;
+    let (mut output, tether) = start_from(node, IntersectConfig::Tip, vec![], 2);
+    let events = take_all(&mut output, 6).await;
+    tether.dismiss_stage().ok();
 
     let mut wanted = vec!["metadata 2001100 at 3379898".to_owned()];
     wanted.extend((3379899..=3379903).map(|height| format!("block {height} v2001100")));
@@ -1927,6 +2165,34 @@ async fn a_node_on_an_unknown_network_stops_the_source_at_once() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_method_the_node_does_not_have_stops_the_bootstrap_at_once() {
+    for (method, requests_subscribe) in [("chain_getBlockHash", 0), ("chain_subscribeNewHeads", 1)]
+    {
+        let mut genesis = genesis(PREPROD_GENESIS);
+        genesis["method_not_found"] = json!([method]);
+
+        let sessions = reconnecting(20, heads(&[3379899]));
+        let (node, requests) = node_with_requests(vec![genesis], sessions).await;
+        let node = with_network(node, Network::Preprod);
+
+        let check = check_start(node, requests, IntersectConfig::Tip, vec![], ENDLESS).await;
+
+        assert_eq!(
+            check.end,
+            Some(gasket::runtime::EndCause::Errored),
+            "{method}"
+        );
+        assert!(!check.sent, "{method}: a block was sent");
+        assert_eq!(check.asked(0), 1, "{method}: asked again");
+        assert_eq!(
+            check.requests.count_method("chain_subscribeNewHeads"),
+            requests_subscribe,
+            "{method}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_node_that_has_no_genesis_block_is_retried_then_stops_the_source() {
     // The node, or a proxy in front of it, answers null for height 0. The
     // source cannot tell its network, so it does not start.
@@ -2045,7 +2311,9 @@ async fn a_long_catch_up_keeps_its_progress_over_dropped_connections() {
         .collect();
     let node = node(chain.clone(), sessions).await;
 
-    let events = follow_from(node, IntersectConfig::Origin, vec![], 300).await;
+    let (mut output, tether) = start_from(node, IntersectConfig::Origin, vec![], 4);
+    let events = take(&mut output, 300).await;
+    tether.dismiss_stage().ok();
 
     assert_eq!(positions(&events), positions_of(&chain));
 }
@@ -2090,7 +2358,7 @@ async fn breadcrumbs_start_right_after_their_newest_point() {
 
 /// The error the source's settings give with `intersect`, if any.
 fn config_error(intersect: IntersectConfig) -> Option<String> {
-    let context = context(intersect);
+    let context = common::context(Chain::default(), intersect);
     let node = Node {
         url: "ws://localhost:9944".into(),
         network: "preprod".into(),
@@ -2138,9 +2406,9 @@ fn reconnecting(count: usize, heads: Vec<Value>) -> Vec<Session> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_block_the_node_cannot_give_stops_the_source_once_retries_run_out() {
+async fn a_block_the_node_no_longer_has_stops_the_source_at_once() {
     // A pruned node: it knows the hash at each height, but has thrown away
-    // the body of the block at height 60.
+    // the body of the block at height 60. Asking again cannot bring it back.
     let mut chain = made_up_chain(200);
     chain[60]["chain_getBlock"] = Value::Null;
 
@@ -2154,13 +2422,43 @@ async fn a_block_the_node_cannot_give_stops_the_source_once_retries_run_out() {
     assert_eq!(positions(&events), positions_of(&chain[..60]));
     assert_eq!(end, Some(gasket::runtime::EndCause::Errored));
     assert!(!sends_more(&mut output).await, "a block past 59 was sent");
-    assert_eq!(requests.count("chain_getBlock", &chain[60]["hash"]), 4);
+    assert_eq!(requests.count("chain_getBlock", &chain[60]["hash"]), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_block_that_does_not_hash_to_the_hash_asked_for_is_refused() {
+async fn a_pruned_parent_during_a_fork_walk_stops_the_source_at_once() {
+    // The node announces a fork head whose parent it has pruned. The walk
+    // cannot go on, and asking again cannot bring the parent back.
+    let chain = made_up_chain(6);
+    let mut fork = fork_after(&chain[2], 8);
+    fork[4]["unknown_block"] = json!(true);
+
+    let pruned = fork[4]["hash"].clone();
+    let session =
+        Session::open(vec![chain[5].clone()]).then_after(6, vec![fork.last().unwrap().clone()]);
+    let (node, requests) = node_with_requests([chain.clone(), fork].concat(), vec![session]).await;
+
+    let (mut output, tether) = start_from(node, IntersectConfig::Origin, vec![], 3);
+    let events = take(&mut output, chain.len()).await;
+    let end = end_of(&tether).await;
+
+    assert_eq!(positions(&events), positions_of(&chain));
+    assert_eq!(end, Some(gasket::runtime::EndCause::Errored));
+    assert!(
+        !sends_more(&mut output).await,
+        "a block of the fork was sent"
+    );
+    assert_eq!(
+        requests.count("chain_getBlock", &pruned),
+        1,
+        "the source asked again for a pruned parent"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_block_that_does_not_hash_to_the_hash_asked_for_is_refused_at_once() {
     // The node answers for the block at height 2 with a block whose header
-    // is not the one that hashes to its hash.
+    // is not the one that hashes to its hash. The block is gone for good.
     let mut chain = made_up_chain(5);
     chain[2]["chain_getBlock"]["block"]["header"]["stateRoot"] =
         json!(format!("0x{}", "33".repeat(32)));
@@ -2178,7 +2476,7 @@ async fn a_block_that_does_not_hash_to_the_hash_asked_for_is_refused() {
         !sends_more(&mut output).await,
         "a block past genesis was sent"
     );
-    assert_eq!(requests.count("chain_getBlock", &chain[2]["hash"]), 3);
+    assert_eq!(requests.count("chain_getBlock", &chain[2]["hash"]), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2204,10 +2502,10 @@ async fn a_block_answered_for_at_another_height_is_refused() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_block_asked_for_again_is_sent_once_and_in_order() {
-    // The node cannot give the block at height 60 the first two times it is
-    // asked, then gives it.
+    // The node is busy and refuses the block at height 60 the first two
+    // times it is asked, then gives it.
     let mut chain = made_up_chain(200);
-    chain[60]["unavailable"] = json!(2);
+    chain[60]["block_busy"] = json!(2);
 
     let session = Session::open(vec![chain[199].clone()]);
     let node = node(chain.clone(), vec![session]).await;

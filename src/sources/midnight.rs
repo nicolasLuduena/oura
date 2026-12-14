@@ -20,10 +20,10 @@
 //! own record, at the point of the block before, ahead of the first block
 //! that needs it: the first block sent, the first block of each new version,
 //! and the first block after a reset. The source fetches each version's
-//! metadata once and keeps it.
+//! metadata once and keeps the most recent versions, within fixed bounds.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use gasket::framework::*;
@@ -85,14 +85,18 @@ pub struct Stage {
     /// block it sent. A head it can place clears it.
     skipped_heads: usize,
 
-    /// How many reconnects in a row the source has made. It lives in the
-    /// stage so that a worker started again, as gasket does after a lost
-    /// connection, waits longer than the first time instead of starting the
-    /// backoff over.
+    /// How many reconnects in a row the source has made since it last sent a
+    /// block. It lives in the stage so that a worker started again, as gasket
+    /// does after a lost connection, waits longer than the first time instead
+    /// of starting the backoff over.
     reconnects: AtomicUsize,
 
-    /// The metadata of each runtime version fetched so far.
-    metadata: HashMap<u32, Vec<u8>>,
+    /// Whether a worker is connected. A worker started again after a lost
+    /// connection sees this and counts the reconnect before waiting.
+    connected: AtomicBool,
+
+    /// The metadata of the runtime versions fetched most recently.
+    metadata: MetadataCache,
 
     /// The runtime version whose metadata was sent last, since the start or
     /// the last reset. A block of another version needs its metadata sent
@@ -129,6 +133,71 @@ const MAX_SKIPPED_HEADS: usize = 10;
 /// real fork point and it.
 pub const REMEMBERED_BLOCKS: usize = 100;
 
+/// The most runtime versions whose metadata the source keeps.
+const MAX_CACHED_METADATA_VERSIONS: usize = 4;
+
+/// The most bytes of runtime metadata the source keeps.
+const MAX_CACHED_METADATA_BYTES: usize = 1024 * 1024;
+
+/// The runtime metadata of recent versions, least recently used first.
+#[derive(Default)]
+struct MetadataCache {
+    entries: HashMap<u32, Vec<u8>>,
+    order: VecDeque<u32>,
+    bytes: usize,
+}
+
+impl MetadataCache {
+    /// The metadata of `version`, if kept, taking it as just used.
+    fn get(&mut self, version: u32) -> Option<&[u8]> {
+        self.entries.get(&version)?;
+
+        if let Some(index) = self.order.iter().position(|&held| held == version) {
+            self.order.remove(index);
+        }
+        self.order.push_back(version);
+
+        self.entries.get(&version).map(Vec::as_slice)
+    }
+
+    /// Keeps `bytes` as the metadata of `version`, evicting the least
+    /// recently used versions to stay within both bounds. Metadata larger
+    /// than the byte bound is not kept.
+    fn insert(&mut self, version: u32, bytes: Vec<u8>) {
+        self.remove(version);
+
+        if bytes.len() > MAX_CACHED_METADATA_BYTES {
+            return;
+        }
+
+        self.bytes += bytes.len();
+        self.entries.insert(version, bytes);
+        self.order.push_back(version);
+
+        while self.entries.len() > MAX_CACHED_METADATA_VERSIONS
+            || self.bytes > MAX_CACHED_METADATA_BYTES
+        {
+            let Some(least) = self.order.pop_front() else {
+                break;
+            };
+
+            if let Some(evicted) = self.entries.remove(&least) {
+                self.bytes -= evicted.len();
+            }
+        }
+    }
+
+    fn remove(&mut self, version: u32) {
+        if let Some(bytes) = self.entries.remove(&version) {
+            self.bytes -= bytes.len();
+        }
+
+        if let Some(index) = self.order.iter().position(|&held| held == version) {
+            self.order.remove(index);
+        }
+    }
+}
+
 fn point_of(block: &BlockRef) -> Point {
     Point::Specific(block.height, block.hash.to_vec())
 }
@@ -144,15 +213,16 @@ fn point_before(header: &Header) -> Point {
 
 impl Stage {
     /// The metadata of runtime `version`, which built the block with
-    /// `header`: from the node the first time, and kept from then on.
+    /// `header`: from the node the first time, and from the bounded cache
+    /// while the version is kept.
     async fn metadata_of(
         &mut self,
         client: &mut Client,
         header: &Header,
         version: u32,
     ) -> Result<Vec<u8>, WorkerError> {
-        if let Some(bytes) = self.metadata.get(&version) {
-            return Ok(bytes.clone());
+        if let Some(bytes) = self.metadata.get(version) {
+            return Ok(bytes.to_vec());
         }
 
         info!(
@@ -239,8 +309,15 @@ impl Stage {
             .await
             .or_panic()?;
 
-        self.trail.push(sent);
+        if !self.trail.push(sent) {
+            return Err(format!(
+                "the remembered blocks did not accept {sent} after the last block sent"
+            ))
+            .or_panic();
+        }
+
         self.sent_any = true;
+        self.reconnects.store(0, Ordering::Relaxed);
         self.ops_count.inc(1);
         self.current_height.set(sent.height as i64);
 
@@ -270,7 +347,13 @@ impl Stage {
             .await
             .or_panic()?;
 
-        self.trail.rewind(&block);
+        if !self.trail.rewind(&block) {
+            return Err(format!(
+                "cannot rewind the remembered blocks to {block}: it is not on the trail"
+            ))
+            .or_panic();
+        }
+
         self.sent_any = true;
         self.metadata_sent = None;
         self.rollback_count.inc(1);
@@ -351,7 +434,7 @@ impl Worker {
             .subscribe_new_heads()
             .await
             .inspect_err(|error| warn!(%error, "cannot follow the Midnight node's new heads"))
-            .or_retry()?;
+            .map_err(bootstrap_node_error)?;
 
         match (fallback.or(stage.trail.last()), stage.start) {
             (Some(BlockRef { height, hash }), _) => info!(
@@ -460,17 +543,11 @@ impl Worker {
     }
 }
 
-/// What the stage does about an error from the node while it follows it.
-///
-/// A lost connection is made again, from a fresh start of the worker. An
-/// answer the source cannot use, such as a block the node does not have or
-/// one that does not hash to the hash asked for, is asked for again on the
-/// same connection, as often as the retry policy allows, and then stops the
-/// pipeline. Asking again starts from the last block sent, which lives in the
-/// stage, so no block is skipped or sent twice.
-fn on_node_error(error: NodeError) -> WorkerError {
+/// What the source does about an error from the node, given what a lost
+/// connection means in its current phase.
+fn node_error(error: NodeError, connection: WorkerError) -> WorkerError {
     match error {
-        NodeError::Connection(_) => WorkerError::Restart,
+        NodeError::Connection(_) => connection,
         // The node answered, and the answer cannot change: it has no such
         // method, cannot accept the call, or pruned what the call asked for.
         permanent @ (NodeError::Rejected { .. } | NodeError::Gone { .. })
@@ -483,6 +560,25 @@ fn on_node_error(error: NodeError) -> WorkerError {
             WorkerError::Retry
         }
     }
+}
+
+/// What the stage does about an error from the node while it follows it.
+///
+/// A lost connection is made again, from a fresh start of the worker. An
+/// answer the source cannot use, such as a block the node does not have or
+/// one that does not hash to the hash asked for, is asked for again on the
+/// same connection, as often as the retry policy allows, and then stops the
+/// pipeline. Asking again starts from the last block sent, which lives in the
+/// stage, so no block is skipped or sent twice.
+fn on_node_error(error: NodeError) -> WorkerError {
+    node_error(error, WorkerError::Restart)
+}
+
+/// What connection setup does about an error from the node: a lost
+/// connection is retried, a permanent answer stops the source at once, and
+/// any other answer is retried as well.
+fn bootstrap_node_error(error: NodeError) -> WorkerError {
+    node_error(error, WorkerError::Retry)
 }
 
 /// What the stage does about a block it could not read from the node, as
@@ -563,7 +659,7 @@ async fn check_network(
         .block_hash(0)
         .await
         .inspect_err(|error| warn!(%error, "cannot ask the Midnight node for its genesis block"))
-        .or_retry()?;
+        .map_err(bootstrap_node_error)?;
 
     let Some(genesis) = genesis else {
         warn!("the Midnight node has no genesis block yet; is it still starting?");
@@ -589,7 +685,7 @@ async fn find_start(
     let found = node::find_start(client, trail)
         .await
         .inspect_err(|error| warn!(%error, "cannot ask the Midnight node for a block"))
-        .or_retry()?;
+        .map_err(bootstrap_node_error)?;
 
     match found {
         StartOnNode::Highest => Ok(None),
@@ -629,10 +725,31 @@ impl gasket::framework::Worker<Stage> for Worker {
         // growing delay; only a fatal answer, such as another network, stops
         // at once. A configured maximum can still stop it.
         //
-        // The count lives in the stage, so that a connection the node drops
-        // after accepting it, which restarts the worker, waits longer each
-        // time instead of reconnecting at once.
+        // The count lives in the stage. A worker started again after the
+        // node dropped its connection counts the reconnect before waiting,
+        // and only a block reaching the pipeline resets the count, so a node
+        // that accepts a connection and then hangs up cannot make the source
+        // reconnect in a tight loop.
+        let mut restarted = stage.connected.swap(false, Ordering::Relaxed);
+
         loop {
+            if restarted {
+                restarted = false;
+
+                let attempts = stage.reconnects.fetch_add(1, Ordering::Relaxed) + 1;
+
+                if let Some(max) = retry.max_retries {
+                    if attempts > max {
+                        error!(
+                            attempts,
+                            %url,
+                            "giving up on the Midnight node after the configured reconnects"
+                        );
+                        return Err(WorkerError::Panic);
+                    }
+                }
+            }
+
             let attempts = stage.reconnects.load(Ordering::Relaxed);
 
             if attempts > 0 {
@@ -647,7 +764,7 @@ impl gasket::framework::Worker<Stage> for Worker {
 
             match Self::connect(stage).await {
                 Ok(worker) => {
-                    stage.reconnects.store(0, Ordering::Relaxed);
+                    stage.connected.store(true, Ordering::Relaxed);
                     return Ok(worker);
                 }
                 Err(WorkerError::Retry) => {
@@ -812,12 +929,13 @@ impl RetryConfig {
     fn delay(&self, attempt: usize) -> Duration {
         let factor = self.backoff_factor.max(1);
         let exponent = attempt.saturating_sub(1).min(16) as u32;
-        // A zero interval is read as one second: no setting makes the source
-        // reconnect in a tight loop.
+        // A zero interval or cap is read as one second: no setting makes the
+        // source reconnect in a tight loop.
         let unit = self.backoff_unit_sec.max(1);
+        let cap = self.max_backoff_sec.max(1);
         let seconds = unit.saturating_mul(u64::from(factor.saturating_pow(exponent)));
 
-        Duration::from_secs(seconds.min(self.max_backoff_sec))
+        Duration::from_secs(seconds.min(cap))
     }
 }
 
@@ -841,33 +959,36 @@ pub struct Config {
 impl Config {
     /// The network the settings name.
     fn network(&self) -> Result<Network, Error> {
-        let network = match self.network.as_str() {
-            "mainnet" => Network::Mainnet,
-            "preprod" => Network::Preprod,
-            "preview" => Network::Preview,
-            "custom" => {
-                let text = self.genesis_hash.as_deref().ok_or_else(|| {
-                    Error::config(
-                        "[source] network = \"custom\" needs [source] genesis_hash, the hash of \
-                         the network's genesis block in hex",
-                    )
-                })?;
+        let network = if self.network == Network::CUSTOM {
+            let text = self.genesis_hash.as_deref().ok_or_else(|| {
+                Error::config(
+                    "[source] network = \"custom\" needs [source] genesis_hash, the hash of \
+                     the network's genesis block in hex",
+                )
+            })?;
 
-                let hash = node::parse_hash(text).ok_or_else(|| {
-                    Error::config(format!(
-                        "`{text}` in [source] genesis_hash is not a Midnight block hash: \
-                         expected 32 bytes in hex"
-                    ))
-                })?;
+            let hash = node::parse_hash(text).ok_or_else(|| {
+                Error::config(format!(
+                    "`{text}` in [source] genesis_hash is not a Midnight block hash: \
+                     expected 32 bytes in hex"
+                ))
+            })?;
 
-                Network::Custom(hash)
-            }
-            other => {
-                return Err(Error::config(format!(
-                    "unknown Midnight network `{other}` in [source] network, expected \
-                     \"mainnet\", \"preprod\", \"preview\" or \"custom\""
-                )))
-            }
+            Network::Custom(hash)
+        } else if let Some(network) = Network::known(&self.network) {
+            network
+        } else {
+            let known = Network::KNOWN
+                .iter()
+                .map(|network| format!("\"{}\"", network.name()))
+                .collect::<Vec<_>>()
+                .join(", ");
+
+            return Err(Error::config(format!(
+                "unknown Midnight network `{}` in [source] network, expected {known} or \"{}\"",
+                self.network,
+                Network::CUSTOM
+            )));
         };
 
         if !matches!(network, Network::Custom(_)) && self.genesis_hash.is_some() {
@@ -982,9 +1103,10 @@ impl Config {
             start_from: start.from,
             trail: Trail::from_blocks(start.blocks, REMEMBERED_BLOCKS),
             reconnects: AtomicUsize::new(0),
+            connected: AtomicBool::new(false),
             sent_any: false,
             skipped_heads: 0,
-            metadata: HashMap::new(),
+            metadata: MetadataCache::default(),
             metadata_sent: None,
             output: Default::default(),
             ops_count: Default::default(),
@@ -1061,6 +1183,65 @@ mod tests {
         assert_eq!(retry.delay(1), Duration::from_secs(3));
         assert_eq!(retry.delay(2), Duration::from_secs(9));
         assert_eq!(retry.delay(3), Duration::from_secs(20));
+    }
+
+    #[test]
+    fn a_zero_max_backoff_still_waits_at_least_one_second() {
+        let retry = RetryConfig {
+            max_backoff_sec: 0,
+            ..Default::default()
+        };
+
+        assert_eq!(retry.delay(1), Duration::from_secs(1));
+        assert_eq!(retry.delay(2), Duration::from_secs(1));
+        assert_eq!(retry.delay(100), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn the_metadata_cache_evicts_least_recently_used_versions() {
+        let mut cache = MetadataCache::default();
+
+        for version in 1..=MAX_CACHED_METADATA_VERSIONS as u32 {
+            cache.insert(version, vec![version as u8]);
+        }
+
+        assert_eq!(cache.entries.len(), MAX_CACHED_METADATA_VERSIONS);
+        assert_eq!(cache.bytes, MAX_CACHED_METADATA_VERSIONS);
+
+        // Taking version 1 as used keeps it while version 2 becomes least
+        // recently used.
+        assert_eq!(cache.get(1), Some([1u8].as_slice()));
+
+        cache.insert(99, vec![99]);
+
+        assert_eq!(cache.entries.len(), MAX_CACHED_METADATA_VERSIONS);
+        assert!(cache.get(1).is_some());
+        assert!(cache.get(2).is_none());
+        assert!(cache.get(99).is_some());
+    }
+
+    #[test]
+    fn the_metadata_cache_evicts_to_stay_within_the_byte_bound() {
+        let mut cache = MetadataCache::default();
+        let chunk = MAX_CACHED_METADATA_BYTES / 3 + 1;
+
+        for version in 1..=4 {
+            cache.insert(version, vec![version as u8; chunk]);
+            assert!(cache.bytes <= MAX_CACHED_METADATA_BYTES);
+            assert!(cache.entries.len() <= MAX_CACHED_METADATA_VERSIONS);
+        }
+
+        // Two chunks fit, so the last two versions remain.
+        assert_eq!(cache.entries.len(), 2);
+        assert!(cache.get(1).is_none());
+        assert!(cache.get(2).is_none());
+        assert!(cache.get(3).is_some());
+        assert!(cache.get(4).is_some());
+
+        // Metadata larger than the whole cache is not retained.
+        cache.insert(5, vec![5; MAX_CACHED_METADATA_BYTES + 1]);
+        assert!(cache.get(5).is_none());
+        assert!(cache.bytes <= MAX_CACHED_METADATA_BYTES);
     }
 
     #[test]
@@ -1167,13 +1348,32 @@ mod tests {
 
     #[test]
     fn built_in_networks_parse() {
-        for (name, expected) in [
-            ("mainnet", Network::Mainnet),
-            ("preprod", Network::Preprod),
-            ("preview", Network::Preview),
-        ] {
-            assert_eq!(config(name, None).network().unwrap(), expected);
+        for expected in Network::KNOWN {
+            assert_eq!(config(expected.name(), None).network().unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn a_custom_network_with_an_invalid_genesis_hash_is_refused() {
+        let error = config("custom", Some("not a hash"))
+            .network()
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            error.contains("in [source] genesis_hash is not a Midnight block hash"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_built_in_network_name_is_case_sensitive() {
+        let error = config("Mainnet", None).network().unwrap_err().to_string();
+
+        assert!(
+            error.contains("unknown Midnight network `Mainnet`"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1207,12 +1407,11 @@ mod tests {
     fn an_unknown_network_names_the_choices() {
         let error = config("devnet", None).network().unwrap_err().to_string();
 
-        assert!(
-            error.contains("unknown Midnight network `devnet`"),
-            "{error}"
+        assert_eq!(
+            error,
+            "unknown Midnight network `devnet` in [source] network, expected \"mainnet\", \
+             \"preprod\", \"preview\" or \"custom\""
         );
-        assert!(error.contains("\"mainnet\""), "{error}");
-        assert!(error.contains("\"custom\""), "{error}");
     }
 
     fn context(intersect: IntersectConfig, breadcrumbs: Breadcrumbs) -> Context {
