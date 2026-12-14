@@ -125,9 +125,9 @@ async fn an_undone_raw_block_comes_out_as_an_undone_parsed_block() {
 async fn a_second_metadata_of_the_same_version_is_ignored() {
     let mut events = metadata_then_block(3379902);
 
-    // A source sends the metadata again after a restart, or after a reset.
-    // The bytes are not read again: this one is not metadata at all, and the
-    // block still parses with the metadata already kept.
+    // A source sends the metadata again after a restart. The bytes are not
+    // read again: this one is not metadata at all, and the block still parses
+    // with the metadata already kept.
     let duplicate = midnight::RuntimeMetadata {
         runtime_version: PREPROD_VERSION,
         bytes: vec![0; 8],
@@ -178,6 +178,18 @@ async fn end_of(tether: &gasket::runtime::Tether) -> Option<gasket::runtime::End
     tether.end_cause()
 }
 
+/// Runs the filter over `events` and checks that it stops on an error
+/// without sending anything on.
+async fn assert_stage_stops(events: Vec<ChainEvent>) {
+    let running = run_stage_live(PREPROD, parse_block(), events, None).await;
+
+    assert!(running.out.is_empty(), "{:?}", running.out);
+    assert_eq!(
+        end_of(&running.tether).await,
+        Some(gasket::runtime::EndCause::Errored)
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_block_whose_metadata_did_not_come_stops_the_filter() {
     // Metadata came, but for another runtime version than the block's.
@@ -190,11 +202,23 @@ async fn a_block_whose_metadata_did_not_come_stops_the_filter() {
         ),
     ];
 
-    let running = run_stage_live(PREPROD, parse_block(), events, None).await;
-    let end = end_of(&running.tether).await;
+    assert_stage_stops(events).await;
+}
 
-    assert!(running.out.is_empty(), "{:?}", running.out);
-    assert_eq!(end, Some(gasket::runtime::EndCause::Errored));
+#[tokio::test(flavor = "multi_thread")]
+async fn a_block_whose_header_and_record_runtime_versions_disagree_stops_the_filter() {
+    // Metadata for both versions is present, so only the header/record check
+    // can refuse the block rather than selecting the record's version.
+    let events = vec![
+        ChainEvent::Apply(point(3379900), metadata(PREPROD_VERSION - 1).into()),
+        ChainEvent::Apply(point(3379901), metadata(PREPROD_VERSION).into()),
+        ChainEvent::Apply(
+            point(3379902),
+            raw_block(3379902, PREPROD_VERSION - 1).into(),
+        ),
+    ];
+
+    assert_stage_stops(events).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -208,12 +232,7 @@ async fn metadata_that_cannot_be_read_stops_the_filter() {
         .into(),
     )];
 
-    let running = run_stage_live(PREPROD, parse_block(), events, None).await;
-
-    assert_eq!(
-        end_of(&running.tether).await,
-        Some(gasket::runtime::EndCause::Errored)
-    );
+    assert_stage_stops(events).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -234,13 +253,7 @@ async fn a_block_that_cannot_be_read_stops_the_filter() {
         ),
     ];
 
-    let running = run_stage_live(PREPROD, parse_block(), events, None).await;
-
-    assert!(running.out.is_empty(), "{:?}", running.out);
-    assert_eq!(
-        end_of(&running.tether).await,
-        Some(gasket::runtime::EndCause::Errored)
-    );
+    assert_stage_stops(events).await;
 }
 
 /// The fixture block at `height`, with its extrinsic at `index` swapped for
@@ -322,13 +335,61 @@ async fn a_block_at_another_block_s_point_stops_the_filter() {
         ChainEvent::Apply(point(3379903), raw_block(3379902, PREPROD_VERSION).into()),
     ];
 
-    let running = run_stage_live(PREPROD, parse_block(), events, None).await;
+    assert_stage_stops(events).await;
+}
 
-    assert!(running.out.is_empty(), "{:?}", running.out);
-    assert_eq!(
-        end_of(&running.tether).await,
-        Some(gasket::runtime::EndCause::Errored)
-    );
+/// A genesis block (height 0) with no extrinsics, built by the preprod
+/// runtime, with its empty runtime event list.
+fn genesis_block() -> midnight::Record {
+    let mut digest = vec![0x04];
+    digest.extend_from_slice(b"MNSV");
+    digest.push(4 << 2);
+    digest.extend_from_slice(&PREPROD_VERSION.to_le_bytes());
+
+    let block = oura::midnight::Block {
+        header: oura::midnight::Header {
+            parent_hash: [0; 32],
+            number: 0,
+            state_root: [0x11; 32],
+            extrinsics_root: [0x22; 32],
+            digest: vec![digest],
+        },
+        extrinsics: vec![],
+    };
+
+    midnight::Record::RawBlock(RawBlock {
+        runtime_version: PREPROD_VERSION,
+        bytes: block.encode(),
+        events: vec![0x00],
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_origin_event_parses_the_genesis_block() {
+    let events = vec![
+        ChainEvent::Apply(Point::Origin, metadata(PREPROD_VERSION).into()),
+        ChainEvent::Apply(Point::Origin, genesis_block().into()),
+    ];
+
+    let out = parse(events, 1).await;
+
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert!(matches!(&out[0], ChainEvent::Apply(Point::Origin, ..)));
+
+    let block = parsed(&out[0]);
+    assert_eq!(block.header.height, 0);
+    assert_eq!(block.header.runtime_version, PREPROD_VERSION);
+    assert!(block.events.as_ref().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_origin_event_for_a_non_genesis_block_stops_the_filter() {
+    let events = vec![
+        ChainEvent::Apply(point(3379901), metadata(PREPROD_VERSION).into()),
+        ChainEvent::Apply(Point::Origin, raw_block(3379902, PREPROD_VERSION).into()),
+    ];
+
+    assert_stage_stops(events).await;
 }
 
 /// The JSON of each runtime event of a parsed block, as the sink gets it.
@@ -458,7 +519,9 @@ async fn the_events_of_an_extrinsic_are_those_that_name_its_index() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn runtime_events_that_cannot_be_read_leave_the_block_with_why() {
+async fn runtime_events_that_cannot_be_read_drop_the_list_with_why() {
+    // The events are read as one list: when any cannot be read, the block
+    // comes without its runtime events, with why.
     // 2^60 - 1 events, in compact form, and nothing after.
     let events = vec![
         ChainEvent::Apply(point(3379901), metadata(PREPROD_VERSION).into()),
@@ -680,6 +743,8 @@ async fn an_event_of_a_pallet_oura_has_never_seen_reads_with_the_metadata() {
     ];
 
     // The block's extrinsics are left out: the made-up runtime has no calls.
+    // Its header still names the preprod runtime version, so the raw block
+    // record and the made-up metadata are labelled with that version too.
     let raw = unhex(preprod_block(3379902)["raw"].as_str().unwrap());
     let mut block = oura::midnight::Block::decode(&raw).unwrap();
     block.extrinsics.clear();
@@ -688,7 +753,7 @@ async fn an_event_of_a_pallet_oura_has_never_seen_reads_with_the_metadata() {
         ChainEvent::Apply(
             point(3379901),
             midnight::Record::Metadata(RuntimeMetadata {
-                runtime_version: 7,
+                runtime_version: PREPROD_VERSION,
                 bytes: made_up_metadata(),
             })
             .into(),
@@ -696,7 +761,7 @@ async fn an_event_of_a_pallet_oura_has_never_seen_reads_with_the_metadata() {
         ChainEvent::Apply(
             point(3379902),
             midnight::Record::RawBlock(RawBlock {
-                runtime_version: 7,
+                runtime_version: PREPROD_VERSION,
                 bytes: block.encode(),
                 events: events.encode(),
             })

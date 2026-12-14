@@ -1,5 +1,8 @@
 //! Helpers shared by the integration tests that run Oura's stages.
 
+// Each test crate uses only some of the helpers.
+#![allow(dead_code)]
+
 use std::future::{poll_fn, Future};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
