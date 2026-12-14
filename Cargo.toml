@@ -30,6 +30,9 @@ midnight = [
     "scale-info",
     "scale-value",
     "parity-scale-codec",
+    "tokio-tungstenite",
+    "tokio-tungstenite/rustls-tls-webpki-roots",
+    "futures-util",
 ]
 # kafka's only TLS backend is openssl-sys; pull vendored OpenSSL alongside it so
 # `--features kafka` (and `--all-features`) build on targets without a system
