@@ -107,6 +107,11 @@ pub enum Record {
     Midnight(midnight::Record),
 }
 
+/// Converts a Cardano record into a pipeline record.
+///
+/// This is intended as a public convenience API: callers can pass a
+/// `cardano::Record` wherever `impl Into<Record>` is expected, alongside the
+/// conversion from `midnight::Record`.
 impl From<cardano::Record> for Record {
     fn from(value: cardano::Record) -> Self {
         Record::Cardano(value)

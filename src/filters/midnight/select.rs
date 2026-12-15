@@ -25,7 +25,20 @@
 //! every record. It cannot see the filters around it, but each record says
 //! how far it has been read: a record read to a step the rule keeps nothing
 //! of shows the filter is out of place, and the first one logs a warning
-//! that says where it belongs.
+//! that says where it belongs. This diagnosis and the one-time warning are
+//! deliberate: they make a misplaced filter visible instead of silently
+//! dropping every record.
+//!
+//! Settings are checked when the daemon loads: at least one of `kinds`,
+//! `contracts` and `events` must be set, no set list may be empty, each
+//! contract must be a 32-byte address in hex (with or without `0x`, in
+//! either case), each `events` entry must be non-empty, at most
+//! [`ContractEvent::NAME_SIZE`] bytes long and free of control characters,
+//! and no kind in `kinds` may be ruled out by `contracts` or `events`.
+//! An event entry is matched exactly against an event's type name or its
+//! `Misc` version 1 name: spaces are part of the name and are allowed
+//! anywhere, while control characters never occur in a name that
+//! [`ContractEvent::name`] gives, so an entry with one can never match.
 
 use std::collections::BTreeSet;
 
@@ -73,13 +86,19 @@ enum Step {
 impl Step {
     /// The filters that must come before the filter for it to get records
     /// of this step, in order.
+    ///
+    /// Only the steps after a block are possible answers here: a rule's
+    /// `steps` always holds `RawBlock` and `ParsedBlock` together, so the
+    /// first kept step at or after a dropped record's step can never be a
+    /// block step (see [`Rule::misplaced`]).
     fn needs(self) -> &'static str {
         match self {
-            Step::RawBlock => "nothing must come before it",
-            Step::ParsedBlock => "ParseBlock must come before it",
             Step::RawTransaction => "ParseBlock and SplitBlock must come before it, in that order",
             Step::Read => {
                 "ParseBlock, SplitBlock and ParseTransaction must come before it, in that order"
+            }
+            Step::RawBlock | Step::ParsedBlock => {
+                unreachable!("a rule keeps both block steps together, so neither is a hint")
             }
         }
     }
@@ -149,6 +168,7 @@ impl Rule {
             midnight::Record::RawBlock(_) => (Kind::Block, Step::RawBlock),
             midnight::Record::ParsedBlock(_) => (Kind::Block, Step::ParsedBlock),
             midnight::Record::RawTransaction(_) => (Kind::Transaction, Step::RawTransaction),
+            midnight::Record::UnreadableTransaction(_) => (Kind::Transaction, Step::RawTransaction),
             midnight::Record::Transaction(_) => (Kind::Transaction, Step::Read),
             midnight::Record::SystemTransaction(_) => (Kind::Transaction, Step::Read),
             midnight::Record::ContractEvent(_) => (Kind::ContractEvent, Step::Read),
@@ -184,6 +204,10 @@ fn acts_on(record: &midnight::Record, contracts: &[[u8; 32]]) -> bool {
                 .any(|action| contracts.contains(&action.contract)),
             Err(_) => true,
         },
+        // `SplitBlock` could not read the extrinsic or its transaction
+        // argument, so its kind and actions are not known, and it may act on
+        // the contract.
+        midnight::Record::UnreadableTransaction(_) => true,
         midnight::Record::ContractEvent(event) => event
             .action()
             .is_some_and(|action| contracts.contains(&action.contract)),
@@ -280,10 +304,10 @@ fn event_entry(entry: &str) -> Result<(), String> {
         );
     }
 
-    if entry.trim() != entry {
+    if entry.chars().any(char::is_control) {
         return Err(format!(
-            "{entry:?} in `events` starts or ends with whitespace, which no event type has and \
-             a name is not expected to have, so it would match nothing: remove the whitespace"
+            "{entry:?} in `events` contains a control character, which no event's type or name \
+             has, so it can never match"
         ));
     }
 
@@ -432,7 +456,7 @@ mod tests {
     use super::*;
     use crate::framework::midnight::{
         ledger, outcome, Block, ExtrinsicEvents, Header, RawBlock, RawTransaction, RuntimeMetadata,
-        Transaction, TransactionKind,
+        SystemTransaction, Transaction, TransactionKind, UnreadableTransaction,
     };
 
     fn point() -> Point {
@@ -480,7 +504,33 @@ mod tests {
             kind: TransactionKind::Regular,
             block_time: None,
             bytes: vec![],
-            events: ExtrinsicEvents::Missing,
+            events: ExtrinsicEvents::Read(vec![]),
+        })
+    }
+
+    fn system_transaction() -> midnight::Record {
+        let bytes = vec![];
+        let settled = outcome::settle_system(&bytes, Err("not settled"));
+
+        midnight::Record::SystemTransaction(SystemTransaction {
+            extrinsic: 2,
+            block_time: None,
+            details: Ok(Arc::new(ledger::SystemTransaction {
+                ledger_version: 9,
+                variant: "unlock_to_treasury".into(),
+            })),
+            bytes,
+            outcome: settled,
+        })
+    }
+
+    fn unreadable_split_transaction() -> midnight::Record {
+        midnight::Record::UnreadableTransaction(UnreadableTransaction {
+            extrinsic: 2,
+            kind: Some(TransactionKind::Regular),
+            block_time: None,
+            error: "the midnight_tx argument is not hex-encoded bytes".into(),
+            events: ExtrinsicEvents::Read(vec![]),
         })
     }
 
@@ -546,10 +596,17 @@ mod tests {
     }
 
     /// One record of each kind and form: a raw block, a parsed block, a raw
-    /// transaction, a transaction that calls the contract `[5; 32]`, and the
-    /// event its call logs.
+    /// transaction, an unreadable split transaction, a system transaction, a
+    /// transaction that calls the contract `[5; 32]`, and the event its call
+    /// logs.
     fn one_of_each() -> Vec<midnight::Record> {
-        let mut all = vec![raw_block(), parsed_block(), raw_transaction()];
+        let mut all = vec![
+            raw_block(),
+            parsed_block(),
+            raw_transaction(),
+            unreadable_split_transaction(),
+            system_transaction(),
+        ];
         all.extend(records(transaction(
             vec![action(ledger::ActionKind::Call, 5)],
             vec![named(0, "Transfer")],
@@ -564,6 +621,7 @@ mod tests {
             midnight::Record::Metadata(_) => "metadata",
             midnight::Record::ParsedBlock(_) => "parsed block",
             midnight::Record::RawTransaction(_) => "raw transaction",
+            midnight::Record::UnreadableTransaction(_) => "unreadable transaction",
             midnight::Record::Transaction(_) => "transaction",
             midnight::Record::SystemTransaction(_) => "system transaction",
             midnight::Record::ContractEvent(_) => "contract event",
@@ -592,7 +650,12 @@ mod tests {
         let transactions = rule(serde_json::json!({ "kinds": ["transaction"] }));
         assert_eq!(
             kept(&transactions, one_of_each()),
-            ["raw transaction", "transaction"]
+            [
+                "raw transaction",
+                "unreadable transaction",
+                "system transaction",
+                "transaction"
+            ]
         );
 
         let events = rule(serde_json::json!({ "kinds": ["contract_event"] }));
@@ -601,8 +664,47 @@ mod tests {
         let both = rule(serde_json::json!({ "kinds": ["transaction", "contract_event"] }));
         assert_eq!(
             kept(&both, one_of_each()),
-            ["raw transaction", "transaction", "contract event"]
+            [
+                "raw transaction",
+                "unreadable transaction",
+                "system transaction",
+                "transaction",
+                "contract event"
+            ]
         );
+    }
+
+    #[test]
+    fn a_system_transaction_is_a_transaction_and_never_a_contract_record() {
+        let system = system_transaction();
+
+        assert!(keeps(
+            &rule(serde_json::json!({ "kinds": ["transaction"] })),
+            &system
+        ));
+        assert!(!keeps(
+            &rule(serde_json::json!({ "kinds": ["block"] })),
+            &system
+        ));
+        assert!(!keeps(
+            &rule(serde_json::json!({ "kinds": ["contract_event"] })),
+            &system
+        ));
+        assert!(!keeps(
+            &rule(serde_json::json!({ "contracts": [address(5)] })),
+            &system
+        ));
+        assert!(!keeps(
+            &rule(serde_json::json!({
+                "kinds": ["transaction"],
+                "contracts": [address(5)],
+            })),
+            &system
+        ));
+        assert!(!keeps(
+            &rule(serde_json::json!({ "events": ["Transfer"] })),
+            &system
+        ));
     }
 
     /// The address of the contract `[byte; 32]`, in hex.
@@ -765,22 +867,40 @@ mod tests {
 
     #[test]
     fn a_contract_rule_keeps_a_transaction_it_cannot_read_and_the_other_rules_judge_it_as_any() {
-        let keeps_it = |settings| keeps(&rule(settings), &unreadable());
+        let keeps_it = |record: &midnight::Record, settings| keeps(&rule(settings), record);
 
-        assert!(keeps_it(serde_json::json!({ "contracts": [address(5)] })));
-        assert!(keeps_it(serde_json::json!({
-            "contracts": [address(5)],
-            "kinds": ["transaction"],
-        })));
+        for record in [unreadable(), unreadable_split_transaction()] {
+            assert!(keeps_it(
+                &record,
+                serde_json::json!({ "contracts": [address(5)] })
+            ));
+            assert!(keeps_it(
+                &record,
+                serde_json::json!({
+                    "contracts": [address(5)],
+                    "kinds": ["transaction"],
+                })
+            ));
+            assert!(keeps_it(
+                &record,
+                serde_json::json!({ "kinds": ["transaction"] })
+            ));
 
-        assert!(!keeps_it(serde_json::json!({
-            "contracts": [address(5)],
-            "kinds": ["contract_event"],
-        })));
-        assert!(!keeps_it(serde_json::json!({
-            "contracts": [address(5)],
-            "events": ["Transfer"],
-        })));
+            assert!(!keeps_it(
+                &record,
+                serde_json::json!({
+                    "contracts": [address(5)],
+                    "kinds": ["contract_event"],
+                })
+            ));
+            assert!(!keeps_it(
+                &record,
+                serde_json::json!({
+                    "contracts": [address(5)],
+                    "events": ["Transfer"],
+                })
+            ));
+        }
     }
 
     /// Settings of each rule, and of all three together.
@@ -1061,8 +1181,10 @@ mod tests {
         for (entry, why) in [
             ("a".repeat(33), "32 bytes at most"),
             ("é".repeat(17), "32 bytes at most"),
-            (" Transfer".into(), "whitespace"),
-            ("Transfer\t".into(), "whitespace"),
+            ("a\tb".into(), "control character"),
+            ("a\nb".into(), "control character"),
+            ("\u{7f}".into(), "control character"),
+            ("Transfer\t".into(), "control character"),
             (String::new(), "empty"),
         ] {
             let error = refused(serde_json::json!({ "events": ["paused", entry] }));
@@ -1071,7 +1193,21 @@ mod tests {
             assert!(error.contains(why), "{error}");
         }
 
-        // A name of the full 32 bytes can match.
-        rule(serde_json::json!({ "events": ["a".repeat(32), "é".repeat(16)] }));
+        // A name of the full 32 bytes can match, and spaces are part of a
+        // name rather than something to remove.
+        rule(serde_json::json!({
+            "events": ["a".repeat(32), "é".repeat(16), " Transfer"],
+        }));
+    }
+
+    #[test]
+    fn an_event_entry_with_spaces_matches_that_exact_name() {
+        let rule = rule(serde_json::json!({ "events": [" Transfer"] }));
+        let events = records(transaction(
+            vec![action(ledger::ActionKind::Call, 5)],
+            vec![named(0, " Transfer"), named(0, "Transfer")],
+        ));
+
+        assert_eq!(kept_events(&rule, events), ["misc  Transfer"]);
     }
 }
