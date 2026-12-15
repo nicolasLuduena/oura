@@ -66,6 +66,7 @@ pub const EXTRINSIC_FAILED: &str = "ExtrinsicFailed";
 /// events: the hash `TxApplied` and `TxPartialSuccess` name, the coins
 /// `UnshieldedTokens` lists as spent, and what names each coin.
 const TX_HASH: &str = "tx_hash";
+const SYSTEM_HASH: &str = "hash";
 const SERIALIZED_SYSTEM_TRANSACTION: &str = "serialized_system_transaction";
 const SPENT: &str = "spent";
 const INTENT_HASH: &str = "intent_hash";
@@ -94,11 +95,14 @@ pub struct Outcome {
     pub status: Status,
     /// The transaction's hash as the node reports it: the hash its
     /// extrinsic's `Midnight.TxApplied` or `TxPartialSuccess` event names,
+    /// or for a system transaction its
+    /// `MidnightSystem.SystemTransactionApplied` event names for its bytes,
     /// when exactly one such event names one. `None` otherwise, or when
-    /// there are no events. It is what is known of the hash of a
-    /// transaction whose bytes could not be read; for one whose bytes could
-    /// be, the hash they hash to is the transaction's, and a reported hash
-    /// that is not the same leaves the status unknown.
+    /// there are no events, duplicate or conflicting events, or the event's
+    /// hash cannot be read. It is what is known of the hash of a transaction
+    /// whose bytes could not be read; for one whose bytes could be, the hash
+    /// they hash to is the transaction's, and a reported hash that is not the
+    /// same leaves the status unknown.
     pub reported_hash: Option<[u8; 32]>,
     /// Whether each contract action took effect: `Some(true)` when every part
     /// it runs in did, `Some(false)` when one of them did not, `None`
@@ -264,8 +268,11 @@ fn details(event: &Event) -> Option<&Map<String, Json>> {
 /// `System.ExtrinsicFailed`, like any other. When it went through, the
 /// system pallet records exactly one `MidnightSystem.SystemTransactionApplied`
 /// event, whose `serialized_system_transaction` is the transaction and whose
-/// `hash` is its hash. An event that names another transaction, or none,
-/// leaves the status unknown.
+/// `hash` is its hash. An event that names another transaction, or none, or
+/// duplicate or conflicting events, leave the status unknown. A failed
+/// extrinsic with a `SystemTransactionApplied` event is contradictory and
+/// leaves the status unknown, as a failed regular extrinsic with Midnight
+/// events does.
 pub fn settle_system(bytes: &[u8], events: Result<&[&Event], &str>) -> Outcome {
     let status = match events {
         Ok(events) => system_status(bytes, events),
@@ -294,23 +301,32 @@ fn system_status(bytes: &[u8], events: &[&Event]) -> Status {
 
     let success = count(SYSTEM_PALLET, EXTRINSIC_SUCCESS);
     let failure = count(SYSTEM_PALLET, EXTRINSIC_FAILED);
-    let applied = system_applied(bytes, events).len();
+    let all_applied = count(MIDNIGHT_SYSTEM_PALLET, SYSTEM_TRANSACTION_APPLIED);
+    let matching = system_applied(bytes, events).len();
 
     match (success, failure) {
         (0, 0) => Status::Unknown(format!(
             "its extrinsic has neither a {SYSTEM_PALLET}.{EXTRINSIC_SUCCESS} nor a \
              {SYSTEM_PALLET}.{EXTRINSIC_FAILED} event"
         )),
+        (0, 1) if all_applied > 0 => Status::Unknown(format!(
+            "its extrinsic failed, yet has {all_applied} {MIDNIGHT_SYSTEM_PALLET}.\
+             {SYSTEM_TRANSACTION_APPLIED} events, which a failed extrinsic takes back"
+        )),
         (0, 1) => Status::Failed,
-        (1, 0) => match applied {
-            1 => Status::Applied,
+        (1, 0) => match all_applied {
+            1 if matching == 1 => Status::Applied,
+            1 => Status::Unknown(format!(
+                "its extrinsic went through with a {MIDNIGHT_SYSTEM_PALLET}.\
+                 {SYSTEM_TRANSACTION_APPLIED} event for another transaction"
+            )),
             0 => Status::Unknown(format!(
                 "its extrinsic went through with no {MIDNIGHT_SYSTEM_PALLET}.\
                  {SYSTEM_TRANSACTION_APPLIED} event for this transaction"
             )),
             other => Status::Unknown(format!(
                 "its extrinsic went through with {other} {MIDNIGHT_SYSTEM_PALLET}.\
-                 {SYSTEM_TRANSACTION_APPLIED} events for this transaction, where one is expected"
+                 {SYSTEM_TRANSACTION_APPLIED} events, where one is expected"
             )),
         },
         _ => Status::Unknown(format!(
@@ -338,10 +354,25 @@ fn system_applied<'a>(bytes: &[u8], events: &'a [&'a Event]) -> Vec<&'a Event> {
         .collect()
 }
 
-/// The hash the matching `SystemTransactionApplied` event reports.
+/// The hash the one matching `SystemTransactionApplied` event reports, or
+/// `None` when there is no such event, more than one `SystemTransactionApplied`
+/// event, or the hash cannot be read.
 fn system_hash(bytes: &[u8], events: &[&Event]) -> Option<[u8; 32]> {
-    let event = system_applied(bytes, events).into_iter().next()?;
-    let hash = details(event)?.get("hash")?.as_str()?;
+    let mut applied = events
+        .iter()
+        .filter(|event| is(event, MIDNIGHT_SYSTEM_PALLET, SYSTEM_TRANSACTION_APPLIED));
+    let event = applied.next()?;
+    if applied.next().is_some() {
+        return None;
+    }
+
+    let serialized = hex::encode(bytes);
+    let details = details(event)?;
+    if details.get(SERIALIZED_SYSTEM_TRANSACTION)?.as_str()? != serialized {
+        return None;
+    }
+
+    let hash = details.get(SYSTEM_HASH)?.as_str()?;
 
     super::parse_hash(hash)
 }
@@ -1087,6 +1118,50 @@ mod tests {
         assert_eq!(outcome.reported_hash, None);
     }
 
+    #[test]
+    fn duplicate_or_conflicting_system_applied_events_leave_the_status_unknown_and_no_hash() {
+        let bytes = [1, 2, 3];
+        for events in [
+            vec![
+                system_applied_event(&bytes, HASH),
+                system_applied_event(&bytes, HASH),
+                extrinsic_success(),
+            ],
+            vec![
+                system_applied_event(&bytes, HASH),
+                system_applied_event(&bytes, [8; 32]),
+                extrinsic_success(),
+            ],
+            vec![
+                system_applied_event(&bytes, HASH),
+                system_applied_event(&[9, 9], [8; 32]),
+                extrinsic_success(),
+            ],
+        ] {
+            let events: Vec<&Event> = events.iter().collect();
+            let outcome = settle_system(&bytes, Ok(&events));
+
+            assert!(matches!(outcome.status, Status::Unknown(_)), "{outcome:?}");
+            assert_eq!(outcome.reported_hash, None);
+        }
+    }
+
+    #[test]
+    fn a_failed_extrinsic_with_a_system_applied_event_is_contradictory_and_unknown() {
+        let bytes = [1, 2, 3];
+        let events = [extrinsic_failed(), system_applied_event(&bytes, HASH)];
+        let events: Vec<&Event> = events.iter().collect();
+
+        let outcome = settle_system(&bytes, Ok(&events));
+
+        let why = unknown(&outcome);
+        assert!(
+            why.contains("failed") && why.contains("takes back"),
+            "{why}"
+        );
+        assert_eq!(outcome.reported_hash, Some(HASH));
+    }
+
     /// The fields of the type `id` of `types`, each with its name, if it has
     /// one, and its type, when the type is a struct.
     fn struct_fields(types: &scale_info::PortableRegistry, id: u32) -> Vec<(Option<String>, u32)> {
@@ -1152,15 +1227,16 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        // The named fields of the details of the Midnight pallet's event
-        // `name`: its one unnamed field, as `details` reads it.
-        let details = |name: &str| {
-            let fields = event(MIDNIGHT_PALLET, name);
+        // The named fields of the details of the `pallet` event `name`: its
+        // one unnamed field, as `details` reads it.
+        let fields_of = |pallet: &str, name: &str| {
+            let fields = event(pallet, name);
             let [(None, details)] = fields.as_slice() else {
-                panic!("{MIDNIGHT_PALLET}.{name} has fields {fields:?}");
+                panic!("{pallet}.{name} has fields {fields:?}");
             };
             struct_fields(&types, *details)
         };
+        let details = |name: &str| fields_of(MIDNIGHT_PALLET, name);
         let names = |fields: &[(Option<String>, u32)]| -> Vec<String> {
             fields.iter().filter_map(|(name, _)| name.clone()).collect()
         };
@@ -1168,6 +1244,14 @@ mod tests {
         for name in [TX_APPLIED, TX_PARTIAL_SUCCESS] {
             assert!(names(&details(name)).contains(&TX_HASH.into()), "{name}");
         }
+
+        let system_details = fields_of(MIDNIGHT_SYSTEM_PALLET, SYSTEM_TRANSACTION_APPLIED);
+        let system_names = names(&system_details);
+        assert!(
+            system_names.contains(&SYSTEM_HASH.into())
+                && system_names.contains(&SERIALIZED_SYSTEM_TRANSACTION.into()),
+            "{MIDNIGHT_SYSTEM_PALLET}.{SYSTEM_TRANSACTION_APPLIED}: {system_names:?}"
+        );
 
         let tokens = details(UNSHIELDED_TOKENS);
         let (_, spent) = tokens
