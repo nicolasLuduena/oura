@@ -1,12 +1,11 @@
-//! The constructed transaction tests that hold for every ledger version.
+//! The constructed Ledger 9 transaction tests.
 //!
-//! This file is the body of each ledger version's test module, `v8` and
-//! `v9`, compiled once in each: the module includes it with `#[path]`, and
-//! names its version's crates (`ledger`, `coin_structure`,
+//! This file is the body of the `v9` test module: the module includes it
+//! with `#[path]`, and names its crates (`ledger`, `coin_structure`,
 //! `onchain_runtime`, `storage`, `transient_crypto`, `zswap`), its signature
 //! type, a signing key, its real transaction and what the tests need to know
 //! about that transaction, which this file takes from `super`. The helpers
-//! are public, for the tests of one version alone in the module around it.
+//! are public, for the tests of the version alone in the module around it.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -573,6 +572,19 @@ fn constructed_dust_amounts_that_add_up_past_what_fits_are_malformed() {
 }
 
 #[test]
+fn duplicate_unshielded_input_coin_names_are_refused() {
+    let standard = with_intent(|intent| {
+        let offer = unshielded(vec![spend(10, 7)].into(), Array::new());
+        intent.guaranteed_unshielded_offer = offer.clone();
+        intent.fallible_unshielded_offer = offer;
+    });
+
+    let read = read(standard);
+
+    assert!(refused(&read, "more than once"), "{read:?}");
+}
+
+#[test]
 fn constructed_shielded_offers_are_counted_guaranteed_first_then_by_segment() {
     let mut standard = real();
     standard.guaranteed_coins = Some(Sp::new(shielded(
@@ -678,9 +690,7 @@ fn a_constructed_partly_applied_transaction_marks_what_its_spent_coins_show() {
 
 /// How many copies of one item each list holds in the tests of lists past
 /// the item budget, and in how many intents. Together they come to more
-/// than the budget, and the copies, written out in full, to fewer storage
-/// nodes than the Ledger 8 reader counts before it reads, so it is the item
-/// budget that refuses them.
+/// than the budget, so it is the item budget that refuses them.
 const COPIES: usize = 4096;
 const SEGMENTS: std::ops::Range<u16> = 100..103;
 
@@ -751,21 +761,33 @@ fn coins_and_dust_actions_repeated_past_the_item_budget_are_refused() {
 
 #[test]
 fn a_transaction_with_exactly_the_most_items_is_read_and_one_more_is_not() {
-    // Outputs make up what the real transaction does not hold.
+    // Outputs make up what the real transaction and a guaranteed shielded
+    // offer do not hold.
     let with_outputs = |count| {
-        with_intent(|intent| {
+        let mut standard = with_intent(|intent| {
             intent.guaranteed_unshielded_offer =
                 unshielded(Array::new(), repeated(output(1, 1), count));
-        })
+        });
+        standard.guaranteed_coins =
+            Some(Sp::new(shielded(Array::new(), Array::new(), Array::new())));
+        standard
     };
 
-    let most = read(with_outputs(reader::MAX_ITEMS - REAL_ITEMS)).unwrap();
+    let base = REAL_ITEMS + 1;
+    let most = read(with_outputs(reader::MAX_ITEMS - base)).unwrap();
+    assert_eq!(most.unshielded_outputs.len(), reader::MAX_ITEMS - base);
     assert_eq!(
-        most.unshielded_outputs.len(),
-        reader::MAX_ITEMS - REAL_ITEMS
+        most.shielded_offers,
+        [ShieldedOffer {
+            segment: 0,
+            part: Part::Guaranteed,
+            inputs: 0,
+            outputs: 0,
+            transients: 0,
+        }]
     );
 
-    let one_more = read(with_outputs(reader::MAX_ITEMS - REAL_ITEMS + 1));
+    let one_more = read(with_outputs(reader::MAX_ITEMS - base + 1));
     assert!(
         refused(&one_more, TOO_MANY_ITEMS),
         "{:?}",

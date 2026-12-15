@@ -1,18 +1,13 @@
-//! Reads a transaction with one ledger version's crates.
+//! Reads a Ledger 9 transaction with the Ledger 9 crates.
 //!
-//! This file is the body of each ledger version's module, `v8` and `v9`,
-//! compiled once in each: the module includes it with `#[path]`, and names
-//! its version's crates (`ledger`, `coin_structure`, `storage`,
+//! This file is the body of the `v9` module: it includes it with `#[path]`,
+//! and names its crates (`ledger`, `coin_structure`, `storage`,
 //! `transient_crypto`, `zswap`), its signature type and its version number,
-//! which this file takes from `super`. The versions' types have the same
-//! names and shape, but are different Rust types, so the same code reads
-//! both. A ledger version whose types differ in shape gets a module of its
-//! own instead. What a contract call logs is the one thing the versions
-//! read differently, so each module says in its `LOGGED` how to read what a
-//! `log` logs, or `None` for a version whose logs are not read.
+//! which this file takes from `super`. What a contract call logs is read by
+//! the version's `LOGGED` function.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 use midnight_base_crypto::hash::PersistentHashWriter;
@@ -102,6 +97,7 @@ fn within_budget(standard: &Standard) -> Result<(), String> {
 
     budget.take(standard.intents.size())?;
     budget.take(standard.fallible_coins.size())?;
+    budget.take(usize::from(standard.guaranteed_coins.is_some()))?;
 
     // There are at most `MAX_ITEMS` of each now, so these walks are short.
     for (_, intent) in standard.intents() {
@@ -230,6 +226,20 @@ fn standard_transaction(hash: [u8; 32], standard: &Standard) -> Result<Transacti
                     .checked_add(registration.allow_fee_payment)
                     .ok_or("the fees its Dust registrations allow add up past 2^128")?;
             }
+        }
+    }
+
+    // A coin is named only by the intent that made it and its output number,
+    // so two inputs with the same name cannot be told apart when settlement
+    // decides which part took effect.
+    let mut spent = BTreeSet::new();
+    for input in &unshielded_inputs {
+        if !spent.insert((input.intent_hash, input.output_no)) {
+            return Err(format!(
+                "it spends the coin with intent hash {} and output number {} more than once",
+                hex::encode(input.intent_hash),
+                input.output_no
+            ));
         }
     }
 
@@ -422,15 +432,7 @@ fn transcripts(call: &Call) -> [Option<&Program>; 2] {
 /// that gives no event is counted on its call. Events that are not read
 /// leave every call's count `None`.
 fn contract_events(actions: &mut Actions) -> ContractEvents {
-    let Some(logged) = LOGGED else {
-        actions
-            .read
-            .iter_mut()
-            .for_each(|action| action.unreadable_logs = None);
-        return ContractEvents::Untyped;
-    };
-
-    match read_events(actions, logged) {
+    match read_events(actions, LOGGED) {
         Ok((events, counts)) => {
             for (position, count) in counts {
                 actions.read[position].unreadable_logs = Some(count);

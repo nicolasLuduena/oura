@@ -1,9 +1,8 @@
 //! Ledger 9 transactions, read with the Ledger 9 crates. Their tag is
 //! `transaction[v12](signature[v2],proof,pedersen-schnorr[v1])`.
 //!
-//! What differs from Ledger 8 is what a contract call logs: since Ledger 9,
-//! the ledger makes an event of each value a call logs, so [`LOGGED`] reads
-//! one, with the ledger's own VM.
+//! The ledger makes an event of each value a contract call logs, so
+//! [`LOGGED`] reads one with the ledger's own VM.
 
 use midnight_coin_structure as coin_structure;
 use midnight_ledger_v9 as ledger;
@@ -32,10 +31,8 @@ type Pushed = StateValue<DefaultDB, AlignedValueChecked>;
 const LEDGER_VERSION: u32 = 9;
 
 /// What a `log` logs, in this ledger version: see [`logged`].
-const LOGGED: Option<fn(&Pushed) -> Log> = Some(logged);
+const LOGGED: fn(&Pushed) -> Log = logged;
 
-// The same file is the body of `v8` and `v9`, on purpose: see its header.
-#[allow(clippy::duplicate_mod)]
 #[path = "read.rs"]
 mod read;
 

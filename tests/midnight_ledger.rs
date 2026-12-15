@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::midnight::preprod_transaction;
+use common::midnight::{preprod_transaction, system_transaction_bytes};
 use oura::midnight::ledger::{
     self, ActionKind, ContractEvent, ContractEvents, DustActions, EventType, Kind, Part, ReadError,
 };
@@ -137,7 +137,50 @@ fn a_transaction_larger_than_the_limit_is_refused_before_it_is_read() {
     let mut huge = preprod_transaction();
     huge.resize(ledger::MAX_TRANSACTION_SIZE + 1, 0);
 
-    let error = ledger::read(&huge).err().expect("it was read");
+    let error = ledger::read(&huge).expect_err("it was read");
 
     assert!(matches!(error, ReadError::TooLarge { .. }), "{error:?}");
+}
+
+#[test]
+fn a_constructed_system_transaction_reads_its_operation() {
+    let bytes = system_transaction_bytes();
+
+    let tx = ledger::read_system(&bytes).unwrap();
+
+    assert_eq!(tx.ledger_version, 9);
+    assert_eq!(tx.variant, "unlock_to_treasury");
+}
+
+#[test]
+fn a_system_transaction_larger_than_the_limit_is_refused_before_it_is_read() {
+    let mut huge = system_transaction_bytes();
+    huge.resize(ledger::MAX_TRANSACTION_SIZE + 1, 0);
+
+    let error = ledger::read_system(&huge).expect_err("it was read");
+
+    assert!(matches!(error, ReadError::TooLarge { .. }), "{error:?}");
+}
+
+#[test]
+fn a_ledger_8_transaction_is_refused_as_an_unsupported_version() {
+    let mut bytes = b"midnight:transaction[v9](signature[v1],proof,pedersen-schnorr[v1]):".to_vec();
+    bytes.extend([1, 2, 3]);
+
+    let error = ledger::read(&bytes).expect_err("it was read");
+
+    assert!(
+        matches!(&error, ReadError::UnsupportedVersion(tag) if tag == "transaction[v9](signature[v1],proof,pedersen-schnorr[v1])"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn an_unknown_system_transaction_version_is_refused_as_unsupported() {
+    let error = ledger::read_system(b"midnight:system-transaction[v0]:").expect_err("it was read");
+
+    assert!(
+        matches!(&error, ReadError::UnsupportedVersion(tag) if tag == "system-transaction[v0]"),
+        "{error:?}"
+    );
 }

@@ -3,8 +3,9 @@
 //! The source sends a raw block and the runtime metadata that reads it. The
 //! `MidnightParseBlock` filter turns the pair into a parsed block: the header
 //! fields, the call each extrinsic makes, and the runtime events the block
-//! recorded. Transactions and contract events arrive with the filters that
-//! make them.
+//! recorded. `MidnightSplitBlock` and `MidnightParseTransaction` make the raw
+//! and parsed transaction records; contract-event records arrive with a later
+//! layer.
 
 use std::sync::Arc;
 
@@ -175,8 +176,9 @@ pub struct Transaction {
     pub block_time: Option<u64>,
     /// What the transaction does, or why it could not be read. A transaction
     /// that cannot be read comes with its bytes and why, so that it does not
-    /// stop the pipeline. It is shared with the transaction's
-    /// [`ContractEvent`] records, which read their call from it.
+    /// stop the pipeline. Its contract events are read as the foundation for a
+    /// later layer's [`ledger::ContractEvent`] records; this layer emits only
+    /// the transaction record.
     pub details: Result<Arc<ledger::Transaction>, String>,
     /// The transaction as its block holds it.
     pub bytes: Vec<u8>,
@@ -468,11 +470,10 @@ fn dust_actions_json(dust: &ledger::DustActions) -> JsonValue {
 }
 
 /// How many contract events a transaction has: `null` when they were not
-/// read for what they would cost, and 0 for a Ledger 8 transaction.
+/// read for what they would cost.
 fn contract_event_count(events: &ledger::ContractEvents) -> JsonValue {
     match events {
         ledger::ContractEvents::Read(events) => events.len().into(),
-        ledger::ContractEvents::Untyped => 0.into(),
         ledger::ContractEvents::Refused(_) => JsonValue::Null,
     }
 }
@@ -780,5 +781,272 @@ mod tests {
 
         assert_eq!(json["events"], JsonValue::Null);
         assert_eq!(json["events_error"], "events unreadable");
+    }
+
+    fn ledger_details() -> ledger::Transaction {
+        ledger::Transaction {
+            hash: [0x42; 32],
+            ledger_version: 9,
+            kind: ledger::Kind::Standard,
+            ttl: Some(1_794_422_618),
+            contract_actions: vec![ledger::ContractAction {
+                segment: 1,
+                parts: vec![ledger::Part::Guaranteed],
+                kind: ledger::ActionKind::Call,
+                contract: [0x33; 32],
+                entry_point: Some("transfer".into()),
+                unreadable_logs: Some(0),
+            }],
+            unshielded_inputs: vec![ledger::UnshieldedInput {
+                segment: 1,
+                part: ledger::Part::Guaranteed,
+                owner: [1; 32],
+                token_type: [2; 32],
+                value: 10,
+                intent_hash: [3; 32],
+                output_no: 4,
+            }],
+            unshielded_outputs: vec![ledger::UnshieldedOutput {
+                segment: 1,
+                part: ledger::Part::Guaranteed,
+                owner: [1; 32],
+                token_type: [2; 32],
+                value: 10,
+            }],
+            shielded_offers: vec![ledger::ShieldedOffer {
+                segment: 0,
+                part: ledger::Part::Guaranteed,
+                inputs: 1,
+                outputs: 2,
+                transients: 3,
+            }],
+            dust_actions: ledger::DustActions {
+                spends: 1,
+                fee_offered_by_spends: 5,
+                registrations: 0,
+                fee_allowed_from_registrations: 0,
+            },
+            contract_events: ledger::ContractEvents::Read(vec![]),
+        }
+    }
+
+    fn settled_outcome(status: Status, reported_hash: Option<[u8; 32]>) -> Outcome {
+        Outcome {
+            status,
+            reported_hash,
+            contract_actions: vec![Some(true)],
+            unshielded_inputs: vec![Some(true)],
+            unshielded_outputs: vec![Some(true)],
+            shielded_offers: vec![Some(true)],
+            contract_events: vec![],
+        }
+    }
+
+    fn transaction(details: Result<ledger::Transaction, String>, outcome: Outcome) -> Record {
+        Record::Transaction(Transaction {
+            extrinsic: 3,
+            block_time: Some(1_794_420_840_000),
+            details: details.map(Arc::new),
+            bytes: vec![0xab],
+            outcome,
+        })
+    }
+
+    #[test]
+    fn a_transaction_json_has_its_details_and_status() {
+        let hash = [0x42; 32];
+        let record = transaction(
+            Ok(ledger_details()),
+            settled_outcome(Status::Applied, Some(hash)),
+        );
+
+        assert_eq!(
+            JsonValue::from(record),
+            json!({
+                "extrinsic": 3,
+                "block_time": 1_794_420_840_000u64,
+                "status": "applied",
+                "reported_hash": hex::encode(hash),
+                "hash": hex::encode(hash),
+                "ledger_version": 9,
+                "kind": "standard",
+                "ttl": 1_794_422_618,
+                "contract_actions": [{
+                    "segment": 1,
+                    "parts": ["guaranteed"],
+                    "kind": "call",
+                    "contract": hex::encode([0x33; 32]),
+                    "entry_point": "transfer",
+                    "unreadable_log_count": 0,
+                    "applied": true,
+                }],
+                "contract_event_count": 0,
+                "unreadable_log_count": 0,
+                "unshielded_inputs": [{
+                    "segment": 1,
+                    "part": "guaranteed",
+                    "owner": hex::encode([1; 32]),
+                    "token_type": hex::encode([2; 32]),
+                    "value": "10",
+                    "intent_hash": hex::encode([3; 32]),
+                    "output_no": 4,
+                    "applied": true,
+                }],
+                "unshielded_outputs": [{
+                    "segment": 1,
+                    "part": "guaranteed",
+                    "owner": hex::encode([1; 32]),
+                    "token_type": hex::encode([2; 32]),
+                    "value": "10",
+                    "applied": true,
+                }],
+                "shielded_offers": [{
+                    "segment": 0,
+                    "part": "guaranteed",
+                    "inputs": 1,
+                    "outputs": 2,
+                    "transients": 3,
+                    "applied": true,
+                }],
+                "dust_actions": {
+                    "spends": 1,
+                    "fee_offered_by_spends": "5",
+                    "registrations": 0,
+                    "fee_allowed_from_registrations": "0",
+                },
+                "claim": JsonValue::Null,
+                "hex": "ab",
+            })
+        );
+    }
+
+    #[test]
+    fn a_transaction_json_says_why_its_status_is_unknown_and_a_failed_one_does_not() {
+        let unknown = JsonValue::from(transaction(
+            Ok(ledger_details()),
+            settled_outcome(Status::Unknown("the events are missing".into()), None),
+        ));
+        assert_eq!(unknown["status"], "unknown");
+        assert_eq!(unknown["status_error"], "the events are missing");
+        assert_eq!(unknown["reported_hash"], JsonValue::Null);
+
+        let failed = JsonValue::from(transaction(
+            Ok(ledger_details()),
+            settled_outcome(Status::Failed, Some([0x42; 32])),
+        ));
+        assert_eq!(failed["status"], "failed");
+        assert!(failed.get("status_error").is_none());
+        assert_eq!(failed["reported_hash"], hex::encode([0x42; 32]));
+    }
+
+    #[test]
+    fn a_transaction_json_says_why_its_contract_events_were_refused() {
+        let mut details = ledger_details();
+        details.contract_events =
+            ledger::ContractEvents::Refused("its transcripts are too long".into());
+        details.contract_actions[0].unreadable_logs = None;
+
+        let json = JsonValue::from(transaction(
+            Ok(details),
+            settled_outcome(Status::Applied, None),
+        ));
+
+        assert_eq!(json["contract_event_count"], JsonValue::Null);
+        assert_eq!(json["unreadable_log_count"], JsonValue::Null);
+        assert_eq!(
+            json["contract_actions"][0]["unreadable_log_count"],
+            JsonValue::Null
+        );
+        assert_eq!(
+            json["contract_events_error"],
+            "its transcripts are too long"
+        );
+        assert!(json.get("error").is_none());
+    }
+
+    #[test]
+    fn an_unreadable_transaction_json_has_null_details_and_says_why() {
+        let json = JsonValue::from(transaction(
+            Err("the transaction is malformed: cut short".into()),
+            settled_outcome(Status::Unknown("its events do not settle it".into()), None),
+        ));
+
+        assert_eq!(json["error"], "the transaction is malformed: cut short");
+        assert_eq!(json["status_error"], "its events do not settle it");
+        for field in [
+            "hash",
+            "ledger_version",
+            "kind",
+            "ttl",
+            "contract_actions",
+            "contract_event_count",
+            "unreadable_log_count",
+            "unshielded_inputs",
+            "unshielded_outputs",
+            "shielded_offers",
+            "dust_actions",
+            "claim",
+        ] {
+            assert_eq!(json[field], JsonValue::Null, "{field}");
+        }
+    }
+
+    #[test]
+    fn a_system_transaction_json_has_its_operation_and_status() {
+        let hash = [0x42; 32];
+        let record = Record::SystemTransaction(SystemTransaction {
+            extrinsic: 3,
+            block_time: Some(1_794_420_840_000),
+            details: Ok(Arc::new(ledger::SystemTransaction {
+                ledger_version: 9,
+                variant: "unlock_to_treasury".into(),
+            })),
+            bytes: vec![0xab],
+            outcome: settled_outcome(Status::Applied, Some(hash)),
+        });
+
+        assert_eq!(
+            JsonValue::from(record),
+            json!({
+                "extrinsic": 3,
+                "kind": "system",
+                "block_time": 1_794_420_840_000u64,
+                "status": "applied",
+                "reported_hash": hex::encode(hash),
+                "ledger_version": 9,
+                "variant": "unlock_to_treasury",
+                "hex": "ab",
+            })
+        );
+    }
+
+    #[test]
+    fn an_unreadable_system_transaction_json_has_null_details_and_says_why() {
+        let record = Record::SystemTransaction(SystemTransaction {
+            extrinsic: 1,
+            block_time: None,
+            details: Err("the transaction is malformed: cut short".into()),
+            bytes: vec![0xcd],
+            outcome: settled_outcome(
+                Status::Unknown("its extrinsic has no System.ExtrinsicSuccess".into()),
+                None,
+            ),
+        });
+
+        assert_eq!(
+            JsonValue::from(record),
+            json!({
+                "extrinsic": 1,
+                "kind": "system",
+                "block_time": JsonValue::Null,
+                "status": "unknown",
+                "status_error": "its extrinsic has no System.ExtrinsicSuccess",
+                "reported_hash": JsonValue::Null,
+                "ledger_version": JsonValue::Null,
+                "variant": JsonValue::Null,
+                "error": "the transaction is malformed: cut short",
+                "hex": "cd",
+            })
+        );
     }
 }

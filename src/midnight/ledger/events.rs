@@ -24,6 +24,10 @@
 //! layout of each type's data, so the data is given as it is. The one thing
 //! read from it is the name of a [`EventType::Misc`] event of version 1: see
 //! [`ContractEvent::name`].
+//!
+//! Reading these events is the foundation for the next layer's contract-event
+//! records; this layer keeps them on the transaction record without emitting
+//! records of their own yet.
 
 use super::Part;
 

@@ -63,8 +63,6 @@ fn key() -> SignatureVerifyingKey {
     SignatureVerifyingKey::Schnorr(SigningKey::from_bytes(&[1; 32]).unwrap().verifying_key())
 }
 
-// The same file is the body of `v8` and `v9`, on purpose: see its header.
-#[allow(clippy::duplicate_mod)]
 #[path = "shared.rs"]
 mod shared;
 
