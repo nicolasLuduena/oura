@@ -3,9 +3,11 @@
 //! The source sends a raw block and the runtime metadata that reads it. The
 //! `MidnightParseBlock` filter turns the pair into a parsed block: the header
 //! fields, the call each extrinsic makes, and the runtime events the block
-//! recorded. `MidnightSplitBlock` and `MidnightParseTransaction` make the raw
-//! and parsed transaction records; contract-event records arrive with a later
-//! layer.
+//! recorded. `MidnightSplitBlock` splits parsed blocks into raw transaction
+//! and unreadable-transaction records. `MidnightParseTransaction` reads each
+//! raw transaction into a transaction record and emits a contract-event record
+//! for each event its contract calls log, after the transaction on apply and
+//! last first before it on undo.
 
 use std::sync::Arc;
 
@@ -176,9 +178,9 @@ pub struct Transaction {
     pub block_time: Option<u64>,
     /// What the transaction does, or why it could not be read. A transaction
     /// that cannot be read comes with its bytes and why, so that it does not
-    /// stop the pipeline. Its contract events are read as the foundation for a
-    /// later layer's [`ledger::ContractEvent`] records; this layer emits only
-    /// the transaction record.
+    /// stop the pipeline. Its contract events are emitted by
+    /// `MidnightParseTransaction` as [`ContractEvent`] records after this
+    /// one; see [`Transaction::contract_events`].
     pub details: Result<Arc<ledger::Transaction>, String>,
     /// The transaction as its block holds it.
     pub bytes: Vec<u8>,
@@ -187,6 +189,88 @@ pub struct Transaction {
     /// [`outcome::settle`]. A transaction that came without its extrinsic's
     /// events has the status [`Status::Unknown`] and nothing marked.
     pub outcome: Outcome,
+}
+
+impl Transaction {
+    /// A record for each event the transaction's contract calls log, in
+    /// order, each with whether it happened, as the transaction's outcome
+    /// says. A transaction that could not be read has none, and neither has
+    /// one whose events were not read. Each record shares the transaction's
+    /// details, so it copies none of them.
+    pub fn contract_events(&self) -> Vec<ContractEvent> {
+        let Ok(details) = &self.details else {
+            return vec![];
+        };
+
+        (0..details.contract_events.events().len())
+            .map(|index| ContractEvent {
+                extrinsic: self.extrinsic,
+                block_time: self.block_time,
+                transaction: details.clone(),
+                index,
+                applied: self.outcome.contract_events.get(index).copied().flatten(),
+            })
+            .collect()
+    }
+}
+
+/// An event a contract call of a Midnight transaction logged, read off the
+/// call's transcript: see [`ledger::ContractEvent`]. The event's point is
+/// the point of its block.
+///
+/// It is made from its transaction, by [`Transaction::contract_events`], and
+/// shares it: the contract, entry point and segment of the call that logged
+/// it are read from the transaction's contract action, not copied. The
+/// `MidnightParseTransaction` filter emits one record per event after the
+/// transaction record on apply, and before it in reverse event order on undo.
+/// Its JSON carries `extrinsic`, `block_time`, `transaction_hash`, `index`,
+/// `contract_action`, `segment`, `part`, `contract`, `entry_point`,
+/// `event_type`, `version`, `name`, `data` in hex, and `applied` (whether the
+/// part that logged it took effect, or `null` when not settled).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContractEvent {
+    /// The `index` of the extrinsic of the block that carries the
+    /// transaction.
+    pub extrinsic: u32,
+    /// When the block was made, as [`RawTransaction::block_time`] says.
+    pub block_time: Option<u64>,
+    transaction: Arc<ledger::Transaction>,
+    index: usize,
+    applied: Option<bool>,
+}
+
+impl ContractEvent {
+    /// The transaction whose call logged the event.
+    pub fn transaction(&self) -> &ledger::Transaction {
+        &self.transaction
+    }
+
+    /// The event's place among the transaction's contract events, from 0.
+    pub fn index(&self) -> usize {
+        self.index
+    }
+
+    /// Whether the event happened: whether the part of its call that logged
+    /// it took effect, or `None` when the runtime events do not settle it.
+    /// See [`Outcome::contract_events`].
+    pub fn applied(&self) -> Option<bool> {
+        self.applied
+    }
+
+    /// The event.
+    pub fn event(&self) -> &ledger::ContractEvent {
+        // Made by `Transaction::contract_events`, from the events of the
+        // transaction it shares, which does not change.
+        &self.transaction.contract_events.events()[self.index]
+    }
+
+    /// The call that logged the event, or `None` when the transaction has
+    /// no contract action at the event's `action`, which only a transaction
+    /// built by hand can lack.
+    pub fn action(&self) -> Option<&ledger::ContractAction> {
+        let position = usize::try_from(self.event().action).ok()?;
+        self.transaction.contract_actions.get(position)
+    }
 }
 
 /// A Midnight system transaction read with the Midnight ledger: which
@@ -220,6 +304,38 @@ pub enum Record {
     UnreadableTransaction(UnreadableTransaction),
     Transaction(Transaction),
     SystemTransaction(SystemTransaction),
+    ContractEvent(ContractEvent),
+}
+
+/// An event's contract, entry point and segment are its call's. `name` is
+/// the name a `misc` event gives itself, or `null`; `data` is the event's
+/// data in hex, as the ledger keeps it. `applied` is whether it happened, or
+/// `null` when the runtime events do not settle it. `index` is its place
+/// among the transaction's contract events, and `contract_action` is the
+/// position of the call that logged it among the transaction's contract
+/// actions.
+impl From<ContractEvent> for JsonValue {
+    fn from(record: ContractEvent) -> Self {
+        let event = record.event();
+        let action = record.action();
+
+        json!({
+            "extrinsic": record.extrinsic,
+            "block_time": record.block_time,
+            "transaction_hash": hex::encode(record.transaction().hash),
+            "index": record.index(),
+            "contract_action": event.action,
+            "segment": action.map(|action| action.segment),
+            "part": part_name(event.part),
+            "contract": action.map(|action| hex::encode(action.contract)),
+            "entry_point": action.and_then(|action| action.entry_point.as_deref()),
+            "event_type": event.event_type.name(),
+            "version": event.version,
+            "name": event.name(),
+            "data": hex::encode(&event.data),
+            "applied": record.applied(),
+        })
+    }
 }
 
 impl From<Record> for JsonValue {
@@ -237,6 +353,7 @@ impl From<Record> for JsonValue {
             Record::ParsedBlock(x) => x.into(),
             Record::Transaction(x) => x.into(),
             Record::SystemTransaction(x) => x.into(),
+            Record::ContractEvent(x) => x.into(),
             Record::RawTransaction(x) => with_events(
                 json!({
                     "extrinsic": x.extrinsic,

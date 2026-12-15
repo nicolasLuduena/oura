@@ -18,16 +18,20 @@
 //! value that is an array of a version, an event type and data is that
 //! event, any other value is an event of type [`EventType::Misc`] and
 //! version 0 whose data is the whole value, and the VM logs no event whose
-//! data takes more than 1 KiB. So an event's data is short.
+//! data takes more than 1 KiB. So an event's data is short. Ledger 8 keeps
+//! its logs as untyped values without an event type, so its reader gives no
+//! events and no count of logs.
 //!
 //! The ledger defines how event types are numbered, and nothing about the
 //! layout of each type's data, so the data is given as it is. The one thing
 //! read from it is the name of a [`EventType::Misc`] event of version 1: see
 //! [`ContractEvent::name`].
 //!
-//! Reading these events is the foundation for the next layer's contract-event
-//! records; this layer keeps them on the transaction record without emitting
-//! records of their own yet.
+//! The `MidnightParseTransaction` filter emits a contract-event record for
+//! each of these events after its transaction record; on an undo the records
+//! come back last first, each event before its transaction. The reader caps
+//! how many events a transaction may emit and how large their serialized
+//! records may be; a transaction past either cap is malformed.
 
 use super::Part;
 

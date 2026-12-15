@@ -47,7 +47,7 @@ use crate::common::midnight::runtime_events::{
 
 use super::{
     key, real_bytes, Signature, CALLS, DUST_SEGMENT, ENTRY_POINT, LEDGER_VERSION, LOGS_OF_NONE,
-    REAL_FEE, REAL_ITEMS, SEGMENT,
+    REAL_FEE, REAL_ITEMS, SEGMENT, SLOW,
 };
 
 pub type Full = LedgerTransaction<Signature, ProofMarker, PureGeneratorPedersen, DefaultDB>;
@@ -870,5 +870,5 @@ fn many_deployments_that_share_one_large_state_are_refused_quickly() {
     let (read, took) = timed_read(&bytes);
 
     assert!(refused(&read, "to hash"), "{:?}", read.map(|_| ()));
-    assert!(took < Duration::from_secs(10), "took {took:?}");
+    assert!(took < SLOW, "took {took:?}");
 }

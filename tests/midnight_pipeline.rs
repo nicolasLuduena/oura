@@ -631,9 +631,27 @@ flush_interval = 1
     let fork_3379902 = hash_bytes(&fork[0]);
     let fork_3379903 = hash_bytes(&fork[1]);
     let wanted = vec![
-        json!({ "event": "apply", "height": 3379901, "hash": hash_bytes(&block(3379901)) }),
-        json!({ "event": "apply", "height": 3379902, "hash": fork_3379902 }),
-        json!({ "event": "apply", "height": 3379903, "hash": fork_3379903 }),
+        json!({
+            "event": "apply",
+            "point_slot": 3379901,
+            "point_hash": hash_bytes(&block(3379901)),
+            "height": 3379901,
+            "hash": hash_bytes(&block(3379901)),
+        }),
+        json!({
+            "event": "apply",
+            "point_slot": 3379902,
+            "point_hash": fork_3379902,
+            "height": 3379902,
+            "hash": fork_3379902,
+        }),
+        json!({
+            "event": "apply",
+            "point_slot": 3379903,
+            "point_hash": fork_3379903,
+            "height": 3379903,
+            "hash": fork_3379903,
+        }),
     ];
 
     // Wait for the last block the buffer releases. With min_depth = 2 the
@@ -671,8 +689,14 @@ flush_interval = 1
     let got: Vec<Value> = lines
         .iter()
         .map(|line| {
+            assert_eq!(
+                line["event"], "apply",
+                "the sink wrote a non-apply event: {line:?}"
+            );
             json!({
                 "event": line["event"],
+                "point_slot": line["point"]["slot"],
+                "point_hash": line["point"]["hash"],
                 "height": line["record"]["header"]["height"],
                 "hash": line["record"]["header"]["hash"],
             })
