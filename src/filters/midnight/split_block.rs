@@ -6,28 +6,40 @@
 //! argument of a `MidnightSystem.send_mn_system_transaction` extrinsic. The
 //! filter sends each one as it is, without reading it, at its block's point,
 //! in block order, in place of the block, and says which kind it is. An
-//! `undo` of a block undoes its transactions in the same order, as Cardano's
-//! split does. Records of other kinds, raw blocks among them, and resets pass
-//! through untouched.
+//! `undo` of a block undoes its transactions in the same block order, as
+//! Cardano's split does. Records of other kinds, raw blocks among them, and
+//! resets pass through untouched. A block with no Midnight transaction emits
+//! nothing, as Cardano's split does for a block with no transaction.
 //!
 //! Each transaction carries the runtime events of its extrinsic, in block
 //! order, as the parsed block has them, so that `ParseTransaction` can say
 //! how the chain applied it. A block whose events could not be read gives
 //! each transaction the reason instead, never an empty list. Each event names
 //! one extrinsic, so the transactions of a block carry no more events than
-//! the block.
+//! the block. An extrinsic with no events carries an empty list.
+//!
+//! Each transaction also carries `block_time`: the value of the block's first
+//! readable `Timestamp.set` extrinsic, in milliseconds since the Unix epoch.
+//! Keeping it here is deliberate: later layers would otherwise need the
+//! parsed block to recover when the block was made. The first readable
+//! `Timestamp.set` in block order wins; later ones are ignored. The value is
+//! written as a JSON number, so readers such as JavaScript's may round values
+//! past 2^53 milliseconds; it stays a `u64` as the chain gives it.
 //!
 //! An extrinsic `ParseBlock` could not read may be a Midnight transaction or
-//! anything else: nothing in it can be trusted to tell. The filter sends
-//! nothing for it and logs a warning, as it does for a transaction call whose
-//! argument is not bytes.
+//! anything else: nothing in it can be trusted to tell. The filter sends an
+//! unreadable transaction record for it instead of dropping it, and logs a
+//! warning. A transaction call whose argument is not hex-encoded bytes gets
+//! the same failure record, with the kind that could be read.
 
 use gasket::framework::*;
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
 use tracing::warn;
 
-use crate::framework::midnight::{Block, ExtrinsicEvents, Phase, RawTransaction, TransactionKind};
+use crate::framework::midnight::{
+    Block, ExtrinsicEvents, Phase, RawTransaction, TransactionKind, UnreadableTransaction,
+};
 use crate::framework::*;
 use crate::midnight::MIDNIGHT_PALLET;
 
@@ -47,20 +59,21 @@ const TIMESTAMP_PALLET: &str = "Timestamp";
 const TIMESTAMP_CALL: &str = "set";
 const TIMESTAMP_ARGUMENT: &str = "now";
 
-/// When `block` was made, in milliseconds since the Unix epoch, from its
-/// `Timestamp.set` extrinsic, or `None` when the block has no such extrinsic
-/// that can be read.
+/// When `block` was made, in milliseconds since the Unix epoch, from the
+/// first readable `Timestamp.set` extrinsic, or `None` when the block has no
+/// such extrinsic.
 ///
-/// The argument is a `u64`, and `ParseBlock` writes every integer of 64 bits
-/// as decimal text, so only text is read. Anything else, a JSON number
-/// included, is not the value this filter knows, and gives `None`.
+/// The first readable `Timestamp.set` in block order wins; later ones are
+/// ignored. The argument is a `u64`, and `ParseBlock` writes every integer of
+/// 64 bits as decimal text, so only text is read. Anything else, a JSON
+/// number included, is not the value this filter knows, and gives `None`.
 fn block_time(block: &Block) -> Option<u64> {
     block
         .extrinsics
         .iter()
         .filter_map(|extrinsic| extrinsic.call.as_ref().ok())
-        .find(|call| call.is(TIMESTAMP_PALLET, TIMESTAMP_CALL))
-        .and_then(|call| call.args.get(TIMESTAMP_ARGUMENT)?.as_str()?.parse().ok())
+        .filter(|call| call.is(TIMESTAMP_PALLET, TIMESTAMP_CALL))
+        .find_map(|call| call.args.get(TIMESTAMP_ARGUMENT)?.as_str()?.parse().ok())
 }
 
 /// The runtime events of the extrinsic at `index` of `block`: those whose
@@ -82,28 +95,37 @@ fn extrinsic_events(block: &Block, index: u32) -> ExtrinsicEvents {
 }
 
 /// The Midnight transactions of `block`, at `point`, in block order, each
-/// with the runtime events of its extrinsic.
-fn transactions(point: &Point, block: &Block) -> Vec<RawTransaction> {
+/// with the runtime events of its extrinsic. An extrinsic that could not be
+/// read, or whose transaction argument is not bytes, becomes an unreadable
+/// transaction record instead of being dropped.
+fn transactions(point: &Point, block: &Block) -> Vec<midnight::Record> {
     let block_time = block_time(block);
 
     block
         .extrinsics
         .iter()
         .filter_map(|extrinsic| {
-            let warn = |what: &str| {
-                warn!(
-                    height = point.index(),
-                    hash = hex::encode(point.id()),
-                    index = extrinsic.index,
-                    "{what}, so no Midnight transaction is sent for it"
-                )
+            let unreadable = |kind: Option<TransactionKind>, error: String| {
+                midnight::Record::UnreadableTransaction(UnreadableTransaction {
+                    extrinsic: extrinsic.index,
+                    kind,
+                    block_time,
+                    error,
+                    events: extrinsic_events(block, extrinsic.index),
+                })
             };
 
             let call = match &extrinsic.call {
                 Ok(call) => call,
-                Err(_) => {
-                    warn("an extrinsic of a Midnight block could not be read");
-                    return None;
+                Err(error) => {
+                    let error = format!("the extrinsic's call could not be read: {error}");
+                    warn!(
+                        height = point.index(),
+                        hash = hex::encode(point.id()),
+                        index = extrinsic.index,
+                        "{error}; sending an unreadable transaction record for it"
+                    );
+                    return Some(unreadable(None, error));
                 }
             };
 
@@ -133,19 +155,26 @@ fn transactions(point: &Point, block: &Block) -> Vec<RawTransaction> {
                 .and_then(|text| hex::decode(text).ok());
 
             let Some(bytes) = bytes else {
-                warn(&format!(
-                    "the {argument} argument of a {pallet}.{call_name} extrinsic is not bytes"
-                ));
-                return None;
+                let error = format!(
+                    "the {argument} argument of a {pallet}.{call_name} extrinsic is not \
+                     hex-encoded bytes"
+                );
+                warn!(
+                    height = point.index(),
+                    hash = hex::encode(point.id()),
+                    index = extrinsic.index,
+                    "{error}; sending an unreadable transaction record for it"
+                );
+                return Some(unreadable(Some(kind), error));
             };
 
-            Some(RawTransaction {
+            Some(midnight::Record::RawTransaction(RawTransaction {
                 extrinsic: extrinsic.index,
                 kind,
                 block_time,
                 bytes,
                 events: extrinsic_events(block, extrinsic.index),
-            })
+            }))
         })
         .collect()
 }
@@ -157,7 +186,7 @@ fn split(event: ChainEvent) -> Vec<ChainEvent> {
         Ok::<_, std::convert::Infallible>(match record {
             Record::Midnight(midnight::Record::ParsedBlock(block)) => transactions(point, &block)
                 .into_iter()
-                .map(|tx| midnight::Record::RawTransaction(tx).into())
+                .map(Record::from)
                 .collect(),
             other => vec![other],
         })
@@ -190,6 +219,9 @@ impl From<&Stage> for Worker {
 }
 
 gasket::impl_splitter!(|_worker: Worker, stage: Stage, unit: ChainEvent| => {
+    // Splitting clones the unit as Cardano's `split_block` does: Gasket hands
+    // the stage ownership of each unit, and a split emits a new `Vec` of
+    // events for each one.
     let output = split(unit.clone());
 
     stage.ops_count.inc(1);
@@ -257,8 +289,22 @@ mod tests {
         Point::Specific(7, vec![1; 32])
     }
 
+    fn raw(record: &midnight::Record) -> &RawTransaction {
+        match record {
+            midnight::Record::RawTransaction(tx) => tx,
+            other => panic!("expected a raw transaction, got {other:?}"),
+        }
+    }
+
+    fn unreadable(record: &midnight::Record) -> &UnreadableTransaction {
+        match record {
+            midnight::Record::UnreadableTransaction(tx) => tx,
+            other => panic!("expected an unreadable transaction, got {other:?}"),
+        }
+    }
+
     #[test]
-    fn a_transaction_argument_that_is_not_bytes_gives_no_transaction() {
+    fn an_invalid_transaction_argument_gives_an_unreadable_transaction_record() {
         let block = block(vec![
             send(json!({ "midnight_tx": "not hex" })),
             send(json!({ "midnight_tx": 5 })),
@@ -268,15 +314,75 @@ mod tests {
 
         let found = transactions(&point(), &block);
 
+        assert_eq!(found.len(), 4);
+        for (index, record) in found[..3].iter().enumerate() {
+            assert_eq!(
+                unreadable(record),
+                &UnreadableTransaction {
+                    extrinsic: index as u32,
+                    kind: Some(TransactionKind::Regular),
+                    block_time: None,
+                    error: "the midnight_tx argument of a Midnight.send_mn_transaction extrinsic \
+                            is not hex-encoded bytes"
+                        .into(),
+                    events: ExtrinsicEvents::Read(vec![]),
+                }
+            );
+        }
+
         assert_eq!(
-            found,
-            [RawTransaction {
+            raw(&found[3]),
+            &RawTransaction {
                 extrinsic: 3,
                 kind: TransactionKind::Regular,
                 block_time: None,
                 bytes: vec![0xab, 0xcd],
                 events: ExtrinsicEvents::Read(vec![]),
-            }]
+            }
+        );
+    }
+
+    #[test]
+    fn an_invalid_system_transaction_argument_keeps_its_kind() {
+        let block = block(vec![send_system(
+            json!({ "midnight_system_tx": "not hex" }),
+        )]);
+
+        let found = transactions(&point(), &block);
+
+        assert_eq!(found.len(), 1);
+        let failure = unreadable(&found[0]);
+        assert_eq!(failure.kind, Some(TransactionKind::System));
+        assert!(
+            failure.error.contains("midnight_system_tx"),
+            "{}",
+            failure.error
+        );
+        assert!(
+            failure
+                .error
+                .contains("MidnightSystem.send_mn_system_transaction"),
+            "{}",
+            failure.error
+        );
+    }
+
+    #[test]
+    fn an_extrinsic_that_could_not_be_read_gives_an_unreadable_transaction_record() {
+        let block = block(vec![Err("cannot read it".into())]);
+
+        let found = transactions(&point(), &block);
+
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            unreadable(&found[0]),
+            &UnreadableTransaction {
+                extrinsic: 0,
+                kind: None,
+                block_time: None,
+                error: "the extrinsic's call could not be read: cannot read it".into(),
+                events: ExtrinsicEvents::Read(vec![]),
+            }
         );
     }
 
@@ -287,14 +393,14 @@ mod tests {
         let found = transactions(&point(), &block);
 
         assert_eq!(
-            found,
-            [RawTransaction {
+            raw(&found[0]),
+            &RawTransaction {
                 extrinsic: 0,
                 kind: TransactionKind::System,
                 block_time: None,
                 bytes: vec![0xab, 0xcd],
                 events: ExtrinsicEvents::Read(vec![]),
-            }]
+            }
         );
     }
 
@@ -318,7 +424,33 @@ mod tests {
 
         let found = transactions(&point(), &block);
 
-        assert_eq!(found[0].block_time, Some(1794420840000));
+        assert_eq!(raw(&found[0]).block_time, Some(1794420840000));
+    }
+
+    #[test]
+    fn the_first_readable_timestamp_wins_and_later_ones_are_ignored() {
+        let block = block(vec![
+            call("Timestamp", "set", json!({ "now": "1794420840000" })),
+            call("Timestamp", "set", json!({ "now": "1794420900000" })),
+            send(json!({ "midnight_tx": "abcd" })),
+        ]);
+
+        let found = transactions(&point(), &block);
+
+        assert_eq!(raw(&found[0]).block_time, Some(1794420840000));
+    }
+
+    #[test]
+    fn a_later_timestamp_is_read_when_the_first_cannot_be() {
+        let block = block(vec![
+            call("Timestamp", "set", json!({ "now": "soon" })),
+            call("Timestamp", "set", json!({ "now": "1794420900000" })),
+            send(json!({ "midnight_tx": "abcd" })),
+        ]);
+
+        let found = transactions(&point(), &block);
+
+        assert_eq!(raw(&found[0]).block_time, Some(1794420900000));
     }
 
     #[test]
@@ -330,8 +462,16 @@ mod tests {
             call("Timestamp", "set", json!({ "now": 1794420840000u64 })),
         ] {
             let block = block(vec![timestamp, send(json!({ "midnight_tx": "abcd" }))]);
+            let found = transactions(&point(), &block);
+            let tx = found
+                .iter()
+                .find_map(|record| match record {
+                    midnight::Record::RawTransaction(tx) => Some(tx),
+                    _ => None,
+                })
+                .expect("the Midnight transaction was extracted");
 
-            assert_eq!(transactions(&point(), &block)[0].block_time, None);
+            assert_eq!(tx.block_time, None);
         }
     }
 
@@ -342,7 +482,7 @@ mod tests {
             send(json!({ "midnight_tx": "abcd" })),
         ]);
 
-        assert_eq!(transactions(&point(), &block)[0].block_time, None);
+        assert_eq!(raw(&transactions(&point(), &block)[0]).block_time, None);
     }
 
     fn runtime_event(phase: Phase, name: &str) -> Event {
@@ -357,10 +497,10 @@ mod tests {
 
     /// The names of the events attached to each transaction, with their
     /// index in the block.
-    fn attached(found: &[RawTransaction]) -> Vec<Vec<(usize, String)>> {
+    fn attached(found: &[midnight::Record]) -> Vec<Vec<(usize, String)>> {
         found
             .iter()
-            .map(|tx| match &tx.events {
+            .map(|record| match &raw(record).events {
                 ExtrinsicEvents::Read(events) => events
                     .iter()
                     .map(|(index, event)| (*index, event.name.clone()))
@@ -410,9 +550,9 @@ mod tests {
 
         let found = transactions(&point(), &block);
 
-        for tx in found {
+        for record in found {
             assert_eq!(
-                tx.events,
+                raw(&record).events,
                 ExtrinsicEvents::Unreadable("they are cut short".into())
             );
         }

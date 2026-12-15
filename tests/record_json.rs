@@ -144,7 +144,7 @@ mod midnight_records {
     #[tokio::test(flavor = "multi_thread")]
     async fn midnight_raw_transaction_json() {
         let events = vec![
-            metadata(PREPROD_VERSION),
+            ChainEvent::Apply(point(3379900), metadata(PREPROD_VERSION).into()),
             ChainEvent::Apply(point(3379902), raw_block(3379902, PREPROD_VERSION).into()),
         ];
 

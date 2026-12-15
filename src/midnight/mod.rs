@@ -17,9 +17,6 @@ mod metadata;
 /// transaction fared.
 pub const MIDNIGHT_PALLET: &str = "Midnight";
 
-/// Substrate's own pallet, as the runtime metadata names it: its events say
-/// whether each extrinsic went through.
-pub const SYSTEM_PALLET: &str = "System";
 mod network;
 mod rpc;
 mod trail;

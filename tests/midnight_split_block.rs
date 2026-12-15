@@ -10,7 +10,9 @@ use common::midnight::{
     PREPROD_VERSION,
 };
 use common::run_stage_on;
-use oura::framework::midnight::{ExtrinsicEvents, RawTransaction};
+use oura::framework::midnight::{
+    ExtrinsicEvents, RawTransaction, TransactionKind, UnreadableTransaction,
+};
 use oura::framework::*;
 use serde_json::{json, Value};
 
@@ -46,6 +48,13 @@ fn transaction(event: &ChainEvent) -> &RawTransaction {
     match event.record() {
         Some(Record::Midnight(midnight::Record::RawTransaction(tx))) => tx,
         other => panic!("expected a raw Midnight transaction, got {other:?}"),
+    }
+}
+
+fn unreadable_transaction(event: &ChainEvent) -> &UnreadableTransaction {
+    match event.record() {
+        Some(Record::Midnight(midnight::Record::UnreadableTransaction(tx))) => tx,
+        other => panic!("expected an unreadable Midnight transaction, got {other:?}"),
     }
 }
 
@@ -152,6 +161,8 @@ async fn a_real_block_without_midnight_transactions_gives_none() {
 
     let out = split(events, 1).await;
 
+    // Cardano's `split_block` also emits nothing for a block with no
+    // transaction: the block is not passed through as a placeholder.
     assert!(
         matches!(out.as_slice(), [ChainEvent::Reset(p)] if p == &point(3379901)),
         "{out:?}"
@@ -224,8 +235,9 @@ async fn an_undone_block_undoes_its_transactions_in_block_order() {
         })
         .collect();
 
-    // In block order, as an apply, and as Cardano's split does: the rule is
-    // the same on every chain.
+    // In block order, the same on undo as on apply, as Cardano's
+    // `split_block` and `ChainEvent::try_map_record_to_many` do: the records
+    // `split` returns are mapped in order, never reversed.
     assert_eq!(found, [3, 4, 6]);
 }
 
@@ -252,14 +264,66 @@ async fn resets_and_other_records_pass_through_untouched() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_extrinsic_that_could_not_be_read_gives_no_transaction() {
+async fn the_first_readable_timestamp_wins_when_a_block_has_two() {
+    let mut block = parsed_block(3379902).await;
+    let mut second = block.extrinsics[0].clone();
+    second.index = 4;
+    second.call.as_mut().unwrap().args["now"] = "1794420900000".into();
+    block.extrinsics.push(second);
+
+    let out = split(vec![applied(3379902, block)], 1).await;
+
+    // The block's own Timestamp.set extrinsic is 1794420840000 ms; the later
+    // one is ignored.
+    assert_eq!(transaction(&out[0]).block_time, Some(1794420840000));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_extrinsic_that_could_not_be_read_gives_an_unreadable_transaction_record() {
     let mut block = parsed_block(3379902).await;
     block.extrinsics[3].call = Err("cannot read it".into());
 
-    let mut events = vec![applied(3379902, block)];
-    events.push(ChainEvent::Reset(point(3379902)));
+    let out = split(vec![applied(3379902, block)], 1).await;
 
-    let out = split(events, 1).await;
+    assert_eq!(out.len(), 1, "{out:?}");
+    let failure = unreadable_transaction(&out[0]);
+    assert_eq!(failure.extrinsic, 3);
+    assert_eq!(failure.kind, None);
+    assert_eq!(failure.block_time, Some(1794420840000));
+    assert!(
+        failure.error.contains("cannot read it"),
+        "{}",
+        failure.error
+    );
+    assert!(matches!(&failure.events, ExtrinsicEvents::Read(events) if !events.is_empty()));
 
-    assert!(matches!(out.as_slice(), [ChainEvent::Reset(_)]), "{out:?}");
+    let json = Value::from(out[0].clone());
+    assert_eq!(json["record"]["extrinsic"], 3);
+    assert_eq!(json["record"]["kind"], Value::Null);
+    assert!(json["record"].get("error").is_some(), "{json}");
+    assert!(json["record"].get("hex").is_none(), "{json}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transaction_whose_argument_is_not_bytes_gives_an_unreadable_transaction_record() {
+    let mut block = parsed_block(3379902).await;
+    block.extrinsics[3].call.as_mut().unwrap().args["midnight_tx"] = json!("not hex");
+
+    let out = split(vec![applied(3379902, block)], 1).await;
+
+    assert_eq!(out.len(), 1, "{out:?}");
+    let failure = unreadable_transaction(&out[0]);
+    assert_eq!(failure.extrinsic, 3);
+    assert_eq!(failure.kind, Some(TransactionKind::Regular));
+    assert_eq!(failure.block_time, Some(1794420840000));
+    assert!(failure.error.contains("midnight_tx"), "{}", failure.error);
+    assert!(matches!(&failure.events, ExtrinsicEvents::Read(events) if !events.is_empty()));
+
+    let json = Value::from(out[0].clone());
+    assert_eq!(json["record"]["kind"], "regular");
+    assert!(json["record"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("midnight_tx"));
+    assert_eq!(json["record"]["events"][2]["event"], "TxApplied");
 }
