@@ -1,26 +1,36 @@
 //! Reads raw Midnight transactions with the Midnight ledger, into
-//! transaction records: what each transaction does, as its bytes say. Each
-//! transaction record is followed by a contract event record for each event
-//! its contract calls log, in order, at the same point.
+//! transaction records: what each transaction does, as its bytes say. A raw
+//! regular transaction becomes a `Transaction` record and a raw system
+//! transaction a `SystemTransaction` record. This layer emits only those
+//! transaction records; contract-event records and their event-first undo
+//! ordering arrive in a later layer. The transaction's details nevertheless
+//! carry the contract events read off its calls' transcripts (their count,
+//! unreadable logs and refusal reason) as the foundation for that layer.
 //!
 //! How the chain applied the transaction comes from the runtime events, as
 //! the node reports them, that `SplitBlock` attaches to it, settled by
-//! [`outcome::settle`]: the record's status, and whether each thing it does
-//! took effect. A raw transaction that came without them, or whose events do
-//! not settle it, is `unknown`, with why; the latter also logs a warning.
+//! [`outcome::settle`], or [`outcome::settle_system`] for a system
+//! transaction: the record's status, and whether each thing it does took
+//! effect. Events that do not settle the status leave it `unknown`, with why,
+//! and log a warning.
 //!
 //! A transaction's bytes say which ledger version they are in, so the filter
-//! needs nothing but the transaction. A transaction whose bytes cannot be
-//! read, of a ledger version Oura does not read among them, does not stop the
-//! pipeline: it goes on as a transaction record with its bytes and why, with
-//! no contract events, and a warning names it. Its hash cannot be computed
-//! then, but the one its extrinsic's status event reports still comes with
-//! it, as with every transaction. So does one whose events
-//! would cost too much to read, read without them. One this machine could
-//! not read just now goes through the retry policy instead. An `undo` of a raw
-//! transaction is an `undo` of each of its contract events, last first, then
-//! of its transaction, so that undoing reverses applying. Records of other
-//! kinds and resets pass through untouched.
+//! needs nothing but the transaction. Only Ledger 9 is read in this layer.
+//! A transaction whose bytes cannot be read, including one of a ledger
+//! version Oura does not read yet, does not stop the pipeline: it goes on as
+//! a transaction record with its bytes and why, and a warning names it. Its
+//! hash cannot be computed then, but the one its extrinsic's status event
+//! reports still comes with it, as with every transaction. So does one whose
+//! contract events would cost too much to read, read without them. One this
+//! machine could not read just now goes through the retry policy instead. A
+//! dismissible retry policy can drop the unit, so an `undo` can be dropped
+//! while its `apply` was sent.
+//!
+//! An `apply` or an `undo` of a raw transaction gives the transaction record
+//! in place of the raw transaction, at the same point. An `undo` keeps the
+//! same block order that `SplitBlock` gives, following its convention for
+//! splitting records. Unreadable transactions, records of other kinds and
+//! resets pass through untouched.
 
 use std::sync::Arc;
 
@@ -29,10 +39,37 @@ use serde::Deserialize;
 use tracing::warn;
 
 use crate::framework::midnight::{
-    ledger, outcome, ExtrinsicEvents, Outcome, RawTransaction, Status, SystemTransaction,
+    ledger, outcome, Event, ExtrinsicEvents, Outcome, RawTransaction, Status, SystemTransaction,
     Transaction, TransactionKind,
 };
 use crate::framework::*;
+
+/// What reading `read` gave for the transaction `raw` at `point`, named
+/// `what` in warnings: its details, or why its bytes cannot be read. A read
+/// this machine could not do just now fails the unit for a retry instead.
+fn read_details<T>(
+    point: &Point,
+    raw: &RawTransaction,
+    what: &str,
+    read: Result<T, ledger::ReadError>,
+) -> Result<Result<Arc<T>, String>, WorkerError> {
+    match read {
+        Ok(details) => Ok(Ok(Arc::new(details))),
+        Err(error @ ledger::ReadError::Unavailable(_)) => {
+            Err::<Result<Arc<T>, String>, ledger::ReadError>(error).or_retry()
+        }
+        Err(error) => {
+            warn!(
+                height = point.index(),
+                hash = hex::encode(point.id()),
+                extrinsic = raw.extrinsic,
+                %error,
+                "cannot read a Midnight {what}, sending it with the error"
+            );
+            Ok(Err(error.to_string()))
+        }
+    }
+}
 
 /// The transaction record of the raw transaction `raw`, at `point`, as
 /// `read` from its bytes says.
@@ -48,34 +85,20 @@ fn transaction_record(
     raw: RawTransaction,
     read: Result<ledger::Transaction, ledger::ReadError>,
 ) -> Result<Transaction, WorkerError> {
-    let details = match read {
-        Ok(details) => {
-            if let ledger::ContractEvents::Refused(why) = &details.contract_events {
-                warn!(
-                    height = point.index(),
-                    hash = hex::encode(point.id()),
-                    extrinsic = raw.extrinsic,
-                    why,
-                    "the contract events of a Midnight transaction are not read, sending it \
-                     without them"
-                );
-            }
-            Ok(Arc::new(details))
-        }
-        Err(error @ ledger::ReadError::Unavailable(_)) => {
-            return Err(error).or_retry();
-        }
-        Err(error) => {
+    let details = read_details(point, &raw, "transaction", read)?;
+
+    if let Ok(details) = &details {
+        if let ledger::ContractEvents::Refused(why) = &details.contract_events {
             warn!(
                 height = point.index(),
                 hash = hex::encode(point.id()),
                 extrinsic = raw.extrinsic,
-                %error,
-                "cannot read a Midnight transaction, sending it with the error"
+                why,
+                "the contract events of a Midnight transaction are not read, sending it \
+                 without them"
             );
-            Err(error.to_string())
         }
-    };
+    }
 
     let outcome = settled(point, &raw, details.as_deref().ok());
 
@@ -88,41 +111,42 @@ fn transaction_record(
     })
 }
 
-/// How the transaction `raw` fared, as the runtime events it carries say,
-/// with `details`, what its bytes say, when they could be read. Events that
-/// came with it and do not settle its status are logged, as they mean the
-/// chain did something Oura does not expect.
-fn settled(point: &Point, raw: &RawTransaction, details: Option<&ledger::Transaction>) -> Outcome {
-    let events: Vec<_> = match &raw.events {
-        ExtrinsicEvents::Read(events) => events.iter().map(|(_, event)| event).collect(),
-        ExtrinsicEvents::Unreadable(why) => {
-            let why = format!("the runtime events of its block could not be read: {why}");
-            return outcome::settle(details, Err(&why));
-        }
-        ExtrinsicEvents::Missing => {
-            return outcome::settle(
-                details,
-                Err(
-                    "no runtime events came with the transaction: it did not come from a \
-                     parsed block through SplitBlock",
-                ),
-            );
-        }
-    };
+/// The runtime events of `raw`'s extrinsic, or why there are none.
+fn extrinsic_events(raw: &RawTransaction) -> Result<Vec<&Event>, String> {
+    match &raw.events {
+        ExtrinsicEvents::Read(events) => Ok(events.iter().map(|(_, event)| event).collect()),
+        ExtrinsicEvents::Unreadable(why) => Err(format!(
+            "the runtime events of its block could not be read: {why}"
+        )),
+    }
+}
 
-    let outcome = outcome::settle(details, Ok(&events));
-
+/// Logs a warning when `outcome` is unknown, as that means the chain did
+/// something Oura does not expect or the events did not come with `raw`.
+fn warn_unknown(point: &Point, raw: &RawTransaction, what: &str, outcome: &Outcome) {
     if let Status::Unknown(why) = &outcome.status {
         warn!(
             height = point.index(),
             hash = hex::encode(point.id()),
             extrinsic = raw.extrinsic,
             why,
-            "the runtime events of a Midnight transaction do not say how it fared, sending it \
+            "the runtime events of a Midnight {what} do not say how it fared, sending it \
              with an unknown status"
         );
     }
+}
 
+/// How the transaction `raw` fared, as the runtime events it carries say,
+/// with `details`, what its bytes say, when they could be read. Events that
+/// came with it and do not settle its status are logged, as they mean the
+/// chain did something Oura does not expect.
+fn settled(point: &Point, raw: &RawTransaction, details: Option<&ledger::Transaction>) -> Outcome {
+    let outcome = match extrinsic_events(raw) {
+        Ok(events) => outcome::settle(details, Ok(&events)),
+        Err(why) => outcome::settle(details, Err(&why)),
+    };
+
+    warn_unknown(point, raw, "transaction", &outcome);
     outcome
 }
 
@@ -134,23 +158,7 @@ fn system_record(
     raw: RawTransaction,
     read: Result<ledger::SystemTransaction, ledger::ReadError>,
 ) -> Result<SystemTransaction, WorkerError> {
-    let details = match read {
-        Ok(details) => Ok(Arc::new(details)),
-        Err(error @ ledger::ReadError::Unavailable(_)) => {
-            return Err(error).or_retry();
-        }
-        Err(error) => {
-            warn!(
-                height = point.index(),
-                hash = hex::encode(point.id()),
-                extrinsic = raw.extrinsic,
-                %error,
-                "cannot read a Midnight system transaction, sending it with the error"
-            );
-            Err(error.to_string())
-        }
-    };
-
+    let details = read_details(point, &raw, "system transaction", read)?;
     let outcome = settled_system(point, &raw);
 
     Ok(SystemTransaction {
@@ -166,44 +174,21 @@ fn system_record(
 /// say. Events that do not settle its status are logged, as they mean the
 /// chain did something Oura does not expect.
 fn settled_system(point: &Point, raw: &RawTransaction) -> Outcome {
-    let events: Vec<_> = match &raw.events {
-        ExtrinsicEvents::Read(events) => events.iter().map(|(_, event)| event).collect(),
-        ExtrinsicEvents::Unreadable(why) => {
-            let why = format!("the runtime events of its block could not be read: {why}");
-            return outcome::settle_system(&raw.bytes, Err(&why));
-        }
-        ExtrinsicEvents::Missing => {
-            return outcome::settle_system(
-                &raw.bytes,
-                Err(
-                    "no runtime events came with the transaction: it did not come from a \
-                     parsed block through SplitBlock",
-                ),
-            );
-        }
+    let outcome = match extrinsic_events(raw) {
+        Ok(events) => outcome::settle_system(&raw.bytes, Ok(&events)),
+        Err(why) => outcome::settle_system(&raw.bytes, Err(&why)),
     };
 
-    let outcome = outcome::settle_system(&raw.bytes, Ok(&events));
-
-    if let Status::Unknown(why) = &outcome.status {
-        warn!(
-            height = point.index(),
-            hash = hex::encode(point.id()),
-            extrinsic = raw.extrinsic,
-            why,
-            "the runtime events of a Midnight system transaction do not say how it fared, \
-             sending it with an unknown status"
-        );
-    }
-
+    warn_unknown(point, raw, "system transaction", &outcome);
     outcome
 }
 
 /// What the filter sends for `event`: a raw transaction's record, in place of
-/// the raw transaction, or the event itself. A regular transaction also
-/// brings its contract events; a system transaction has none.
+/// the raw transaction, or the event itself. A regular transaction's details
+/// carry its contract events as foundation; this layer emits only the
+/// transaction record, and a system transaction has no contract events.
 fn parse(event: ChainEvent) -> Result<Vec<ChainEvent>, WorkerError> {
-    super::split_each(event, |point, record| match record {
+    super::split_each_in_order(event, |point, record| match record {
         Record::Midnight(midnight::Record::RawTransaction(raw)) => match raw.kind {
             TransactionKind::Regular => {
                 let read = ledger::read(&raw.bytes);
@@ -267,13 +252,13 @@ mod tests {
     use super::*;
     use ledger::ReadError;
 
-    fn raw() -> RawTransaction {
+    fn raw(kind: TransactionKind) -> RawTransaction {
         RawTransaction {
             extrinsic: 2,
-            kind: TransactionKind::Regular,
+            kind,
             block_time: Some(1000),
             bytes: vec![1, 2, 3],
-            events: ExtrinsicEvents::Missing,
+            events: ExtrinsicEvents::Read(vec![]),
         }
     }
 
@@ -285,7 +270,16 @@ mod tests {
     fn a_transaction_this_machine_could_not_read_just_now_fails_the_unit_for_a_retry() {
         let read = Err(ReadError::Unavailable("cannot start a thread".into()));
 
-        let sent = transaction_record(&point(), raw(), read);
+        let sent = transaction_record(&point(), raw(TransactionKind::Regular), read);
+
+        assert!(matches!(sent, Err(WorkerError::Retry)), "{sent:?}");
+    }
+
+    #[test]
+    fn a_system_transaction_this_machine_could_not_read_just_now_fails_the_unit_for_a_retry() {
+        let read = Err(ReadError::Unavailable("cannot start a thread".into()));
+
+        let sent = system_record(&point(), raw(TransactionKind::System), read);
 
         assert!(matches!(sent, Err(WorkerError::Retry)), "{sent:?}");
     }
@@ -294,12 +288,71 @@ mod tests {
     fn a_transaction_whose_bytes_cannot_be_read_goes_on_with_why() {
         let read = Err(ReadError::Malformed("it is cut short".into()));
 
-        let sent = transaction_record(&point(), raw(), read).unwrap();
+        let sent = transaction_record(&point(), raw(TransactionKind::Regular), read).unwrap();
 
         assert_eq!(
             sent.details,
             Err("the transaction is malformed: it is cut short".into())
         );
         assert_eq!((sent.extrinsic, sent.bytes), (2, vec![1, 2, 3]));
+    }
+
+    #[test]
+    fn a_system_transaction_whose_bytes_cannot_be_read_goes_on_with_why() {
+        let read = Err(ReadError::Malformed("it is cut short".into()));
+
+        let sent = system_record(&point(), raw(TransactionKind::System), read).unwrap();
+
+        assert_eq!(
+            sent.details,
+            Err("the transaction is malformed: it is cut short".into())
+        );
+        assert_eq!((sent.extrinsic, sent.bytes), (2, vec![1, 2, 3]));
+    }
+
+    #[test]
+    fn a_transaction_with_no_runtime_events_has_an_unknown_status() {
+        let sent = transaction_record(
+            &point(),
+            raw(TransactionKind::Regular),
+            Ok(ledger::Transaction {
+                hash: [1; 32],
+                ledger_version: 9,
+                kind: ledger::Kind::Standard,
+                ttl: None,
+                contract_actions: vec![],
+                unshielded_inputs: vec![],
+                unshielded_outputs: vec![],
+                shielded_offers: vec![],
+                dust_actions: ledger::DustActions::default(),
+                contract_events: ledger::ContractEvents::Read(vec![]),
+            }),
+        )
+        .unwrap();
+
+        assert!(
+            matches!(&sent.outcome.status, Status::Unknown(why) if why.contains("ExtrinsicSuccess")),
+            "{:?}",
+            sent.outcome.status
+        );
+    }
+
+    #[test]
+    fn a_system_transaction_with_no_runtime_events_has_an_unknown_status() {
+        let sent = system_record(
+            &point(),
+            raw(TransactionKind::System),
+            Ok(ledger::SystemTransaction {
+                ledger_version: 9,
+                variant: "unlock_to_treasury".into(),
+            }),
+        )
+        .unwrap();
+
+        assert!(
+            matches!(&sent.outcome.status, Status::Unknown(why) if why.contains("ExtrinsicSuccess")),
+            "{:?}",
+            sent.outcome.status
+        );
     }
 }

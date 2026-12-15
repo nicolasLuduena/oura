@@ -359,10 +359,17 @@ pub mod midnight {
         })
     }
 
-    /// The serialization tag of a Ledger 9 transaction, such as
-    /// [`preprod_transaction`].
-    pub const LEDGER_9_TAG: &str =
-        "midnight:transaction[v12](signature[v2],proof,pedersen-schnorr[v1]):";
+    /// A constructed Ledger 9 system transaction, as its bytes: unlocking an
+    /// amount from Treasury to Treasury, the simplest operation to build.
+    pub fn system_transaction_bytes() -> Vec<u8> {
+        use midnight_ledger_v9::structure::SystemTransaction;
+        use midnight_serialize::tagged_serialize;
+
+        let transaction = SystemTransaction::UnlockToTreasury { amount: 1 };
+        let mut bytes = vec![];
+        tagged_serialize(&transaction, &mut bytes).unwrap();
+        bytes
+    }
 
     /// The Midnight transaction of the fixture block at height 3379902, a
     /// Ledger 9 transaction, as its extrinsic 3 holds it: the extrinsic ends
@@ -396,8 +403,12 @@ pub mod midnight {
     /// unnamed field, a struct of its details, under `"0"`. They are made up;
     /// the fixture blocks hold only applied transactions.
     pub mod runtime_events {
-        use oura::midnight::outcome::{EXTRINSIC_SUCCESS, TX_PARTIAL_SUCCESS, UNSHIELDED_TOKENS};
-        use oura::midnight::{Event, Phase, MIDNIGHT_PALLET, SYSTEM_PALLET};
+        use oura::midnight::outcome::{
+            EXTRINSIC_SUCCESS, SYSTEM_TRANSACTION_APPLIED, TX_PARTIAL_SUCCESS, UNSHIELDED_TOKENS,
+        };
+        use oura::midnight::{
+            Event, Phase, MIDNIGHT_PALLET, MIDNIGHT_SYSTEM_PALLET, SYSTEM_PALLET,
+        };
         use serde_json::{json, Value};
 
         fn event(pallet: &str, name: &str, fields: Value) -> Event {
@@ -426,6 +437,21 @@ pub mod midnight {
 
         pub fn tx_partial_success(hash: [u8; 32]) -> Event {
             midnight(TX_PARTIAL_SUCCESS, json!({ "tx_hash": hex::encode(hash) }))
+        }
+
+        /// The system pallet's report that it applied `bytes` as the system
+        /// transaction with hash `hash`.
+        pub fn system_applied_event(bytes: &[u8], hash: [u8; 32]) -> Event {
+            event(
+                MIDNIGHT_SYSTEM_PALLET,
+                SYSTEM_TRANSACTION_APPLIED,
+                json!({
+                    "0": {
+                        "hash": hex::encode(hash),
+                        "serialized_system_transaction": hex::encode(bytes),
+                    }
+                }),
+            )
         }
 
         /// The `UnshieldedTokens` event, spending the coins `spent`, each

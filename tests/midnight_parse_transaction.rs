@@ -7,12 +7,13 @@ mod common;
 
 use common::midnight::{
     metadata, parse_block, point, preprod_transaction, raw_block, raw_block_with_events,
-    split_block, PREPROD, PREPROD_VERSION,
+    runtime_events, split_block, system_transaction_bytes, PREPROD, PREPROD_VERSION,
 };
 use common::run_stage_on;
 use oura::filters;
 use oura::framework::midnight::{
     ExtrinsicEvents, Phase, RawTransaction, Status, Transaction, TransactionKind,
+    UnreadableTransaction,
 };
 use oura::framework::*;
 use serde_json::{json, Value};
@@ -29,14 +30,14 @@ async fn parse(events: Vec<ChainEvent>, expected: usize) -> Vec<ChainEvent> {
 }
 
 /// The fixture transaction as a raw transaction record, with `bytes`, and
-/// no runtime events: it was not made by `SplitBlock`.
+/// an empty list of runtime events: it was not made by `SplitBlock`.
 fn raw(bytes: Vec<u8>) -> Record {
     midnight::Record::RawTransaction(RawTransaction {
         extrinsic: 3,
         kind: TransactionKind::Regular,
         block_time: Some(1794420840000),
         bytes,
-        events: ExtrinsicEvents::Missing,
+        events: ExtrinsicEvents::Read(vec![]),
     })
     .into()
 }
@@ -138,7 +139,7 @@ async fn a_system_transaction_comes_out_as_a_system_record() {
         kind: TransactionKind::System,
         block_time: None,
         bytes: b"midnight:system-transaction[v0]:".to_vec(),
-        events: ExtrinsicEvents::Missing,
+        events: ExtrinsicEvents::Read(vec![]),
     });
 
     let out = parse(vec![ChainEvent::Apply(point(3379902), raw.into())], 1).await;
@@ -150,15 +151,67 @@ async fn a_system_transaction_comes_out_as_a_system_record() {
             assert_eq!(tx.extrinsic, 1);
             assert_eq!(tx.block_time, None);
             assert!(tx.details.is_err(), "the bytes name no version Oura reads");
+            assert!(matches!(tx.outcome.status, Status::Unknown(_)));
         }
         other => panic!("expected a system transaction, got {other:?}"),
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_readable_system_transaction_reports_its_variant_status_hash_and_json() {
+    let bytes = system_transaction_bytes();
+    let reported = [7; 32];
+    let raw = midnight::Record::RawTransaction(RawTransaction {
+        extrinsic: 3,
+        kind: TransactionKind::System,
+        block_time: Some(1794420840000),
+        bytes: bytes.clone(),
+        events: ExtrinsicEvents::Read(vec![
+            (0, runtime_events::system_applied_event(&bytes, reported)),
+            (1, runtime_events::extrinsic_success()),
+        ]),
+    });
+
+    let out = parse(vec![ChainEvent::Apply(point(3379902), raw.into())], 1).await;
+
+    assert_eq!(out.len(), 1, "{out:?}");
+    let record = out[0].record().unwrap().clone();
+    let Some(Record::Midnight(midnight::Record::SystemTransaction(tx))) = &out[0].record() else {
+        panic!("expected a system transaction, got {out:?}");
+    };
+
+    assert_eq!(tx.extrinsic, 3);
+    assert_eq!(tx.block_time, Some(1794420840000));
+    assert_eq!(tx.outcome.status, Status::Applied);
+    assert_eq!(tx.outcome.reported_hash, Some(reported));
+    let details = tx.details.as_ref().unwrap();
+    assert_eq!(details.ledger_version, 9);
+    assert_eq!(details.variant, "unlock_to_treasury");
+
+    let json = Value::from(record);
+    assert_eq!(json["extrinsic"], 3);
+    assert_eq!(json["kind"], "system");
+    assert_eq!(json["block_time"], 1794420840000u64);
+    assert_eq!(json["status"], "applied");
+    assert_eq!(json["reported_hash"], hex::encode(reported));
+    assert_eq!(json["ledger_version"], 9);
+    assert_eq!(json["variant"], "unlock_to_treasury");
+    assert_eq!(json["hex"], hex::encode(&bytes));
+    assert!(json.get("status_error").is_none());
+    assert!(json.get("error").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn resets_and_other_records_pass_through_untouched() {
     let cardano = Record::Cardano(cardano::Record::CborBlock(vec![0x82, 0x00]));
     let json = Record::GenericJson(json!({ "tag": "hello" }));
+    let unreadable = midnight::Record::UnreadableTransaction(UnreadableTransaction {
+        extrinsic: 5,
+        kind: Some(TransactionKind::Regular),
+        block_time: Some(1794420840000),
+        error: "the midnight_tx argument is not hex-encoded bytes".into(),
+        events: ExtrinsicEvents::Unreadable("the events are cut short".into()),
+    });
 
     let events = vec![
         ChainEvent::Apply(point(3379900), metadata(PREPROD_VERSION).into()),
@@ -167,9 +220,10 @@ async fn resets_and_other_records_pass_through_untouched() {
         ChainEvent::Reset(point(3379900)),
         ChainEvent::Apply(point(3379901), cardano),
         ChainEvent::Apply(point(3379901), json),
+        ChainEvent::Apply(point(3379901), unreadable.into()),
     ];
 
-    let out = parse(events.clone(), 6).await;
+    let out = parse(events.clone(), 7).await;
 
     let as_json =
         |events: Vec<ChainEvent>| -> Vec<Value> { events.into_iter().map(Value::from).collect() };
@@ -237,7 +291,7 @@ async fn a_real_block_gives_its_transaction_with_the_hash_the_chain_reports() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_raw_transaction_that_came_without_events_has_an_unknown_status() {
+async fn a_raw_transaction_without_runtime_events_has_an_unknown_status() {
     let out = parse(
         vec![ChainEvent::Apply(
             point(3379902),
@@ -249,7 +303,7 @@ async fn a_raw_transaction_that_came_without_events_has_an_unknown_status() {
 
     let tx = transaction(&out[0]);
     assert!(
-        matches!(&tx.outcome.status, Status::Unknown(why) if why.contains("SplitBlock")),
+        matches!(&tx.outcome.status, Status::Unknown(why) if why.contains("ExtrinsicSuccess")),
         "{:?}",
         tx.outcome.status
     );
@@ -337,8 +391,8 @@ fn hash() -> [u8; 32] {
 }
 
 /// Block 3379902, with `events` as its runtime events, through `ParseBlock`,
-/// `SplitBlock` and `ParseTransaction`: its transaction, then its contract
-/// event.
+/// `SplitBlock` and `ParseTransaction`: its transaction record. Contract-event
+/// records, and event-first undo ordering, are not emitted in this layer.
 async fn the_whole_path(events: Vec<u8>) -> Vec<ChainEvent> {
     let parsed = through(
         parse_block(),
