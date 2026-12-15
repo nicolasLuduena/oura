@@ -11,6 +11,12 @@
 mod block;
 mod bounds;
 mod metadata;
+
+/// The node's pallet for Midnight transactions, as its runtime metadata names
+/// it: its `send_mn_transaction` call carries one, and its events say how the
+/// transaction fared.
+pub const MIDNIGHT_PALLET: &str = "Midnight";
+
 mod network;
 mod rpc;
 mod trail;

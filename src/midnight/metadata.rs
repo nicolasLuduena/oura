@@ -654,6 +654,74 @@ mod tests {
         assert_eq!(extrinsics[0].call.args["now"], json!(now.to_string()));
     }
 
+    fn call_variant<'a>(
+        metadata: &'a Metadata,
+        pallet: &str,
+        name: &str,
+    ) -> &'a scale_info::Variant<PortableForm> {
+        let call = metadata.types.resolve(metadata.call_type).unwrap();
+        let TypeDef::Variant(pallets) = &call.type_def else {
+            panic!("the call type is not an enum: {:?}", call.type_def);
+        };
+        let pallet_variant = pallets
+            .variants
+            .iter()
+            .find(|variant| variant.name == pallet)
+            .unwrap_or_else(|| panic!("the metadata has no {pallet} pallet"));
+        let call_field = pallet_variant
+            .fields
+            .first()
+            .unwrap_or_else(|| panic!("{pallet} has no call enum"));
+        let calls = metadata.types.resolve(call_field.ty.id).unwrap();
+        let TypeDef::Variant(calls) = &calls.type_def else {
+            panic!("{pallet}'s calls are not an enum: {:?}", calls.type_def);
+        };
+        calls
+            .variants
+            .iter()
+            .find(|variant| variant.name == name)
+            .unwrap_or_else(|| panic!("{pallet} has no {name} call"))
+    }
+
+    #[test]
+    fn the_real_preprod_metadata_has_the_transaction_calls_and_byte_arguments() {
+        let metadata = preprod_metadata();
+
+        for (pallet, name, argument) in [
+            ("Midnight", "send_mn_transaction", "midnight_tx"),
+            (
+                "MidnightSystem",
+                "send_mn_system_transaction",
+                "midnight_system_tx",
+            ),
+        ] {
+            let variant = call_variant(&metadata, pallet, name);
+
+            assert_eq!(variant.fields.len(), 1, "{pallet}.{name}");
+            let field = &variant.fields[0];
+            assert_eq!(field.name.as_deref(), Some(argument), "{pallet}.{name}");
+            assert_eq!(
+                field.type_name.as_deref(),
+                Some("Vec<u8>"),
+                "{pallet}.{name}"
+            );
+
+            let ty = metadata.types.resolve(field.ty.id).unwrap();
+            let TypeDef::Sequence(sequence) = &ty.type_def else {
+                panic!(
+                    "{pallet}.{name}'s {argument} is not a sequence: {:?}",
+                    ty.type_def
+                );
+            };
+            let element = metadata.types.resolve(sequence.type_param.id).unwrap();
+            assert!(
+                matches!(element.type_def, TypeDef::Primitive(TypeDefPrimitive::U8)),
+                "{pallet}.{name}'s {argument} element is not u8: {:?}",
+                element.type_def
+            );
+        }
+    }
+
     #[test]
     fn a_midnight_transaction_is_its_bytes_in_hex() {
         let extrinsics = calls(3379902);
