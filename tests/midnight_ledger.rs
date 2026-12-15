@@ -138,9 +138,9 @@ fn the_event_a_real_contract_call_emitted_is_read_off_its_transcript() {
 fn a_real_ledger_8_transaction_s_logs_are_not_read() {
     let tx = ledger::read(&preprod_ledger_8_transaction()).unwrap();
 
-    // No events, and no count of logs that gave none: Ledger 8 logs are not
-    // read.
-    assert_eq!(tx.contract_events, ContractEvents::Untyped);
+    // No events, and no count of logs that gave none: Ledger 8 logs are
+    // untyped and not read.
+    assert_eq!(tx.contract_events, ContractEvents::Read(vec![]));
     assert_eq!(tx.contract_events.events(), []);
     assert_eq!(tx.unreadable_logs(), None);
 }
@@ -361,6 +361,7 @@ fn a_huge_length_prefix_is_malformed() {
 
 #[test]
 fn a_transaction_larger_than_the_cap_is_not_read() {
+    // The size is checked before any of it is read.
     for (mut bytes, tag) in real_transactions() {
         bytes.resize(ledger::MAX_TRANSACTION_SIZE + 1, 0);
 
@@ -373,18 +374,6 @@ fn a_transaction_larger_than_the_cap_is_not_read() {
             "{tag}"
         );
     }
-}
-
-#[test]
-fn a_transaction_larger_than_the_limit_is_refused_before_it_is_read() {
-    // The real transaction, padded a byte over the limit: the size is checked
-    // before any of it is read.
-    let mut huge = preprod_transaction();
-    huge.resize(ledger::MAX_TRANSACTION_SIZE + 1, 0);
-
-    let error = ledger::read(&huge).expect_err("it was read");
-
-    assert!(matches!(error, ReadError::TooLarge { .. }), "{error:?}");
 }
 
 #[test]
@@ -405,19 +394,6 @@ fn a_system_transaction_larger_than_the_limit_is_refused_before_it_is_read() {
     let error = ledger::read_system(&huge).expect_err("it was read");
 
     assert!(matches!(error, ReadError::TooLarge { .. }), "{error:?}");
-}
-
-#[test]
-fn a_ledger_8_transaction_is_refused_as_an_unsupported_version() {
-    let mut bytes = b"midnight:transaction[v9](signature[v1],proof,pedersen-schnorr[v1]):".to_vec();
-    bytes.extend([1, 2, 3]);
-
-    let error = ledger::read(&bytes).expect_err("it was read");
-
-    assert!(
-        matches!(&error, ReadError::UnsupportedVersion(tag) if tag == "transaction[v9](signature[v1],proof,pedersen-schnorr[v1])"),
-        "{error:?}"
-    );
 }
 
 #[test]

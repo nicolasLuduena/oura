@@ -1,10 +1,16 @@
-//! Reads a Ledger 9 transaction with the Ledger 9 crates.
+//! Reads a transaction with one ledger version's crates.
 //!
-//! This file is the body of the `v9` module: it includes it with `#[path]`,
-//! and names its crates (`ledger`, `coin_structure`, `storage`,
+//! This file is the body of each ledger version's module, `v8` and `v9`,
+//! compiled once in each: the module includes it with `#[path]`, and names
+//! its version's crates (`ledger`, `coin_structure`, `storage`,
 //! `transient_crypto`, `zswap`), its signature type and its version number,
-//! which this file takes from `super`. What a contract call logs is read by
-//! the version's `LOGGED` function.
+//! which this file takes from `super`. The versions' types have the same
+//! names and shape, but are different Rust types, so the same code reads
+//! both. What a contract call logs is read by the version's `LOGGED`
+//! function; Ledger 8 does not read its untyped logs (`LEDGER_VERSION < 9`).
+//! Each module names its `system_variant`, which maps a system transaction to
+//! its operation name; the tag and deserialization of system transactions are
+//! the same for both versions and live here.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,8 +38,9 @@ use super::zswap::Offer as LedgerShieldedOffer;
 use super::{Signature, LEDGER_VERSION, LOGGED};
 use crate::midnight::ledger::events::{Log, Logged};
 use crate::midnight::ledger::{
-    entry_point_name, ActionKind, Claim, ClaimKind, ContractAction, ContractEvent, ContractEvents,
-    DustActions, Kind, Part, ShieldedOffer, Transaction, UnshieldedInput, UnshieldedOutput,
+    contract_event_record_bytes, entry_point_name, ActionKind, Claim, ClaimKind, ContractAction,
+    ContractEvent, ContractEvents, DustActions, Kind, Part, ShieldedOffer, SystemTransaction,
+    Transaction, UnshieldedInput, UnshieldedOutput, MAX_CONTRACT_EVENTS, MAX_CONTRACT_EVENT_BYTES,
     MAX_HASHED_BYTES, MAX_ITEMS, MAX_LOGGED_BYTES, MAX_TRANSACTION_SIZE, MAX_TRANSCRIPT_OPS,
 };
 
@@ -52,6 +59,26 @@ type Key = ArenaHash<<DefaultDB as DB>::Hasher>;
 /// front and the `:` after.
 pub(in crate::midnight::ledger) fn tag() -> Cow<'static, str> {
     <Full as Tagged>::tag()
+}
+
+/// The tag of a system transaction of this ledger version, without
+/// `midnight:` in front and the `:` after.
+pub(in crate::midnight::ledger) fn system_tag() -> Cow<'static, str> {
+    <super::ledger::structure::SystemTransaction as Tagged>::tag()
+}
+
+/// Reads a system transaction of this ledger version, tag included, or says
+/// why it cannot.
+pub(in crate::midnight::ledger) fn read_system(
+    mut bytes: &[u8],
+) -> Result<SystemTransaction, String> {
+    let transaction: super::ledger::structure::SystemTransaction =
+        tagged_deserialize(&mut bytes).map_err(|error| error.to_string())?;
+
+    Ok(SystemTransaction {
+        ledger_version: LEDGER_VERSION,
+        variant: super::system_variant(&transaction).into(),
+    })
 }
 
 /// Reads a transaction of this ledger version, tag included, or says why it
@@ -162,7 +189,7 @@ fn claim_transaction(
         unshielded_outputs: vec![],
         shielded_offers: vec![],
         dust_actions: DustActions::default(),
-        contract_events: contract_events(&mut Actions::default()),
+        contract_events: ContractEvents::Read(vec![]),
     }
 }
 
@@ -260,7 +287,7 @@ fn standard_transaction(hash: [u8; 32], standard: &Standard) -> Result<Transacti
     fallible.sort_by_key(|offer| offer.segment);
     shielded_offers.extend(fallible);
 
-    let contract_events = contract_events(&mut actions);
+    let contract_events = contract_events(&mut actions)?;
 
     Ok(Transaction {
         hash,
@@ -428,16 +455,29 @@ fn transcripts(call: &Call) -> [Option<&Program>; 2] {
         .map(|transcript| transcript.as_ref().map(|transcript| &transcript.program))
 }
 
+/// Why the calls of a transaction gave no readable events.
+enum EventReadError {
+    /// The events are not read, and the transaction is still read without
+    /// them: the reader's existing budgets.
+    Refused(String),
+    /// The transaction is malformed: its emitted records would exceed the
+    /// explicit event caps.
+    Malformed(String),
+}
+
 /// What the calls of `actions` log, as [`LOGGED`] reads it. Each `log`
 /// that gives no event is counted on its call. Events that are not read
-/// leave every call's count `None`.
-fn contract_events(actions: &mut Actions) -> ContractEvents {
+/// leave every call's count `None`. A Ledger 8 transaction reads no events
+/// and leaves every count `None`. A transaction whose emitted records would
+/// exceed [`MAX_CONTRACT_EVENTS`] or [`MAX_CONTRACT_EVENT_BYTES`] is an
+/// error.
+fn contract_events(actions: &mut Actions) -> Result<ContractEvents, String> {
     if LEDGER_VERSION < 9 {
         actions
             .read
             .iter_mut()
             .for_each(|action| action.unreadable_logs = None);
-        return ContractEvents::Read(vec![]);
+        return Ok(ContractEvents::Read(vec![]));
     }
 
     match read_events(actions, LOGGED) {
@@ -445,14 +485,21 @@ fn contract_events(actions: &mut Actions) -> ContractEvents {
             for (position, count) in counts {
                 actions.read[position].unreadable_logs = Some(count);
             }
-            ContractEvents::Read(events)
+            Ok(ContractEvents::Read(events))
         }
-        Err(why) => {
+        Err(EventReadError::Refused(why)) => {
             actions
                 .read
                 .iter_mut()
                 .for_each(|action| action.unreadable_logs = None);
-            ContractEvents::Refused(why)
+            Ok(ContractEvents::Refused(why))
+        }
+        Err(EventReadError::Malformed(why)) => {
+            actions
+                .read
+                .iter_mut()
+                .for_each(|action| action.unreadable_logs = None);
+            Err(why)
         }
     }
 }
@@ -464,18 +511,20 @@ fn contract_events(actions: &mut Actions) -> ContractEvents {
 /// hold more than [`MAX_TRANSCRIPT_OPS`] operations, counted from their
 /// lengths before any is walked, log more than [`MAX_LOGGED_BYTES`], or
 /// their events name entry points of more than [`MAX_TRANSACTION_SIZE`] in
-/// all.
+/// all. Or malformed when the emitted records would exceed
+/// [`MAX_CONTRACT_EVENTS`] or [`MAX_CONTRACT_EVENT_BYTES`].
 ///
 /// A value logged many times over is held once in the transaction, as one
 /// `push` operation, so it is read once. An event names its call, not the
 /// call's entry point, so it holds no copy of the name; but each event's
 /// record is written with it, so the names the events would be written
-/// with are bounded too.
+/// with are bounded too, and the count and estimated serialized size of the
+/// records are capped before they accumulate.
 #[allow(clippy::type_complexity)]
 fn read_events(
     actions: &Actions,
     logged: fn(&Value) -> Log,
-) -> Result<(Vec<ContractEvent>, BTreeMap<usize, u32>), String> {
+) -> Result<(Vec<ContractEvent>, BTreeMap<usize, u32>), EventReadError> {
     let ops = actions
         .calls
         .iter()
@@ -484,13 +533,14 @@ fn read_events(
         .fold(0usize, |ops, program| ops.saturating_add(program.len()));
 
     if ops > MAX_TRANSCRIPT_OPS {
-        return Err(format!(
+        return Err(EventReadError::Refused(format!(
             "its contract calls' transcripts hold {ops} operations, more than the \
              {MAX_TRANSCRIPT_OPS} Oura reads"
-        ));
+        )));
     }
 
     let mut events = vec![];
+    let mut event_bytes = 0usize;
     let mut counts: BTreeMap<usize, u32> = BTreeMap::new();
     let mut bytes_left = MAX_LOGGED_BYTES;
     let mut named_left = MAX_TRANSACTION_SIZE;
@@ -501,7 +551,8 @@ fn read_events(
             let Some(program) = transcripts(call)[at] else {
                 continue;
             };
-            let action = u32::try_from(*position).map_err(|_| "too many contract actions")?;
+            let action = u32::try_from(*position)
+                .map_err(|_| EventReadError::Refused("too many contract actions".to_string()))?;
             let named = actions.read[*position]
                 .entry_point
                 .as_ref()
@@ -517,10 +568,10 @@ fn read_events(
                 let log = read.entry(key).or_insert_with(|| logged(&value));
 
                 bytes_left = bytes_left.checked_sub(log.size).ok_or_else(|| {
-                    format!(
+                    EventReadError::Refused(format!(
                         "the values its contract calls log take more than the \
                          {MAX_LOGGED_BYTES} bytes Oura reads"
-                    )
+                    ))
                 })?;
 
                 match &log.logged {
@@ -530,11 +581,32 @@ fn read_events(
                         data,
                     } => {
                         named_left = named_left.checked_sub(named).ok_or_else(|| {
-                            format!(
+                            EventReadError::Refused(format!(
                                 "its events name entry points of more than \
                                  {MAX_TRANSACTION_SIZE} bytes in all"
-                            )
+                            ))
                         })?;
+
+                        if events.len() >= MAX_CONTRACT_EVENTS {
+                            return Err(EventReadError::Malformed(format!(
+                                "it emits more than {MAX_CONTRACT_EVENTS} contract events"
+                            )));
+                        }
+
+                        event_bytes = event_bytes
+                            .checked_add(contract_event_record_bytes(data.len(), named))
+                            .ok_or_else(|| {
+                                EventReadError::Malformed(format!(
+                                    "its contract-event records would take more than the \
+                                     {MAX_CONTRACT_EVENT_BYTES} bytes Oura emits"
+                                ))
+                            })?;
+                        if event_bytes > MAX_CONTRACT_EVENT_BYTES {
+                            return Err(EventReadError::Malformed(format!(
+                                "its contract-event records would take more than the \
+                                 {MAX_CONTRACT_EVENT_BYTES} bytes Oura emits"
+                            )));
+                        }
 
                         events.push(ContractEvent {
                             action,

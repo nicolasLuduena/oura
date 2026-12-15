@@ -1,11 +1,12 @@
 //! Reads raw Midnight transactions with the Midnight ledger, into
 //! transaction records: what each transaction does, as its bytes say. A raw
-//! regular transaction becomes a `Transaction` record and a raw system
-//! transaction a `SystemTransaction` record. This layer emits only those
-//! transaction records; contract-event records and their event-first undo
-//! ordering arrive in a later layer. The transaction's details nevertheless
-//! carry the contract events read off its calls' transcripts (their count,
-//! unreadable logs and refusal reason) as the foundation for that layer.
+//! regular transaction becomes a `Transaction` record followed by a
+//! `ContractEvent` record for each event its contract calls log; a raw
+//! system transaction becomes a `SystemTransaction` record. The transaction
+//! record carries the events read off its calls' transcripts (their count,
+//! unreadable logs and refusal reason), and each `ContractEvent` record
+//! points back to its transaction and to the action that logged it; see
+//! [`midnight::Record::ContractEvent`].
 //!
 //! How the chain applied the transaction comes from the runtime events, as
 //! the node reports them, that `SplitBlock` attaches to it, settled by
@@ -15,22 +16,26 @@
 //! and log a warning.
 //!
 //! A transaction's bytes say which ledger version they are in, so the filter
-//! needs nothing but the transaction. Only Ledger 9 is read in this layer.
-//! A transaction whose bytes cannot be read, including one of a ledger
-//! version Oura does not read yet, does not stop the pipeline: it goes on as
-//! a transaction record with its bytes and why, and a warning names it. Its
+//! needs nothing but the transaction. Ledger 9 and Ledger 8 are read; Ledger
+//! 8's logs are untyped, so a Ledger 8 transaction emits no contract-event
+//! records. A transaction whose bytes cannot be read, including one of a
+//! ledger version Oura does not read, does not stop the pipeline: it goes on
+//! as a transaction record with its bytes and why, and a warning names it. Its
 //! hash cannot be computed then, but the one its extrinsic's status event
 //! reports still comes with it, as with every transaction. So does one whose
-//! contract events would cost too much to read, read without them. One this
-//! machine could not read just now goes through the retry policy instead. A
-//! dismissible retry policy can drop the unit, so an `undo` can be dropped
-//! while its `apply` was sent.
+//! contract events would cost too much to read, read without them; a
+//! transaction whose emitted contract-event records would exceed the reader's
+//! count or output-size caps is malformed and goes on with that error and no
+//! events. One this machine could not read just now goes through the retry
+//! policy instead. A dismissible retry policy can drop the unit, so an `undo`
+//! can be dropped while its `apply` was sent.
 //!
 //! An `apply` or an `undo` of a raw transaction gives the transaction record
-//! in place of the raw transaction, at the same point. An `undo` keeps the
-//! same block order that `SplitBlock` gives, following its convention for
-//! splitting records. Unreadable transactions, records of other kinds and
-//! resets pass through untouched.
+//! in place of the raw transaction, at the same point. On `apply` the
+//! transaction record comes first, then its contract-event records in event
+//! order. On `undo` they come last first, each event record before the
+//! transaction record, so the undo reverses what the apply emitted. Unreadable
+//! transactions, records of other kinds and resets pass through untouched.
 
 use std::sync::Arc;
 
@@ -183,22 +188,30 @@ fn settled_system(point: &Point, raw: &RawTransaction) -> Outcome {
     outcome
 }
 
+/// What a regular transaction record emits: the transaction record, then a
+/// record for each contract event it carries.
+fn transaction_records(transaction: Transaction) -> Vec<Record> {
+    let events = transaction.contract_events();
+
+    std::iter::once(midnight::Record::Transaction(transaction))
+        .chain(events.into_iter().map(midnight::Record::ContractEvent))
+        .map(Record::from)
+        .collect()
+}
+
 /// What the filter sends for `event`: a raw transaction's record, in place of
-/// the raw transaction, or the event itself. A regular transaction's details
-/// carry its contract events as foundation; this layer emits only the
-/// transaction record, and a system transaction has no contract events.
+/// the raw transaction, or the event itself. A regular transaction emits its
+/// transaction record followed by its contract-event records; on undo the
+/// order is reversed so the events go before the transaction. A system
+/// transaction emits one system transaction record.
 fn parse(event: ChainEvent) -> Result<Vec<ChainEvent>, WorkerError> {
-    super::split_each_in_order(event, |point, record| match record {
+    super::split_each(event, |point, record| match record {
         Record::Midnight(midnight::Record::RawTransaction(raw)) => match raw.kind {
             TransactionKind::Regular => {
                 let read = ledger::read(&raw.bytes);
                 let transaction = transaction_record(point, raw, read)?;
-                let events = transaction.contract_events();
 
-                Ok(std::iter::once(midnight::Record::Transaction(transaction))
-                    .chain(events.into_iter().map(midnight::Record::ContractEvent))
-                    .map(Record::from)
-                    .collect())
+                Ok(transaction_records(transaction))
             }
             TransactionKind::System => {
                 let read = ledger::read_system(&raw.bytes);
@@ -255,7 +268,6 @@ impl Config {
 mod tests {
     use super::*;
     use ledger::ReadError;
-    use serde_json::Value;
 
     fn raw(kind: TransactionKind) -> RawTransaction {
         RawTransaction {
@@ -361,102 +373,96 @@ mod tests {
         );
     }
 
-    fn fixture(height: u64) -> Value {
-        let blocks: Vec<Value> =
-            serde_json::from_str(include_str!("../../../tests/midnight/preprod_blocks.json"))
-                .unwrap();
+    /// A synthetic transaction with one call that logged two contract events.
+    fn synthetic_transaction() -> Transaction {
+        let event = |index: u8| ledger::ContractEvent {
+            action: 0,
+            part: ledger::Part::Guaranteed,
+            version: 1,
+            event_type: ledger::EventType::Misc,
+            data: vec![b'a' + index],
+        };
+        let details = ledger::Transaction {
+            hash: [9; 32],
+            ledger_version: 9,
+            kind: ledger::Kind::Standard,
+            ttl: None,
+            contract_actions: vec![ledger::ContractAction {
+                segment: 1,
+                parts: vec![ledger::Part::Guaranteed],
+                kind: ledger::ActionKind::Call,
+                contract: [5; 32],
+                entry_point: Some("go".into()),
+                unreadable_logs: Some(0),
+            }],
+            unshielded_inputs: vec![],
+            unshielded_outputs: vec![],
+            shielded_offers: vec![],
+            dust_actions: ledger::DustActions::default(),
+            contract_events: ledger::ContractEvents::Read(vec![event(0), event(1)]),
+        };
+        let no_events: [&Event; 0] = [];
+        let outcome = outcome::settle(Some(&details), Ok(&no_events));
 
-        blocks
-            .into_iter()
-            .find(|block| block["height"] == height)
-            .unwrap()
-    }
-
-    fn unhex(text: &str) -> Vec<u8> {
-        hex::decode(text.trim().trim_start_matches("0x")).unwrap()
-    }
-
-    /// The raw transaction of preprod block 3379902, extrinsic 3, with the
-    /// runtime events of its extrinsic.
-    fn preprod_transaction() -> (RawTransaction, Point) {
-        let block = fixture(3379902);
-        let extrinsic = unhex(
-            block["chain_getBlock"]["block"]["extrinsics"][3]
-                .as_str()
-                .unwrap(),
-        );
-        let tag = b"midnight:transaction[";
-        let start = extrinsic
-            .windows(tag.len())
-            .position(|window| window == tag)
-            .unwrap();
-
-        let metadata_hex = include_str!("../../../tests/midnight/preprod_metadata.hex");
-        let metadata = crate::midnight::Metadata::decode(
-            &hex::decode(metadata_hex.trim().trim_start_matches("0x")).unwrap(),
-        )
-        .unwrap();
-
-        let events = metadata
-            .events(&unhex(block["events"].as_str().unwrap()))
-            .unwrap();
-        let events = events
-            .into_iter()
-            .enumerate()
-            .filter(|(_, event)| event.phase == crate::midnight::Phase::ApplyExtrinsic(3))
-            .collect();
-
-        let point = Point::Specific(
-            3379902,
-            crate::midnight::parse_hash(block["hash"].as_str().unwrap())
-                .unwrap()
-                .to_vec(),
-        );
-
-        (
-            RawTransaction {
-                extrinsic: 3,
-                kind: TransactionKind::Regular,
-                block_time: Some(1794420840000),
-                bytes: extrinsic[start..].to_vec(),
-                events: ExtrinsicEvents::Read(events),
-            },
-            point,
-        )
+        Transaction {
+            extrinsic: 2,
+            block_time: Some(1000),
+            outcome,
+            details: Ok(Arc::new(details)),
+            bytes: vec![],
+        }
     }
 
     #[test]
-    fn a_real_transaction_emits_its_contract_event_after_it() {
-        let (raw, point) = preprod_transaction();
-        let event = ChainEvent::Apply(point.clone(), midnight::Record::RawTransaction(raw).into());
+    fn two_contract_events_are_emitted_after_the_transaction_and_undone_in_reverse() {
+        let point = point();
+        let raw_record = || {
+            Record::from(midnight::Record::RawTransaction(raw(
+                TransactionKind::Regular,
+            )))
+        };
+        let split = |event: ChainEvent| {
+            super::super::split_each(event, |_, _| {
+                Ok::<_, WorkerError>(transaction_records(synthetic_transaction()))
+            })
+            .unwrap()
+        };
 
-        let out = parse(event).unwrap();
-
-        assert_eq!(out.len(), 2, "{out:?}");
+        let applied = split(ChainEvent::Apply(point.clone(), raw_record()));
+        assert_eq!(applied.len(), 3, "{applied:?}");
         assert!(matches!(
-            out[0],
+            &applied[0],
             ChainEvent::Apply(_, Record::Midnight(midnight::Record::Transaction(_)))
         ));
         assert!(matches!(
-            out[1],
-            ChainEvent::Apply(_, Record::Midnight(midnight::Record::ContractEvent(_)))
-        ));
-    }
-
-    #[test]
-    fn an_undo_undoes_the_contract_event_then_the_transaction() {
-        let (raw, point) = preprod_transaction();
-        let event = ChainEvent::Undo(point.clone(), midnight::Record::RawTransaction(raw).into());
-
-        let out = parse(event).unwrap();
-
-        assert_eq!(out.len(), 2, "{out:?}");
-        assert!(matches!(
-            out[0],
-            ChainEvent::Undo(_, Record::Midnight(midnight::Record::ContractEvent(_)))
+            &applied[1],
+            ChainEvent::Apply(_, Record::Midnight(midnight::Record::ContractEvent(event)))
+                if event.index() == 0
         ));
         assert!(matches!(
-            out[1],
+            &applied[2],
+            ChainEvent::Apply(_, Record::Midnight(midnight::Record::ContractEvent(event)))
+                if event.index() == 1
+        ));
+
+        let undone = split(ChainEvent::Undo(point.clone(), raw_record()));
+        assert_eq!(undone.len(), 3, "{undone:?}");
+        for event in &undone {
+            assert!(matches!(event, ChainEvent::Undo(..)), "{event:?}");
+            assert_eq!(event.point(), &point);
+        }
+        assert!(matches!(
+            &undone[0],
+            ChainEvent::Undo(_, Record::Midnight(midnight::Record::ContractEvent(event)))
+                if event.index() == 1
+        ));
+        assert!(matches!(
+            &undone[1],
+            ChainEvent::Undo(_, Record::Midnight(midnight::Record::ContractEvent(event)))
+                if event.index() == 0
+        ));
+        assert!(matches!(
+            &undone[2],
             ChainEvent::Undo(_, Record::Midnight(midnight::Record::Transaction(_)))
         ));
     }

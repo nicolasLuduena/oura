@@ -371,6 +371,18 @@ pub mod midnight {
         bytes
     }
 
+    /// A constructed Ledger 8 system transaction, as its bytes: distributing
+    /// reserve, the simplest operation to build for that version.
+    pub fn system_transaction_v8_bytes() -> Vec<u8> {
+        use midnight_ledger_v8::structure::SystemTransaction;
+        use midnight_serialize::tagged_serialize;
+
+        let transaction = SystemTransaction::DistributeReserve(1);
+        let mut bytes = vec![];
+        tagged_serialize(&transaction, &mut bytes).unwrap();
+        bytes
+    }
+
     /// The Midnight transaction of the fixture block at height 3379902, a
     /// Ledger 9 transaction, as its extrinsic 3 holds it: the extrinsic ends
     /// with the transaction, which starts with its serialization tag.
@@ -389,6 +401,11 @@ pub mod midnight {
 
         extrinsic[start..].to_vec()
     }
+
+    /// The serialization tag of a Ledger 9 transaction, such as
+    /// [`preprod_transaction`].
+    pub const LEDGER_9_TAG: &str =
+        "midnight:transaction[v12](signature[v2],proof,pedersen-schnorr[v1]):";
 
     /// The serialization tag of a Ledger 8 transaction, such as
     /// [`preprod_ledger_8_transaction`].

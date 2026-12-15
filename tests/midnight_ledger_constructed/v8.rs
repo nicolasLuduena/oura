@@ -7,6 +7,7 @@
 //! the Ledger 8 crates decode it.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use midnight_base_crypto::schnorr::{SigningKey, VerifyingKey};
 use midnight_coin_structure_v8 as coin_structure;
@@ -68,6 +69,15 @@ fn real_bytes() -> Vec<u8> {
 fn key() -> VerifyingKey {
     SigningKey::from_bytes(&[1; 32]).unwrap().verifying_key()
 }
+
+/// The Ledger 8 bound matching Ledger 9's: the guard walks the node list in
+/// milliseconds (measured ~0.7–2.5 ms), so 2 s catches an unbounded walk
+/// without loosening the check.
+pub const QUICK: Duration = Duration::from_secs(2);
+
+/// The Ledger 8 bound for the hashing test that builds a large transaction
+/// first: measured ~0.5 s, matching Ledger 9's 10 s bound.
+pub const SLOW: Duration = Duration::from_secs(10);
 
 // The same file is the body of `v8` and `v9`, on purpose: see its header.
 #[allow(clippy::duplicate_mod)]
@@ -392,6 +402,30 @@ fn a_transaction_just_under_the_most_storage_nodes_is_decoded_and_one_just_over_
 }
 
 #[test]
+fn a_storage_node_with_a_child_that_does_not_come_before_it_is_malformed() {
+    let node = |child_indices: Vec<u64>| TopoSortedNode {
+        child_indices,
+        data: vec![],
+    };
+    let cases = [
+        ("self", vec![node(vec![0])]),
+        ("forward", vec![node(vec![]), node(vec![1])]),
+        ("out of range", vec![node(vec![]), node(vec![5])]),
+    ];
+
+    for (what, nodes) in cases {
+        let mut bytes = LEDGER_8_TAG.as_bytes().to_vec();
+        TopoSortedNodes { nodes }.serialize(&mut bytes).unwrap();
+
+        let read = read_bytes(&bytes);
+        assert!(
+            refused(&read, "does not come before it"),
+            "{what}: {read:?}"
+        );
+    }
+}
+
+#[test]
 fn a_ledger_8_call_that_logs_gives_no_event_and_no_count_of_its_logs() {
     // What a Ledger 9 call logs as an event, in both parts, and a `log` of
     // nothing pushed.
@@ -406,7 +440,7 @@ fn a_ledger_8_call_that_logs_gives_no_event_and_no_count_of_its_logs() {
     )]))
     .unwrap();
 
-    assert_eq!(tx.contract_events, ContractEvents::Untyped);
+    assert_eq!(tx.contract_events, ContractEvents::Read(vec![]));
     assert_eq!(tx.unreadable_logs(), None);
     assert_eq!(tx.contract_actions[0].unreadable_logs, None);
 }

@@ -7,7 +7,6 @@
 use midnight_coin_structure as coin_structure;
 use midnight_ledger_v9 as ledger;
 use midnight_onchain_runtime as onchain_runtime;
-use midnight_serialize::{tagged_deserialize, Tagged};
 use midnight_storage as storage;
 use midnight_transient_crypto as transient_crypto;
 use midnight_zswap as zswap;
@@ -36,27 +35,7 @@ const LOGGED: fn(&Pushed) -> Log = logged;
 #[path = "read.rs"]
 mod read;
 
-pub(super) use read::{read, tag};
-
-/// The tag of a system transaction of this ledger version, without
-/// `midnight:` in front and the `:` after.
-pub(in crate::midnight::ledger) fn system_tag() -> std::borrow::Cow<'static, str> {
-    <ledger::structure::SystemTransaction as Tagged>::tag()
-}
-
-/// Reads a system transaction of this ledger version, tag included, or says
-/// why it cannot.
-pub(in crate::midnight::ledger) fn read_system(
-    mut bytes: &[u8],
-) -> Result<super::SystemTransaction, String> {
-    let transaction: ledger::structure::SystemTransaction =
-        tagged_deserialize(&mut bytes).map_err(|error| error.to_string())?;
-
-    Ok(super::SystemTransaction {
-        ledger_version: LEDGER_VERSION,
-        variant: system_variant(&transaction).into(),
-    })
-}
+pub(super) use read::{read, read_system, system_tag, tag};
 
 /// The name of the operation `transaction` performs, in snake case.
 fn system_variant(transaction: &ledger::structure::SystemTransaction) -> &'static str {
@@ -162,7 +141,9 @@ mod tests {
         let mut bytes = vec![];
         tagged_serialize(&transaction, &mut bytes).unwrap();
 
-        let read = read_system(&bytes).unwrap();
+        // Through the dispatcher, so that a Ledger 9 tag is routed to this
+        // reader and not to the Ledger 8 one.
+        let read = super::super::read_system(&bytes).unwrap();
 
         assert_eq!(read.ledger_version, 9);
         assert_eq!(read.variant, "unlock_to_treasury");

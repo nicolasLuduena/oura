@@ -47,17 +47,8 @@ use crate::common::midnight::runtime_events::{
 
 use super::{
     key, real_bytes, Signature, CALLS, DUST_SEGMENT, ENTRY_POINT, LEDGER_VERSION, LOGS_OF_NONE,
-    REAL_FEE, REAL_ITEMS, SEGMENT,
+    REAL_FEE, REAL_ITEMS, SEGMENT, SLOW,
 };
-
-/// A bound on how long a walk the guard must refuse at once may take.
-/// Generous enough that a busy CI machine cannot fail a test the guard answers
-/// in milliseconds, and short enough that an unbounded walk, which would run
-/// for hours, cannot pass.
-pub const QUICK: Duration = Duration::from_secs(60);
-
-/// The same bound for the tests that build a large transaction first.
-pub const SLOW: Duration = Duration::from_secs(120);
 
 pub type Full = LedgerTransaction<Signature, ProofMarker, PureGeneratorPedersen, DefaultDB>;
 pub type Standard = StandardTransaction<Signature, ProofMarker, PureGeneratorPedersen, DefaultDB>;

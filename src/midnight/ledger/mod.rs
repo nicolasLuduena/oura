@@ -3,11 +3,13 @@
 //! A Midnight transaction is the serialization of the ledger's own types,
 //! after a text tag that names them, such as
 //! `midnight:transaction[v12](signature[v2],proof,pedersen-schnorr[v1]):`.
-//! This layer reads Ledger 9 (`v9`): [`read`] turns the bytes into a
-//! [`Transaction`], a plain description of what the transaction does, with the
-//! events its contract calls log, read off their transcripts without running
-//! the contracts: see [`ContractEvent`]. Other ledger versions are refused as
-//! [`ReadError::UnsupportedVersion`] until a later layer reads them.
+//! This layer reads Ledger 8 (`v8`) and Ledger 9 (`v9`): [`read`] turns the
+//! bytes into a [`Transaction`], a plain description of what the transaction
+//! does, with the events its contract calls log, read off their transcripts
+//! without running the contracts: see [`ContractEvent`]. Ledger 8 logs are
+//! untyped values, so a Ledger 8 transaction carries no contract events and
+//! no count of its logs; `v8` says how. Other ledger versions are refused as
+//! [`ReadError::UnsupportedVersion`].
 //!
 //! What a transaction says is not what the chain did with it: a transaction
 //! can fail, or apply only in part. The block's runtime events say that:
@@ -36,9 +38,14 @@
 //! Contract calls' transcripts are lists too: [`read`] counts their operations
 //! from their lengths before it walks them for events, and bounds the bytes of
 //! the events it reads. Those two bounds concern the events only: a
-//! transaction past either is read without its events, and says why. Reading
-//! those events is the foundation for the next layer's contract-event records;
-//! this layer emits only transaction records.
+//! transaction past either is read without its events, and says why.
+//! [`ParseTransaction`](crate::filters::midnight::parse_transaction) emits a
+//! contract-event record for each event after its transaction record. So that
+//! one transaction cannot ask for unbounded records, [`read`] also caps the
+//! number of events and the size of their serialized records; a transaction
+//! past either cap is malformed. The Ledger 8 crates check lists by walking
+//! every copy, so for Ledger 8 [`read`] first counts the copies from the node
+//! list alone; `v8` says how.
 
 use std::thread;
 
@@ -57,8 +64,8 @@ pub const MAX_TRANSACTION_SIZE: usize = 4 << 20;
 /// coins in them, and Dust spends and registrations, all together. A
 /// transaction with more is malformed.
 ///
-/// No block can hold a transaction with that many. Under Ledger 9's initial
-/// limits, a block's transactions take at most
+/// No block can hold a transaction with that many. Under the initial limits
+/// of Ledger 8 and Ledger 9 alike, a block's transactions take at most
 /// 200,000 bytes, and write at most 50,000 bytes to the chain's state. The
 /// ledger rejects a transaction that repeats an input, a nullifier or a
 /// registration, each of which holds a key, hash or nullifier of 32 bytes or
@@ -111,6 +118,43 @@ pub const MAX_TRANSCRIPT_OPS: usize = 1 << 20;
 /// about a quarter of the cap.
 const MAX_LOGGED_BYTES: usize = MAX_TRANSACTION_SIZE;
 
+/// The most contract events one transaction may emit as records: 4,096, a
+/// power-of-two bound like [`MAX_TRANSCRIPT_OPS`] and well below
+/// [`MAX_ITEMS`]. A transaction with more is malformed.
+///
+/// Every event becomes a record of its own, and a transcript can log one
+/// value many times at the cost of one operation, so without a count a
+/// transaction under the size and logged-value caps could still make the
+/// filter emit hundreds of thousands of records. No valid transaction is
+/// near this many: each event's log is charged at least 32 bytes of the
+/// 1,000,000 bytes a block may churn, and each call needs a proof. The real
+/// preprod transaction logs one event and the largest constructed test logs
+/// 2,000.
+pub const MAX_CONTRACT_EVENTS: usize = 1 << 12;
+
+/// The most bytes the serialized contract-event records of one transaction
+/// may take: 12 MiB, three times the 4 MiB [`MAX_LOGGED_BYTES`] and
+/// [`MAX_TRANSACTION_SIZE`] budgets. A transaction with events whose records
+/// take more is malformed.
+///
+/// Every event record carries its data as hex, so each logged byte becomes
+/// two characters, and its entry point name, escaped by JSON; the estimate
+/// [`contract_event_record_bytes`] counts 512 bytes of fixed overhead, two
+/// bytes for each data byte and two for each entry-point byte. Together with
+/// [`MAX_CONTRACT_EVENTS`], this bounds one transaction's emitted records to
+/// 12 MiB before the filter collects them.
+pub const MAX_CONTRACT_EVENT_BYTES: usize = 3 * MAX_TRANSACTION_SIZE;
+
+/// An upper estimate of the serialized bytes one contract-event record takes,
+/// from its data and its call's entry point name: 512 bytes of fixed JSON
+/// fields and envelope, twice the data for its hex encoding, and twice the
+/// entry point name for its JSON escaping.
+pub const fn contract_event_record_bytes(data_bytes: usize, entry_point_bytes: usize) -> usize {
+    512usize
+        .saturating_add(data_bytes.saturating_mul(2))
+        .saturating_add(entry_point_bytes.saturating_mul(2))
+}
+
 /// The stack of the thread that reads a transaction. The ledger's
 /// deserializer recurses once for each level of nesting, up to 250 levels in
 /// a release build.
@@ -125,7 +169,7 @@ const READER_STACK: usize = 64 << 20;
 /// not the operation's own fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemTransaction {
-    /// The ledger version the transaction is written in: 9.
+    /// The ledger version the transaction is written in: 8 or 9.
     pub ledger_version: u32,
     /// The operation, in snake case, such as `distribute_night`.
     pub variant: String,
@@ -144,7 +188,7 @@ pub struct SystemTransaction {
 pub struct Transaction {
     /// The transaction's hash: the hash the chain and explorers know it by.
     pub hash: [u8; 32],
-    /// The ledger version the transaction is written in: 9.
+    /// The ledger version the transaction is written in: 8 or 9.
     pub ledger_version: u32,
     pub kind: Kind,
     /// When the transaction expires, in seconds since the Unix epoch: the
@@ -173,7 +217,8 @@ impl Transaction {
     /// How many `log` operations of its contract calls gave no contract
     /// event: the sum of each call's
     /// [`unreadable_logs`](ContractAction::unreadable_logs). `None` when its
-    /// events were not read: see [`ContractEvents`].
+    /// events were not read: see [`ContractEvents`]. Also `None` for a Ledger
+    /// 8 transaction, whose logs are untyped and not counted.
     pub fn unreadable_logs(&self) -> Option<u32> {
         match self.contract_events {
             ContractEvents::Read(_) if self.ledger_version < 9 => None,
@@ -187,10 +232,10 @@ impl Transaction {
     }
 }
 
-/// What the reader made of what a transaction's contract calls log. These
-/// events are the foundation for the next layer's contract-event records;
-/// this layer keeps them on the transaction record, without emitting records
-/// of their own yet.
+/// What the reader made of what a transaction's contract calls log. The
+/// filter emits a contract-event record for each event after its transaction
+/// record, and reverses them on undo. A Ledger 8 transaction reads no events
+/// and carries `Read(vec![])`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContractEvents {
     /// The transaction's events, in the order the chain runs them: the
@@ -200,7 +245,10 @@ pub enum ContractEvents {
     Read(Vec<ContractEvent>),
     /// Not read, and why: the transaction's transcripts hold more than
     /// [`MAX_TRANSCRIPT_OPS`] operations, or log more bytes than the reader
-    /// reads. The rest of the transaction is read.
+    /// reads, or their entry point names would take too many bytes. The rest
+    /// of the transaction is read. A transaction whose emitted records would
+    /// exceed [`MAX_CONTRACT_EVENTS`] or [`MAX_CONTRACT_EVENT_BYTES`] is
+    /// malformed instead.
     Refused(String),
 }
 
@@ -394,7 +442,7 @@ fn split_tag(bytes: &[u8]) -> Option<(&str, &[u8])> {
     Some((tag, &rest[end + 1..]))
 }
 
-/// Reads a Ledger 9 Midnight transaction from its bytes.
+/// Reads a Ledger 9 or Ledger 8 Midnight transaction from its bytes.
 pub fn read(bytes: &[u8]) -> Result<Transaction, ReadError> {
     let (tag, _) = split_tag(bytes).ok_or(ReadError::NotTagged)?;
 
@@ -414,7 +462,7 @@ pub fn read(bytes: &[u8]) -> Result<Transaction, ReadError> {
     contained(READER_STACK, || read(bytes))
 }
 
-/// Reads a Ledger 9 Midnight system transaction from its bytes.
+/// Reads a Ledger 9 or Ledger 8 Midnight system transaction from its bytes.
 pub fn read_system(bytes: &[u8]) -> Result<SystemTransaction, ReadError> {
     let (tag, _) = split_tag(bytes).ok_or(ReadError::NotTagged)?;
 

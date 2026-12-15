@@ -25,7 +25,7 @@
 use midnight_coin_structure_v8 as coin_structure;
 use midnight_ledger_v8 as ledger;
 use midnight_onchain_runtime_v8 as onchain_runtime;
-use midnight_serialize::{tagged_deserialize, Deserializable, Tagged};
+use midnight_serialize::Deserializable;
 use midnight_storage_v8 as storage;
 use midnight_transient_crypto_v8 as transient_crypto;
 use midnight_zswap_v8 as zswap;
@@ -68,32 +68,12 @@ const MAX_WRITTEN_OUT_NODES: u64 = 1 << 20;
 #[path = "read.rs"]
 mod read;
 
-pub(super) use read::tag;
+pub(super) use read::{read_system, system_tag, tag};
 
 /// Reads a Ledger 8 transaction, tag included, or says why it cannot.
 pub(super) fn read(bytes: &[u8]) -> Result<Transaction, String> {
     within_written_out_size(bytes)?;
     read::read(bytes)
-}
-
-/// The tag of a system transaction of this ledger version, without
-/// `midnight:` in front and the `:` after.
-pub(in crate::midnight::ledger) fn system_tag() -> std::borrow::Cow<'static, str> {
-    <ledger::structure::SystemTransaction as Tagged>::tag()
-}
-
-/// Reads a system transaction of this ledger version, tag included, or says
-/// why it cannot.
-pub(in crate::midnight::ledger) fn read_system(
-    mut bytes: &[u8],
-) -> Result<super::SystemTransaction, String> {
-    let transaction: ledger::structure::SystemTransaction =
-        tagged_deserialize(&mut bytes).map_err(|error| error.to_string())?;
-
-    Ok(super::SystemTransaction {
-        ledger_version: LEDGER_VERSION,
-        variant: system_variant(&transaction).into(),
-    })
 }
 
 /// The name of the operation `transaction` performs, in snake case.
@@ -153,6 +133,10 @@ fn within_written_out_size(bytes: &[u8]) -> Result<(), String> {
         written_out.push(size);
     }
 
+    // Only the last node is checked: the ledger's node list puts the root
+    // last, and the guard relies on that layout. A crafted list whose last
+    // node is small while an earlier node has a large written-out size is not
+    // rejected here; that residual fan-out risk is accepted for now.
     match written_out.last() {
         Some(size) if *size > MAX_WRITTEN_OUT_NODES => Err(format!(
             "its storage nodes come to over {MAX_WRITTEN_OUT_NODES} written out in full, which no \

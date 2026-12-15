@@ -3,9 +3,11 @@
 //! The source sends a raw block and the runtime metadata that reads it. The
 //! `MidnightParseBlock` filter turns the pair into a parsed block: the header
 //! fields, the call each extrinsic makes, and the runtime events the block
-//! recorded. `MidnightSplitBlock` and `MidnightParseTransaction` make the raw
-//! and parsed transaction records; contract-event records arrive with a later
-//! layer.
+//! recorded. `MidnightSplitBlock` splits parsed blocks into raw transaction
+//! and unreadable-transaction records. `MidnightParseTransaction` reads each
+//! raw transaction into a transaction record and emits a contract-event record
+//! for each event its contract calls log, after the transaction on apply and
+//! last first before it on undo.
 
 use std::sync::Arc;
 
@@ -176,9 +178,9 @@ pub struct Transaction {
     pub block_time: Option<u64>,
     /// What the transaction does, or why it could not be read. A transaction
     /// that cannot be read comes with its bytes and why, so that it does not
-    /// stop the pipeline. Its contract events are read as the foundation for a
-    /// later layer's [`ledger::ContractEvent`] records; this layer emits only
-    /// the transaction record.
+    /// stop the pipeline. Its contract events are emitted by
+    /// `MidnightParseTransaction` as [`ContractEvent`] records after this
+    /// one; see [`Transaction::contract_events`].
     pub details: Result<Arc<ledger::Transaction>, String>,
     /// The transaction as its block holds it.
     pub bytes: Vec<u8>,
@@ -218,7 +220,13 @@ impl Transaction {
 ///
 /// It is made from its transaction, by [`Transaction::contract_events`], and
 /// shares it: the contract, entry point and segment of the call that logged
-/// it are read from the transaction's contract action, not copied.
+/// it are read from the transaction's contract action, not copied. The
+/// `MidnightParseTransaction` filter emits one record per event after the
+/// transaction record on apply, and before it in reverse event order on undo.
+/// Its JSON carries `extrinsic`, `block_time`, `transaction_hash`, `index`,
+/// `contract_action`, `segment`, `part`, `contract`, `entry_point`,
+/// `event_type`, `version`, `name`, `data` in hex, and `applied` (whether the
+/// part that logged it took effect, or `null` when not settled).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContractEvent {
     /// The `index` of the extrinsic of the block that carries the
@@ -302,7 +310,10 @@ pub enum Record {
 /// An event's contract, entry point and segment are its call's. `name` is
 /// the name a `misc` event gives itself, or `null`; `data` is the event's
 /// data in hex, as the ledger keeps it. `applied` is whether it happened, or
-/// `null` when the runtime events do not settle it.
+/// `null` when the runtime events do not settle it. `index` is its place
+/// among the transaction's contract events, and `contract_action` is the
+/// position of the call that logged it among the transaction's contract
+/// actions.
 impl From<ContractEvent> for JsonValue {
     fn from(record: ContractEvent) -> Self {
         let event = record.event();

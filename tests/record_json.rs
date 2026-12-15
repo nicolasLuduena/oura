@@ -129,10 +129,8 @@ mod midnight_records {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn midnight_parsed_block_json() {
-        let real = preprod_metadata();
-
         let events = vec![
-            metadata(real),
+            ChainEvent::Apply(point(3379900), metadata(PREPROD_VERSION).into()),
             ChainEvent::Apply(point(3379901), raw_block(3379901, PREPROD_VERSION).into()),
             ChainEvent::Apply(point(3379902), raw_block(3379902, PREPROD_VERSION).into()),
         ];
@@ -147,7 +145,7 @@ mod midnight_records {
     #[tokio::test(flavor = "multi_thread")]
     async fn midnight_raw_transaction_json() {
         let events = vec![
-            metadata(PREPROD_VERSION),
+            ChainEvent::Apply(point(3379900), metadata(PREPROD_VERSION).into()),
             ChainEvent::Apply(point(3379902), raw_block(3379902, PREPROD_VERSION).into()),
         ];
 
@@ -173,7 +171,7 @@ mod midnight_records {
     /// Block 3379902's one Midnight transaction, as a raw transaction record.
     async fn raw_transaction() -> ChainEvent {
         let events = vec![
-            metadata(PREPROD_VERSION),
+            ChainEvent::Apply(point(3379900), metadata(PREPROD_VERSION).into()),
             ChainEvent::Apply(point(3379902), raw_block(3379902, PREPROD_VERSION).into()),
         ];
 

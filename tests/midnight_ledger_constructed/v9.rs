@@ -2,6 +2,8 @@
 //! the real Ledger 9 preprod transaction, which makes two contract calls and
 //! one Dust spend, and moves no coins.
 
+use std::time::Duration;
+
 use midnight_base_crypto::signatures::SigningKey;
 use midnight_coin_structure as coin_structure;
 use midnight_ledger_v9 as ledger;
@@ -60,6 +62,13 @@ fn real_bytes() -> Vec<u8> {
 fn key() -> SignatureVerifyingKey {
     SignatureVerifyingKey::Schnorr(SigningKey::from_bytes(&[1; 32]).unwrap().verifying_key())
 }
+
+/// The Ledger 9 bounds restored from the original tests: the guard answers in
+/// milliseconds, so 2 s catches an unbounded walk without loosening it.
+pub const QUICK: Duration = Duration::from_secs(2);
+
+/// The Ledger 9 bound for the tests that build a large transaction first.
+pub const SLOW: Duration = Duration::from_secs(10);
 
 #[path = "shared.rs"]
 mod shared;
@@ -262,11 +271,10 @@ fn a_logged_value_the_ledger_keeps_no_event_for_gives_none() {
     assert_eq!(tx.unreadable_logs(), Some(0));
 }
 
-/// A call to an entry point named `name`, whose transcript logs one small
-/// value `logs` times: a byte, which the ledger takes as a Misc event of
-/// version 0.
-fn logging_call(name: &[u8], logs: usize) -> Action {
-    let program: Vec<_> = (0..logs).flat_map(|_| emit(cell(vec![1u8]))).collect();
+/// A call to an entry point named `name`, whose transcript logs `value`
+/// `logs` times.
+fn logging_call_with(name: &[u8], value: Pushed, logs: usize) -> Action {
+    let program: Vec<_> = (0..logs).flat_map(|_| emit(value.clone())).collect();
 
     match call_running(Some(program), None) {
         Action::Call(call) => {
@@ -276,6 +284,13 @@ fn logging_call(name: &[u8], logs: usize) -> Action {
         }
         other => panic!("expected a call, got {other:?}"),
     }
+}
+
+/// A call to an entry point named `name`, whose transcript logs one small
+/// value `logs` times: a byte, which the ledger takes as a Misc event of
+/// version 0.
+fn logging_call(name: &[u8], logs: usize) -> Action {
+    logging_call_with(name, cell(vec![1u8]), logs)
 }
 
 #[test]
@@ -350,6 +365,48 @@ fn a_value_the_ledger_keeps_no_event_for_logged_past_the_byte_budget_leaves_no_e
     let tx = read_bytes(&logging_many_times(log_item(1, 10, cell(vec![0xee; 2000])))).unwrap();
 
     assert_events_refused(&tx, LOGGED_TOO_MUCH);
+}
+
+#[test]
+fn contract_events_at_the_count_cap_are_read_and_one_more_is_malformed() {
+    let at = logging_call(b"go", reader::MAX_CONTRACT_EVENTS);
+    let tx = read(with_calls(vec![at])).unwrap();
+    assert_eq!(events(&tx).len(), reader::MAX_CONTRACT_EVENTS);
+
+    let over = logging_call(b"go", reader::MAX_CONTRACT_EVENTS + 1);
+    let read = read(with_calls(vec![over]));
+
+    assert!(
+        refused(&read, "contract events"),
+        "{:?}",
+        read.map(|tx| events(&tx).len())
+    );
+}
+
+#[test]
+fn contract_event_records_past_the_output_cap_are_malformed() {
+    // 4,096 calls sharing a 500-byte logged value and a 900-byte entry
+    // point name: at the count cap, and below the logged-byte and name
+    // budgets, but their estimated serialized records take over the 12 MiB
+    // output cap: 4,096 * (512 + 2 * 500 + 2 * 900) > 12 MiB.
+    let name = vec![b'e'; 900];
+    let value = log_item(1, 10, cell(vec![0xee; 500]));
+    let call = logging_call_with(&name, value, reader::MAX_CONTRACT_EVENTS);
+
+    let bytes = standard_bytes(with_calls(vec![call]));
+    assert!(
+        bytes.len() < reader::MAX_TRANSACTION_SIZE,
+        "{} bytes",
+        bytes.len()
+    );
+
+    let read = read_bytes(&bytes);
+
+    assert!(
+        refused(&read, "contract-event records would take more than"),
+        "{:?}",
+        read.map(|tx| events(&tx).len())
+    );
 }
 
 /// Asserts that `tx`'s events were not read, for a reason that contains

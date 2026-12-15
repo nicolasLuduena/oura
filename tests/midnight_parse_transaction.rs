@@ -8,8 +8,8 @@ mod common;
 
 use common::midnight::{
     metadata, parse_block, point, preprod_ledger_8_transaction, preprod_transaction, raw_block,
-    raw_block_with_events, runtime_events, split_block, system_transaction_bytes, PREPROD,
-    PREPROD_VERSION,
+    raw_block_with_events, runtime_events, split_block, system_transaction_bytes,
+    system_transaction_v8_bytes, PREPROD, PREPROD_VERSION,
 };
 use common::run_stage_on;
 use oura::filters;
@@ -135,7 +135,7 @@ async fn a_raw_ledger_8_transaction_becomes_the_transaction_it_holds() {
         kind: TransactionKind::Regular,
         block_time: None,
         bytes: preprod_ledger_8_transaction(),
-        events: ExtrinsicEvents::Missing,
+        events: ExtrinsicEvents::Read(vec![]),
     });
 
     let out = parse(
@@ -302,6 +302,32 @@ async fn a_readable_system_transaction_reports_its_variant_status_hash_and_json(
     assert_eq!(json["hex"], hex::encode(&bytes));
     assert!(json.get("status_error").is_none());
     assert!(json.get("error").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_readable_ledger_8_system_transaction_reports_its_version_and_variant() {
+    let bytes = system_transaction_v8_bytes();
+    let raw = midnight::Record::RawTransaction(RawTransaction {
+        extrinsic: 1,
+        kind: TransactionKind::System,
+        block_time: None,
+        bytes: bytes.clone(),
+        events: ExtrinsicEvents::Read(vec![]),
+    });
+
+    let out = parse(vec![ChainEvent::Apply(ledger_8_point(), raw.into())], 1).await;
+
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0].point(), &ledger_8_point());
+    let Some(Record::Midnight(midnight::Record::SystemTransaction(tx))) = out[0].record() else {
+        panic!("expected a system transaction, got {out:?}");
+    };
+
+    let details = tx.details.as_ref().unwrap();
+    assert_eq!(details.ledger_version, 8);
+    assert_eq!(details.variant, "distribute_reserve");
+    assert_eq!(tx.bytes, bytes);
+    assert!(matches!(tx.outcome.status, Status::Unknown(_)));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -498,8 +524,8 @@ fn hash() -> [u8; 32] {
 }
 
 /// Block 3379902, with `events` as its runtime events, through `ParseBlock`,
-/// `SplitBlock` and `ParseTransaction`: its transaction record. Contract-event
-/// records, and event-first undo ordering, are not emitted in this layer.
+/// `SplitBlock` and `ParseTransaction`: its transaction record, then its
+/// contract-event record.
 async fn the_whole_path(events: Vec<u8>) -> Vec<ChainEvent> {
     let parsed = through(
         parse_block(),
