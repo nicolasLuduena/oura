@@ -513,12 +513,14 @@ fn stage_gauge(daemon: &gasket::daemon::Daemon, stage: &str, name: &str) -> Opti
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_short_fork_is_absorbed_and_the_buffer_holds_the_fork_head() {
-    let _ = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::WARN)
-        .try_init();
+struct StartedNode {
+    address: std::net::SocketAddr,
+    node: ScriptedNode,
+    state: Arc<Mutex<NodeState>>,
+    fork: Vec<Value>,
+}
 
+async fn start_node() -> StartedNode {
     let fork = fork();
     let fork_head = fork.last().unwrap().clone();
 
@@ -575,7 +577,27 @@ async fn a_short_fork_is_absorbed_and_the_buffer_holds_the_fork_head() {
             }
         })
     };
-    let mut node = ScriptedNode::new(server);
+
+    StartedNode {
+        address,
+        node: ScriptedNode::new(server),
+        state,
+        fork,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_short_fork_is_absorbed_and_the_buffer_holds_the_fork_head() {
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .try_init();
+
+    let StartedNode {
+        address,
+        mut node,
+        state,
+        fork,
+    } = start_node().await;
 
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("out.jsonl");
@@ -819,6 +841,146 @@ flush_interval = 1
         stage_counter(running, "source", "rollback_count"),
         Some(1),
         "the source did not roll back exactly once to the common block"
+    );
+
+    {
+        let state = state.lock().unwrap();
+        assert_eq!(
+            state.metadata_requests, 1,
+            "the source fetched metadata more than once"
+        );
+        assert!(
+            state.fork_announced,
+            "the fork head was not announced by the scripted node"
+        );
+    }
+
+    daemon.teardown().await;
+    node.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_select_keeps_only_the_event_it_names() {
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .try_init();
+
+    let StartedNode {
+        address,
+        mut node,
+        state,
+        fork,
+    } = start_node().await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.jsonl");
+    let cursor = dir.path().join("cursor.json");
+
+    let toml = format!(
+        r#"
+[source]
+type = "midnight-rpc"
+url = "ws://{address}"
+network = "preprod"
+
+[intersect]
+type = "Point"
+value = [{START}, "{start}"]
+
+[[filters]]
+type = "RollbackBuffer"
+min_depth = 2
+
+[[filters]]
+type = "MidnightParseBlock"
+
+[[filters]]
+type = "MidnightSplitBlock"
+
+[[filters]]
+type = "MidnightParseTransaction"
+
+[[filters]]
+type = "MidnightSelect"
+contracts = ["798e602d58ca65bae159464f43091bd790b3ef23f10abb49d962bc0efeb00c5e"]
+events = ["SignBidirectionalEvent"]
+
+[sink]
+type = "FileRotate"
+output_path = "{out}"
+output_format = "JSONL"
+max_total_files = 1
+max_bytes_per_file = 5_000_000
+
+[cursor]
+type = "File"
+path = "{cursor}"
+flush_interval = 1
+"#,
+        start = hash_bytes(&block(START)),
+        out = out.display(),
+        cursor = cursor.display(),
+    );
+
+    let file = dir.path().join("daemon.toml");
+    std::fs::write(&file, toml).unwrap();
+
+    let daemon = {
+        let _host = lock_host();
+        let config = load_config(&file).unwrap();
+        RunningPipeline::new(oura::daemon::run_daemon(config).unwrap())
+    };
+    let running = daemon.daemon();
+
+    wait_for(
+        "the sink to write the selected event and the cursor to pass 3379902",
+        running,
+        &mut node,
+        || {
+            let lines = try_read_out(&out)?;
+            let event = lines.iter().find(|line| {
+                line["event"] == "apply"
+                    && line["point"]["slot"] == 3379902
+                    && line["record"]["name"] == "SignBidirectionalEvent"
+            })?;
+            let saved = read_cursor(&cursor)?;
+            let ends_on_the_fork_block = saved
+                .first()
+                .is_some_and(|(height, _)| *height == 3379902);
+            let ops = stage_counter(running, "source", "ops_count")?;
+            let height = stage_gauge(running, "source", "current_height")?;
+
+            (ends_on_the_fork_block && ops == 7 && height == FORK_HEAD as i64)
+                .then_some(event.clone())
+        },
+        || {
+            format!(
+                "the sink wrote {:?}, the cursor saved {:?}, and the source sent {:?} blocks to height {:?}",
+                try_read_out(&out),
+                read_cursor(&cursor),
+                stage_counter(running, "source", "ops_count"),
+                stage_gauge(running, "source", "current_height")
+            )
+        },
+    )
+    .await;
+
+    let lines = read_out(&out);
+    assert_eq!(lines.len(), 1, "the sink wrote {lines:?}");
+    assert_eq!(lines[0]["event"], "apply");
+    assert_eq!(lines[0]["point"]["slot"], 3379902);
+    assert_eq!(lines[0]["point"]["hash"], hash_bytes(&fork[0]));
+    assert_eq!(lines[0]["record"]["name"], "SignBidirectionalEvent");
+    assert_eq!(
+        lines[0]["record"]["contract"],
+        "798e602d58ca65bae159464f43091bd790b3ef23f10abb49d962bc0efeb00c5e"
+    );
+
+    let saved = read_cursor(&cursor).unwrap();
+    assert_eq!(
+        saved.first().map(|(height, _)| *height),
+        Some(3379902),
+        "the cursor does not end on the fork block"
     );
 
     {

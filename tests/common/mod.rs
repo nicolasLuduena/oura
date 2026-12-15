@@ -272,6 +272,9 @@ impl RecvAdapter<ChainEvent> for ObservedInput {
     }
 }
 
+#[cfg(feature = "midnight")]
+mod fixtures;
+
 /// The Midnight preprod fixtures in `tests/midnight/`: real blocks and the
 /// metadata of the runtime that built them.
 #[cfg(feature = "midnight")]
@@ -279,7 +282,9 @@ pub mod midnight {
     use oura::filters;
     use oura::framework::midnight::{RawBlock, RuntimeMetadata};
     use oura::framework::*;
-    use serde_json::Value;
+
+    #[allow(unused_imports)]
+    pub use super::fixtures::{preprod_block, preprod_blocks, preprod_transaction, unhex};
 
     /// The runtime version that built the fixture blocks.
     pub const PREPROD_VERSION: u32 = 2001100;
@@ -298,27 +303,6 @@ pub mod midnight {
     /// The settings of Midnight's `SplitBlock` filter.
     pub fn split_block() -> filters::Config {
         filters::Config::MidnightSplitBlock(Default::default())
-    }
-
-    /// Bytes from hex, with or without `0x`.
-    pub fn unhex(text: &str) -> Vec<u8> {
-        hex::decode(text.trim().trim_start_matches("0x")).unwrap()
-    }
-
-    /// The fixture blocks. Each one has its `height`, its `hash`, the node's
-    /// answer to `chain_getBlock` for it, the block as the chain stores it
-    /// under `raw`, and its runtime events under `events`: the node's answer
-    /// to `state_getStorage` for `System.Events` in the block's state.
-    pub fn preprod_blocks() -> Vec<Value> {
-        serde_json::from_str(include_str!("../midnight/preprod_blocks.json")).unwrap()
-    }
-
-    /// The fixture block at `height`.
-    pub fn preprod_block(height: u64) -> Value {
-        preprod_blocks()
-            .into_iter()
-            .find(|block| block["height"] == height)
-            .unwrap()
     }
 
     /// The metadata of the runtime version that built the fixture blocks.
@@ -381,25 +365,6 @@ pub mod midnight {
         let mut bytes = vec![];
         tagged_serialize(&transaction, &mut bytes).unwrap();
         bytes
-    }
-
-    /// The Midnight transaction of the fixture block at height 3379902, a
-    /// Ledger 9 transaction, as its extrinsic 3 holds it: the extrinsic ends
-    /// with the transaction, which starts with its serialization tag.
-    pub fn preprod_transaction() -> Vec<u8> {
-        let block = preprod_block(3379902);
-        let extrinsic = unhex(
-            block["chain_getBlock"]["block"]["extrinsics"][3]
-                .as_str()
-                .unwrap(),
-        );
-        let tag = b"midnight:transaction[";
-        let start = extrinsic
-            .windows(tag.len())
-            .position(|window| window == tag)
-            .unwrap();
-
-        extrinsic[start..].to_vec()
     }
 
     /// The serialization tag of a Ledger 9 transaction, such as
