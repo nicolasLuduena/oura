@@ -118,7 +118,8 @@ fn generic_json_json() {
 mod midnight_records {
     use super::*;
     use common::midnight::{
-        metadata, parse_block, point, raw_block, split_block, PREPROD, PREPROD_VERSION,
+        metadata, parse_block, point, preprod_metadata, raw_block, runtime_events, split_block,
+        system_transaction_bytes, PREPROD, PREPROD_VERSION,
     };
     use common::run_stage_on;
     use std::sync::Arc;
@@ -468,5 +469,122 @@ mod midnight_records {
                 "action_unreadable_log_count": null,
             })
         );
+    }
+
+    /// The two real preprod blocks: 3379901, which holds no Midnight
+    /// transaction, and 3379902, which holds one.
+    #[test]
+    fn midnight_raw_block_json() {
+        let mut events = vec![];
+
+        for height in [3379901, 3379902] {
+            let record = raw_block(height, PREPROD_VERSION);
+            events.push(ChainEvent::Apply(point(height), record.clone().into()));
+            events.push(ChainEvent::Undo(point(height), record.into()));
+        }
+
+        events.push(ChainEvent::Reset(point(3379902)));
+
+        assert_golden("midnight_raw_block.jsonl", events);
+    }
+
+    #[test]
+    fn midnight_metadata_json() {
+        let real = preprod_metadata();
+
+        // The whole metadata is about 118 KB, so the golden pins only its
+        // first bytes. Its full length and round-trip are still checked, so
+        // truncating the payload fails.
+        assert_eq!(real.len(), 118_290);
+        let full = midnight::Record::Metadata(midnight::RuntimeMetadata {
+            runtime_version: PREPROD_VERSION,
+            bytes: real.clone(),
+        });
+        let full = serde_json::Value::from(full);
+        let serialized = full["metadata"].as_str().expect("metadata is hex text");
+        assert_eq!(serialized.len(), real.len() * 2);
+        assert_eq!(hex::decode(serialized).unwrap(), real);
+
+        let prefix = midnight::Record::Metadata(midnight::RuntimeMetadata {
+            runtime_version: PREPROD_VERSION,
+            bytes: real[..16].to_vec(),
+        });
+
+        assert_golden(
+            "midnight_metadata.jsonl",
+            vec![ChainEvent::Apply(point(3379900), prefix.into())],
+        );
+    }
+
+    /// A constructed Ledger 9 system transaction, with the runtime events of
+    /// the extrinsic that carries it: the raw transaction record SplitBlock
+    /// gives it as, then the system transaction ParseTransaction reads from
+    /// it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn midnight_system_transaction_json() {
+        let bytes = system_transaction_bytes();
+        let reported = [7; 32];
+        let raw = midnight::Record::RawTransaction(RawTransaction {
+            extrinsic: 3,
+            kind: TransactionKind::System,
+            block_time: Some(1794420840000),
+            bytes: bytes.clone(),
+            events: ExtrinsicEvents::Read(vec![
+                (0, runtime_events::system_applied_event(&bytes, reported)),
+                (1, runtime_events::extrinsic_success()),
+            ]),
+        });
+
+        let point = point(3379902);
+        let raw = ChainEvent::Apply(point.clone(), raw.into());
+        let sent = run_stage_on(PREPROD, parse_transaction(), vec![raw.clone()], Some(1)).await;
+
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(matches!(
+            sent[0].record(),
+            Some(Record::Midnight(midnight::Record::SystemTransaction(_)))
+        ));
+
+        let mut events = vec![raw];
+        events.extend(sent);
+        assert_golden("midnight_system_transaction.jsonl", events);
+    }
+
+    /// Block 3379902's Midnight transaction after SplitBlock cannot read its
+    /// `midnight_tx` argument: an unreadable-transaction record with the
+    /// error and the extrinsic's runtime events.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn midnight_unreadable_transaction_json() {
+        let events = vec![
+            ChainEvent::Apply(point(3379900), metadata(PREPROD_VERSION).into()),
+            ChainEvent::Apply(point(3379902), raw_block(3379902, PREPROD_VERSION).into()),
+        ];
+
+        let parsed = run_stage_on(PREPROD, parse_block(), events, Some(1)).await;
+        assert_eq!(parsed.len(), 1, "{parsed:?}");
+
+        let mut block = match parsed[0].clone() {
+            ChainEvent::Apply(_, Record::Midnight(midnight::Record::ParsedBlock(block))) => block,
+            other => panic!("expected an applied parsed block, got {other:?}"),
+        };
+        block.extrinsics[3].call.as_mut().unwrap().args["midnight_tx"] = "not hex".into();
+
+        let out = run_stage_on(
+            PREPROD,
+            split_block(),
+            vec![ChainEvent::Apply(
+                point(3379902),
+                midnight::Record::ParsedBlock(block).into(),
+            )],
+            Some(1),
+        )
+        .await;
+
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(matches!(
+            out[0].record(),
+            Some(Record::Midnight(midnight::Record::UnreadableTransaction(_)))
+        ));
+        assert_golden("midnight_unreadable_transaction.jsonl", out);
     }
 }
