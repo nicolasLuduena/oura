@@ -13,7 +13,8 @@ destinations. The `main` branch is v2; v1 is maintained on `lts/v1`.
 | `src/framework/` | `ChainEvent`, `Record`, `Context` and the port types shared by every stage |
 | `src/daemon/` | reads `daemon.toml` and wires the stages together |
 | `src/bin/oura/` | the CLI: `daemon`, `watch`, `dump` |
-| `docs/v2/` | user documentation, published at https://docs.txpipe.io/oura/v2 |
+| `docs/v2/` | v2 (`main`) user documentation, published at https://docs.txpipe.io/oura/v2 |
+| `docs/v3/` | v3 branch user documentation, published at https://docs.txpipe.io/oura/v3 |
 | `examples/` | runnable pipelines, each with a `daemon.toml` |
 | `tests/` | integration tests, including the protocol compatibility fixtures |
 
@@ -36,8 +37,9 @@ Use `cargo test --test protocol_compat` for only the protocol checks.
   `Config` and `Bootstrapper` enums in that folder's `mod.rs`.
 - Optional integrations sit behind Cargo features in `Cargo.toml`. Keep new heavy
   dependencies optional.
-- A new or changed stage needs a page in `docs/v2/{sources,filters,sinks}/`, and an
-  example in `examples/` if it has its own configuration.
+- A new or changed stage needs a page in `docs/v3/{sources,filters,sinks}/` on the v3
+  branch (`docs/v2/` is the v2/`main` documentation), and an example in `examples/` if it
+  has its own configuration.
 - Config keys are user-facing. To rename one, keep the old name with `#[serde(alias)]`.
 
 ## Protocol compatibility
@@ -47,7 +49,8 @@ Use `cargo test --test protocol_compat` for only the protocol checks.
 - `tests/protocol_compat.rs` runs real blocks through the filter stages. When a new
   protocol version goes live, add a block to `tests/protocol/`, list it in that folder's
   README and add it to the test.
-- Keep [the compatibility page](docs/v2/reference/protocol_compatibility.mdx) in step.
+- Keep the compatibility page in step: [v2](docs/v2/reference/protocol_compatibility.mdx)
+  on `main` (the v3 branch shares the same protocol fixtures; see `tests/protocol_compat.rs`).
 
 ## Pull requests
 
@@ -58,5 +61,6 @@ Use `cargo test --test protocol_compat` for only the protocol checks.
 
 ## Using Oura from another project
 
-Start with [the integration guide](docs/v2/guides/integrating_oura.mdx), or
-[`llms.txt`](llms.txt) for an index of the documentation.
+On the v3 branch, stage documentation lives under `docs/v3/`; the v2 guide
+[docs/v2/guides/integrating_oura.mdx](docs/v2/guides/integrating_oura.mdx) and
+[`llms.txt`](llms.txt) describe the v2 (`main`) layout and documentation index.
