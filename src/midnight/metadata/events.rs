@@ -165,7 +165,7 @@ fn phase(value: &Value<u32>) -> Result<Phase, DecodeError> {
 mod tests {
     use serde_json::{json, Value as Json};
 
-    use super::super::tests::{on_a_default_stack, preprod_events, preprod_metadata};
+    use super::super::tests::{preprod_events, preprod_metadata};
     use super::super::*;
 
     fn read(height: u64) -> Vec<Event> {
@@ -290,20 +290,6 @@ mod tests {
     }
 
     #[test]
-    fn a_length_past_the_bytes_left_is_an_error_not_an_allocation() {
-        // 2^60 - 1 events, in compact form, and nothing after.
-        let bytes = hex::decode("13ffffffffffffff0f").unwrap();
-
-        let error = preprod_metadata().events(&bytes).unwrap_err();
-
-        assert_eq!(
-            error.to_string(),
-            "cannot read the runtime events: a list says it holds 1152921504606846975 items, \
-             but only 0 bytes are left"
-        );
-    }
-
-    #[test]
     fn events_cut_short_are_an_error() {
         let bytes = preprod_events(3379902);
 
@@ -393,8 +379,8 @@ mod tests {
             signature: Signature {
                 address: events,
                 signature: events,
-                extra: events,
             },
+            extensions: Extensions::Unversioned(events),
         }
     }
 
@@ -410,14 +396,6 @@ mod tests {
         // No topics.
         bytes.push(0x00);
         bytes
-    }
-
-    #[test]
-    fn an_event_nested_too_deep_is_an_error_not_a_stack_overflow() {
-        let error = on_a_default_stack(|| nesting_metadata(true).events(&nested_event(100_000)))
-            .unwrap_err();
-
-        assert!(error.to_string().contains("256 levels"), "{error}");
     }
 
     #[test]

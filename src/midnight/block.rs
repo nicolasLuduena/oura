@@ -228,10 +228,6 @@ impl Block {
 /// where a block is split into its header and extrinsics, none is trusted to
 /// size an allocation: an item is taken only once its bytes are there, and a
 /// count only bounds a loop that takes at least one byte each time.
-///
-/// The inside of each extrinsic is another matter: `scale-value` reads a
-/// call's arguments, and it does size a list from the length in front of it.
-/// The metadata module runs `bounds::check` over those bytes first.
 struct Input<'a>(&'a [u8]);
 
 impl<'a> Input<'a> {

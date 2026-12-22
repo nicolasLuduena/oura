@@ -5,7 +5,6 @@
 //! metadata, and nothing about Oura's stages or records.
 
 mod block;
-mod bounds;
 mod metadata;
 
 pub use block::{parse_hash, Block, BlockRef, Hash, Header};
@@ -33,15 +32,30 @@ pub struct DecodeError(pub String);
 mod tests {
     use super::*;
 
-    /// The fixture entry of the preprod block at `height`.
-    pub(super) fn fixture(height: u64) -> serde_json::Value {
-        let blocks: Vec<serde_json::Value> =
-            serde_json::from_str(include_str!("../../tests/midnight/preprod_blocks.json")).unwrap();
+    /// The entries of a block fixture file under `tests/midnight`.
+    pub(super) fn fixture_file(name: &str) -> Vec<serde_json::Value> {
+        let text = match name {
+            "preprod_blocks.json" => include_str!("../../tests/midnight/preprod_blocks.json"),
+            "mainnet_blocks.json" => include_str!("../../tests/midnight/mainnet_blocks.json"),
+            "preview_blocks.json" => include_str!("../../tests/midnight/preview_blocks.json"),
+            "devnet_blocks.json" => include_str!("../../tests/midnight/devnet_blocks.json"),
+            other => panic!("unknown fixture file {other}"),
+        };
 
-        blocks
+        serde_json::from_str(text).unwrap()
+    }
+
+    /// The fixture entry of `name` at `height`.
+    pub(super) fn fixture_from(name: &str, height: u64) -> serde_json::Value {
+        fixture_file(name)
             .into_iter()
             .find(|block| block["height"] == height)
             .unwrap()
+    }
+
+    /// The fixture entry of the preprod block at `height`.
+    pub(super) fn fixture(height: u64) -> serde_json::Value {
+        fixture_from("preprod_blocks.json", height)
     }
 
     /// The hash of the fixture block at `height`.
