@@ -27,9 +27,11 @@ a live node for this repository.
 3379902 holds a Midnight transaction, extrinsic 3: its events include two
 `Midnight.ContractCall` and a `Midnight.TxApplied` naming the transaction hash
 `48ed7dc287694fc23c78ab54ecbbb21a6ccc837275ab9395ebbfe1f0aa300a45`.
+The original preprod fixture does not record the endpoint it was fetched from.
 
 `mainnet_blocks.json` holds mainnet blocks from `midnight-indexer`'s
-`chain-indexer/tests/fixtures/decode/` files, in the same entry shape:
+`chain-indexer/tests/fixtures/decode/` files, in the same entry shape. The source fixtures
+record `wss://rpc.mainnet.midnight.network` as their node endpoint:
 
 | height | source fixture | runtime spec version | what it adds |
 |---|---|---|---|
@@ -37,7 +39,8 @@ a live node for this repository.
 | 2800034 | `mainnet-1.0.300.json` | 1000300 | a fully applied Midnight transaction on a later runtime |
 | 2738211 | `mainnet-enactment-first-1.0.300.json` | 1000300 | a block after the 1000000 → 1000300 runtime change |
 
-`preview_blocks.json` holds preview blocks from the same directory:
+`preview_blocks.json` holds preview blocks from the same directory. The source fixtures record
+`wss://rpc.preview.midnight.network` as their node endpoint:
 
 | height | source fixture | runtime spec version | what it adds |
 |---|---|---|---|
@@ -61,14 +64,13 @@ Those source fixtures have a different shape, so these entries keep it:
 | `extrinsics` | the node's extrinsics, each SCALE-encoded with its compact length prefix in hex |
 | `events` | the block's runtime events, or `null` where the source fixture has none |
 
-Devnet block 0 contains the initial `MidnightSystem` system transactions
-(extrinsics 0–2: reserve distribution, Night distribution and a parameter
-overwrite) and Midnight user transactions, including the
-claim-rewards transaction in extrinsic 4. Its source fixture has no events
-(`null`). Devnet block 8464 contains an unshielded transfer in extrinsic 3 and
-its runtime events, including `Midnight.UnshieldedTokens` and
-`Midnight.TxApplied`; its Midnight transaction is Ledger 8 serialized
-(`midnight:transaction[v9]`).
+These source fixtures do not record a node endpoint. Devnet block 0 contains the initial
+`MidnightSystem` system transactions (extrinsics 0–2: reserve distribution, Night distribution
+and a parameter overwrite) and Midnight user transactions: extrinsic 3 is a dust-registration
+transaction with a guaranteed shielded offer, and extrinsic 4 claims rewards. Its source fixture
+has no events (`null`). Devnet block 8464 contains an unshielded transfer in extrinsic 3 and its
+runtime events, including `Midnight.UnshieldedTokens` and `Midnight.TxApplied`; its Midnight
+transaction is Ledger 8 serialized (`midnight:transaction[v9]`).
 
 `raw` for the preprod and mainnet/preview files was built from `chain_getBlock`
 outside Oura, with a short Python script. Each header in it hashes
@@ -93,8 +95,9 @@ from `midnight-indexer`, in hex after `0x`. They are metadata version 16:
 
 ## Coverage gaps
 
-Real fixtures still do not cover these cases; the tests for them are built
-by hand:
+The recorded fixtures available to this repository still do not contain these cases, and no live
+node or Blockfrost endpoint was available to search for them. They are not yet collected rather
+than confirmed absent from every Midnight network; the tests for them are built by hand:
 
 - a transaction that failed or was only partly applied (all outcomes in these
   fixtures are fully applied);
@@ -102,8 +105,8 @@ by hand:
 - version 15 runtime metadata from a real node (the version 15 test builds its
   metadata in code; the real metadata fixtures are versions 14 and 16);
 - a contract deployment transaction and a maintenance update;
+- the blocks on both sides of the Ledger 8 → 9 fork;
 - contract events of types other than `Misc` (the decoder fixtures only cover
   runtime events; the real contract-event fixture belongs with the ledger
   reader tests);
-- additional networks beyond the preprod, preview, mainnet and devnet blocks
-  above.
+- broader preprod, preview and mainnet histories beyond the blocks above.
