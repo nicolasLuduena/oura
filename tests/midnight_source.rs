@@ -241,6 +241,25 @@ fn answer(blocks: &[Value], request: &Value, answered: usize) -> Message {
                 None => return error_answer(request, 4003, "Unknown block"),
             }
         }
+        "chain_getFinalizedHead" => blocks
+            .iter()
+            .find(|block| block["finalized"] == json!(true))
+            .map_or_else(|| json!(PREPROD_GENESIS), |block| block["hash"].clone()),
+        "chain_getHeader" => blocks
+            .iter()
+            .find(|block| block["hash"] == request["params"][0])
+            .map_or_else(
+                || {
+                    json!({
+                        "parentHash": format!("0x{}", "00".repeat(32)),
+                        "number": "0x0",
+                        "stateRoot": format!("0x{}", "00".repeat(32)),
+                        "extrinsicsRoot": format!("0x{}", "00".repeat(32)),
+                        "digest": { "logs": [] }
+                    })
+                },
+                |block| block["chain_getBlock"]["block"]["header"].clone(),
+            ),
         "chain_getBlockHash" => {
             let at_height = || {
                 blocks
@@ -2300,6 +2319,25 @@ async fn a_long_catch_up_arrives_in_order_and_then_new_heads_follow() {
     let events = follow_from(node, IntersectConfig::Origin, vec![], 260).await;
 
     assert_eq!(positions(&events), positions_of(&chain));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn catch_up_below_the_finalized_head_fetches_windows_concurrently() {
+    let mut chain = made_up_chain(71);
+    chain[60]["finalized"] = json!(true);
+    let session = Session::open(vec![chain[70].clone()]);
+    let (node, requests) = node_with_requests(chain.clone(), vec![session]).await;
+
+    let events = follow_from(node, IntersectConfig::Origin, vec![], 71).await;
+
+    assert_eq!(positions(&events), positions_of(&chain));
+    assert_eq!(requests.count_method("chain_getFinalizedHead"), 1);
+
+    // Blocks below the finalized head use the hash once, with no recheck.
+    let hashes = requests.firsts("chain_getBlockHash");
+    let hash_calls = |height: u64| hashes.iter().filter(|h| **h == json!(height)).count();
+    assert_eq!(hash_calls(1), 1, "{hashes:?}");
+    assert_eq!(hash_calls(40), 1, "{hashes:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

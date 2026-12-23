@@ -120,6 +120,12 @@ pub struct Stage {
 /// height, this many at a time, until it is that close.
 const MAX_GAP: u64 = 50;
 
+/// The most blocks read together while catching up below the finalized head.
+const CATCH_UP_WINDOW: usize = 20;
+
+/// The most block and event bytes held for one catch-up window.
+const MAX_CATCH_UP_BYTES: usize = 8 * 1024 * 1024;
+
 /// How many heads in a row the source skips, because they are below the last
 /// block it sent and it remembers none at their height, before it stops. A
 /// node that keeps announcing such heads is on a chain shorter than the one
@@ -246,7 +252,12 @@ impl Stage {
     /// block sent before it. When the metadata of its runtime version is not
     /// the last one sent, that metadata goes first, at the point of the block
     /// before: a cursor that saves that point starts again from this block.
-    async fn send(&mut self, client: &mut Client, block: Block) -> Result<(), WorkerError> {
+    async fn send(
+        &mut self,
+        client: &mut Client,
+        block: Block,
+        events: Vec<u8>,
+    ) -> Result<(), WorkerError> {
         // Blocks of another fork are sent only after a reset to a block they
         // follow, so this holds unless the source has a bug.
         if let Some(last) = self.trail.last() {
@@ -265,20 +276,6 @@ impl Stage {
             .block_runtime_version(&block.header)
             .await
             .map_err(read_failed)?;
-
-        // Read before anything about the block is sent, so that a node that
-        // cannot give them leaves nothing half sent.
-        let events = client
-            .events(&sent.hash)
-            .await
-            .inspect_err(|error| {
-                warn!(
-                    %error,
-                    height = sent.height,
-                    "cannot read the runtime events of a block from the Midnight node"
-                )
-            })
-            .map_err(on_node_error)?;
 
         if self.metadata_sent != Some(runtime_version) {
             let bytes = self
@@ -371,13 +368,32 @@ impl Stage {
         client: &mut Client,
         after: BlockRef,
         blocks: Vec<Block>,
+        known_last: Option<(Hash, Vec<u8>)>,
     ) -> Result<(), WorkerError> {
         if self.trail.last() != Some(after) {
             self.roll_back(after).await?;
         }
 
-        for block in blocks {
-            self.send(client, block).await?;
+        let reuse_last = known_last
+            .as_ref()
+            .is_some_and(|(hash, _)| blocks.last().is_some_and(|block| block.hash() == *hash));
+        let fetch_count = if reuse_last {
+            blocks.len().saturating_sub(1)
+        } else {
+            blocks.len()
+        };
+        let hashes: Vec<Hash> = blocks[..fetch_count].iter().map(Block::hash).collect();
+        let mut events = if hashes.is_empty() {
+            vec![]
+        } else {
+            client.events_for(&hashes).await.map_err(read_failed)?
+        };
+        if reuse_last {
+            events.push(known_last.expect("reuse_last checks known_last").1);
+        }
+
+        for (block, events) in blocks.into_iter().zip(events) {
+            self.send(client, block, events).await?;
         }
 
         Ok(())
@@ -476,26 +492,105 @@ impl Worker {
     /// rolled back.
     async fn catch_up(&mut self, stage: &mut Stage) -> Result<bool, WorkerError> {
         let mut rolled_back = false;
+        let mut sent = 0u64;
+        let finalized = self.client.finalized_head().await.map_err(read_failed)?;
 
-        for _ in 0..MAX_GAP {
+        while sent < MAX_GAP {
             let Some(last) = stage.trail.last() else {
                 break;
             };
+            let next = last.height.saturating_add(1);
 
-            let block = self
-                .client
-                .block_at(last.height + 1)
-                .await
-                .map_err(read_failed)?;
+            if next > finalized.number {
+                let (block, events) = self
+                    .client
+                    .block_at_with_events(next)
+                    .await
+                    .map_err(read_failed)?;
 
-            if block.header.follows(&last) {
-                stage.send(&mut self.client, block).await?;
+                if block.header.follows(&last) {
+                    stage.send(&mut self.client, block, events).await?;
+                } else {
+                    let hash = block.hash();
+                    let Found { after, blocks } = self.rejoin(&stage.trail, block).await?;
+                    stage
+                        .follow(&mut self.client, after, blocks, Some((hash, events)))
+                        .await?;
+                    rolled_back = true;
+                }
+                sent += 1;
                 continue;
             }
 
-            let Found { after, blocks } = self.rejoin(&stage.trail, block).await?;
-            stage.follow(&mut self.client, after, blocks).await?;
-            rolled_back = true;
+            let below = finalized.number.saturating_sub(last.height);
+            let count = below.min(MAX_GAP - sent).min(CATCH_UP_WINDOW as u64) as usize;
+            if count == 0 {
+                break;
+            }
+            let heights: Vec<u64> = (0..count)
+                .map(|offset| last.height + offset as u64 + 1)
+                .collect();
+            let hashes = self.client.hashes_at(&heights).await.map_err(read_failed)?;
+            let hashes: Vec<Hash> = hashes
+                .into_iter()
+                .zip(&heights)
+                .map(|(hash, height)| {
+                    hash.ok_or_else(|| {
+                        read_failed(NodeError::Shape(format!(
+                            "the node has no block at height {height}"
+                        )))
+                    })
+                })
+                .collect::<Result<_, _>>()?;
+            let fetched = self
+                .client
+                .blocks_and_events(&hashes)
+                .await
+                .map_err(read_failed)?;
+
+            let mut window = Vec::with_capacity(fetched.len());
+            let mut expected = last;
+            let mut held = 0usize;
+            for (index, fetched) in fetched.into_iter().enumerate() {
+                let Some((block, events)) = fetched else {
+                    return Err(read_failed(NodeError::Shape(format!(
+                        "the node no longer has block {}",
+                        hex::encode(hashes[index])
+                    ))));
+                };
+                if block.header.number != heights[index] {
+                    return Err(read_failed(NodeError::Shape(format!(
+                        "asked for the block at height {}, got one at height {}",
+                        heights[index], block.header.number
+                    ))));
+                }
+                if !block.header.follows(&expected) {
+                    return Err(read_failed(NodeError::Shape(format!(
+                        "the block at height {} does not follow {}",
+                        heights[index], expected
+                    ))));
+                }
+
+                let size = block.encode().len().saturating_add(events.len());
+                if !window.is_empty() && held.saturating_add(size) > MAX_CATCH_UP_BYTES {
+                    break;
+                }
+
+                held = held.saturating_add(size);
+                expected = block.header.block_ref();
+                window.push((block, events));
+            }
+
+            if window.is_empty() {
+                return Err(read_failed(NodeError::Shape(
+                    "the catch-up window held no blocks".into(),
+                )));
+            }
+
+            for (block, events) in window {
+                stage.send(&mut self.client, block, events).await?;
+                sent += 1;
+            }
         }
 
         Ok(rolled_back)
@@ -504,15 +599,19 @@ impl Worker {
     /// Sends the first block, when nothing was sent and the source starts at
     /// the node's head or at the genesis block.
     async fn send_first(&mut self, head: &Header, stage: &mut Stage) -> Result<(), WorkerError> {
-        let first = match stage.start {
-            Position::Origin => self.client.block_at(0).await.map_err(read_failed)?,
+        let (first, events) = match stage.start {
+            Position::Origin => self
+                .client
+                .block_at_with_events(0)
+                .await
+                .map_err(read_failed)?,
             _ => match self.head_block(head).await? {
-                Some(block) => block,
+                Some(fetched) => fetched,
                 None => return Ok(()),
             },
         };
 
-        stage.send(&mut self.client, first).await
+        stage.send(&mut self.client, first, events).await
     }
 
     /// The block of `head`, a head the node announced, or `None` when the
@@ -523,10 +622,10 @@ impl Worker {
     /// nowhere, so it is skipped with a warning, and the node's next head
     /// leads on. A block the source needs to go on, such as one it reads by
     /// height while catching up, is asked for again instead.
-    async fn head_block(&mut self, head: &Header) -> Result<Option<Block>, WorkerError> {
+    async fn head_block(&mut self, head: &Header) -> Result<Option<(Block, Vec<u8>)>, WorkerError> {
         let block = self
             .client
-            .block_if_kept(&head.hash())
+            .block_and_events_if_kept(&head.hash())
             .await
             .map_err(read_failed)?;
 
@@ -870,13 +969,16 @@ impl gasket::framework::Worker<Stage> for Worker {
             return Ok(());
         }
 
-        let Some(block) = self.head_block(head).await? else {
+        let Some((block, events)) = self.head_block(head).await? else {
             return Ok(());
         };
+        let hash = block.hash();
 
         let Found { after, blocks } = self.rejoin(&stage.trail, block).await?;
 
-        stage.follow(&mut self.client, after, blocks).await
+        stage
+            .follow(&mut self.client, after, blocks, Some((hash, events)))
+            .await
     }
 }
 
