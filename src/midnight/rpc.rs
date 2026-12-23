@@ -11,7 +11,8 @@
 //! newest head's parents, so heads that pile up while it is busy, such as
 //! during a long catch-up, cost nothing.
 
-use std::time::Duration;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -44,10 +45,20 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub struct Client {
     socket: Socket,
     next_id: u64,
+    /// The ids of requests sent and not yet answered.
+    pending: HashSet<u64>,
+    /// Answers received for pending ids before they were awaited.
+    answers: HashMap<u64, Value>,
     /// The newest head announced by the node and not yet taken.
     head: Option<Header>,
     /// How long sending a request and waiting for its answer may take.
     answer_timeout: Duration,
+}
+
+struct Request {
+    id: u64,
+    method: String,
+    started: Instant,
 }
 
 fn lost(reason: impl std::fmt::Display) -> Error {
@@ -75,7 +86,7 @@ fn gone(method: &str, code: Option<i64>, message: &str) -> bool {
     );
     let block_method = matches!(
         method,
-        "chain_getBlock" | "chain_getHeader" | "chain_getBlockHash"
+        "chain_getBlock" | "chain_getHeader" | "chain_getBlockHash" | "chain_getFinalizedHead"
     );
 
     if !state_method && !block_method {
@@ -88,6 +99,35 @@ fn gone(method: &str, code: Option<i64>, message: &str) -> bool {
 
     cause.starts_with("UnknownBlock:")
         || (state_method && cause.starts_with("State already discarded"))
+}
+
+fn read_answer(method: &str, mut message: Value) -> Result<Value, Error> {
+    if let Some(error) = message.get("error").filter(|error| !error.is_null()) {
+        return Err(rejected(method, error));
+    }
+
+    match message.get_mut("result") {
+        Some(result) => Ok(Value::take(result)),
+        None => Err(Error::Shape(
+            "the answer has neither result nor error".into(),
+        )),
+    }
+}
+
+fn parse_events(hash: &Hash, answer: Value) -> Result<Vec<u8>, Error> {
+    match answer {
+        Value::Null => Ok(vec![0x00]),
+        Value::String(text) => hex::decode(text.trim_start_matches("0x")).map_err(|error| {
+            Error::Shape(format!(
+                "the runtime events of block {} are not hex: {error}",
+                hex::encode(hash)
+            ))
+        }),
+        other => Err(Error::Shape(format!(
+            "the node gave no runtime events for block {}: {other}",
+            hex::encode(hash)
+        ))),
+    }
 }
 
 /// The permanent error for a block the node no longer has.
@@ -142,6 +182,8 @@ impl Client {
         Ok(Self {
             socket,
             next_id: 1,
+            pending: HashSet::new(),
+            answers: HashMap::new(),
             head: None,
             answer_timeout: ANSWER_TIMEOUT,
         })
@@ -240,6 +282,59 @@ impl Client {
         Ok(Some(block))
     }
 
+    /// The block with the given hash and its runtime events, fetched in
+    /// parallel.
+    pub async fn block_and_events(&mut self, hash: &Hash) -> Result<(Block, Vec<u8>), Error> {
+        self.block_and_events_if_kept(hash)
+            .await?
+            .ok_or_else(|| missing_block(hash))
+    }
+
+    /// The block with the given hash and its runtime events, or `None` when
+    /// the node does not have the block.
+    pub async fn block_and_events_if_kept(
+        &mut self,
+        hash: &Hash,
+    ) -> Result<Option<(Block, Vec<u8>)>, Error> {
+        let block_request = self
+            .start_call("chain_getBlock", json!([hex_hash(hash)]))
+            .await?;
+        let events_request = match self
+            .start_call("state_getStorage", json!([EVENTS_KEY, hex_hash(hash)]))
+            .await
+        {
+            Ok(request) => request,
+            Err(error) => {
+                self.pending.remove(&block_request.id);
+                return Err(error);
+            }
+        };
+
+        let block_answer = self.finish_call(block_request).await;
+        let events_answer = self.finish_call(events_request).await;
+
+        let block_answer = block_answer?;
+        if block_answer.is_null() {
+            return Ok(None);
+        }
+        let events_answer = events_answer?;
+
+        let block = Block::from_json(&block_answer)?;
+        if block.hash() != *hash {
+            return Err(Error::Gone {
+                method: "chain_getBlock".to_owned(),
+                code: None,
+                message: format!(
+                    "asked for block {}, got one that hashes to {}",
+                    hex::encode(hash),
+                    hex::encode(block.hash())
+                ),
+            });
+        }
+
+        Ok(Some((block, parse_events(hash, events_answer)?)))
+    }
+
     /// The block at `height` on the node's chain.
     ///
     /// Its header is verified as [`Client::block`] does, and must carry
@@ -253,7 +348,31 @@ impl Client {
             .ok_or_else(|| Error::Shape(format!("the node has no block at height {height}")))?;
 
         let block = self.block(&hash).await?;
+        self.check_at_height(height, &hash, &block).await?;
 
+        Ok(block)
+    }
+
+    /// Like [`Client::block_at`], fetching the block and its runtime events
+    /// in parallel.
+    pub async fn block_at_with_events(&mut self, height: u64) -> Result<(Block, Vec<u8>), Error> {
+        let hash = self
+            .block_hash(height)
+            .await?
+            .ok_or_else(|| Error::Shape(format!("the node has no block at height {height}")))?;
+
+        let (block, events) = self.block_and_events(&hash).await?;
+        self.check_at_height(height, &hash, &block).await?;
+
+        Ok((block, events))
+    }
+
+    async fn check_at_height(
+        &mut self,
+        height: u64,
+        hash: &Hash,
+        block: &Block,
+    ) -> Result<(), Error> {
         if block.header.number != height {
             return Err(Error::Shape(format!(
                 "asked for the block at height {height}, got one at height {}",
@@ -263,7 +382,7 @@ impl Client {
 
         let current = self.block_hash(height).await?;
 
-        if current.as_ref() != Some(&hash) {
+        if current.as_ref() != Some(hash) {
             let current = current.map_or_else(|| "no block".to_owned(), hex::encode);
             return Err(Error::Shape(format!(
                 "the node's block at height {height} changed from {} to {current} while it was \
@@ -272,7 +391,18 @@ impl Client {
             )));
         }
 
-        Ok(block)
+        Ok(())
+    }
+
+    /// The header of the node's finalized chain head.
+    pub async fn finalized_head(&mut self) -> Result<Header, Error> {
+        let answer = self.call("chain_getFinalizedHead", json!([])).await?;
+        let hash = hash(&answer)?;
+        let answer = self
+            .call("chain_getHeader", json!([hex_hash(&hash)]))
+            .await?;
+
+        Header::from_json(&answer)
     }
 
     /// The spec version of the runtime in the state of the block with the
@@ -324,19 +454,117 @@ impl Client {
             .call("state_getStorage", json!([EVENTS_KEY, hex_hash(hash)]))
             .await?;
 
-        match answer {
-            Value::Null => Ok(vec![0x00]),
-            Value::String(text) => hex::decode(text.trim_start_matches("0x")).map_err(|error| {
-                Error::Shape(format!(
-                    "the runtime events of block {} are not hex: {error}",
-                    hex::encode(hash)
-                ))
-            }),
-            other => Err(Error::Shape(format!(
-                "the node gave no runtime events for block {}: {other}",
-                hex::encode(hash)
-            ))),
+        parse_events(hash, answer)
+    }
+
+    /// The hashes of the blocks at `heights`, requested and answered
+    /// concurrently.
+    pub async fn hashes_at(&mut self, heights: &[u64]) -> Result<Vec<Option<Hash>>, Error> {
+        let requests = heights
+            .iter()
+            .map(|height| ("chain_getBlockHash", json!([height])))
+            .collect();
+        let started = self.start_many(requests).await?;
+        let answers = self.finish_many(started).await;
+
+        answers
+            .into_iter()
+            .map(|answer| {
+                let answer = answer?;
+                if answer.is_null() {
+                    Ok(None)
+                } else {
+                    hash(&answer).map(Some)
+                }
+            })
+            .collect()
+    }
+
+    /// The runtime events of the blocks with `hashes`, requested
+    /// concurrently.
+    pub async fn events_for(&mut self, hashes: &[Hash]) -> Result<Vec<Vec<u8>>, Error> {
+        let requests = hashes
+            .iter()
+            .map(|hash| ("state_getStorage", json!([EVENTS_KEY, hex_hash(hash)])))
+            .collect();
+        let started = self.start_many(requests).await?;
+        let answers = self.finish_many(started).await;
+
+        answers
+            .into_iter()
+            .zip(hashes)
+            .map(|(answer, hash)| parse_events(hash, answer?))
+            .collect()
+    }
+
+    /// The blocks with `hashes` and their runtime events, requested
+    /// concurrently. A block the node does not have is `None`; its events
+    /// answer is ignored.
+    pub async fn blocks_and_events(
+        &mut self,
+        hashes: &[Hash],
+    ) -> Result<Vec<Option<(Block, Vec<u8>)>>, Error> {
+        let mut requests = Vec::with_capacity(hashes.len() * 2);
+        for hash in hashes {
+            let hex = hex_hash(hash);
+            requests.push(("chain_getBlock", json!([hex.clone()])));
+            requests.push(("state_getStorage", json!([EVENTS_KEY, hex])));
         }
+        let started = self.start_many(requests).await?;
+        let answers = self.finish_many(started).await;
+
+        let mut answers = answers.into_iter();
+        let mut blocks = Vec::with_capacity(hashes.len());
+        for hash in hashes {
+            let block_answer = answers.next().expect("one block answer per hash")?;
+            let events_answer = answers.next().expect("one events answer per hash");
+            if block_answer.is_null() {
+                blocks.push(None);
+                continue;
+            }
+
+            let block = Block::from_json(&block_answer)?;
+            if block.hash() != *hash {
+                return Err(Error::Gone {
+                    method: "chain_getBlock".to_owned(),
+                    code: None,
+                    message: format!(
+                        "asked for block {}, got one that hashes to {}",
+                        hex::encode(hash),
+                        hex::encode(block.hash())
+                    ),
+                });
+            }
+
+            blocks.push(Some((block, parse_events(hash, events_answer?)?)));
+        }
+
+        Ok(blocks)
+    }
+
+    async fn start_many(&mut self, requests: Vec<(&str, Value)>) -> Result<Vec<Request>, Error> {
+        let mut started = Vec::with_capacity(requests.len());
+        for (method, params) in requests {
+            match self.start_call(method, params).await {
+                Ok(request) => started.push(request),
+                Err(error) => {
+                    for request in &started {
+                        self.pending.remove(&request.id);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+
+        Ok(started)
+    }
+
+    async fn finish_many(&mut self, requests: Vec<Request>) -> Vec<Result<Value, Error>> {
+        let mut answers = Vec::with_capacity(requests.len());
+        for request in requests {
+            answers.push(self.finish_call(request).await);
+        }
+        answers
     }
 
     /// The spec version of the runtime that built the block with `header`:
@@ -373,28 +601,66 @@ impl Client {
 
     /// Send one request and wait for its answer.
     async fn call(&mut self, method: &str, params: Value) -> Result<Value, Error> {
+        let request = self.start_call(method, params).await?;
+        self.finish_call(request).await
+    }
+
+    async fn start_call(&mut self, method: &str, params: Value) -> Result<Request, Error> {
         let id = self.next_id;
         self.next_id += 1;
         let timeout = self.answer_timeout;
 
         let request = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        self.pending.insert(id);
 
-        tokio::time::timeout(
+        if let Err(error) = tokio::time::timeout(
             timeout,
             self.socket.send(Message::text(request.to_string())),
         )
         .await
-        .map_err(|_| lost(format!("the node took too long to receive `{method}`")))?
-        .map_err(lost)?;
+        .map_err(|_| lost(format!("the node took too long to receive `{method}`")))
+        .and_then(|sent| sent.map_err(lost))
+        {
+            self.pending.remove(&id);
+            return Err(error);
+        }
 
-        tokio::time::timeout(timeout, self.answer(id, method))
+        Ok(Request {
+            id,
+            method: method.to_owned(),
+            started: Instant::now(),
+        })
+    }
+
+    async fn finish_call(&mut self, request: Request) -> Result<Value, Error> {
+        let remaining = self
+            .answer_timeout
+            .saturating_sub(request.started.elapsed());
+        let result = tokio::time::timeout(remaining, self.answer(request.id, &request.method))
             .await
-            .map_err(|_| lost(format!("the node took too long to answer `{method}`")))?
+            .map_err(|_| {
+                lost(format!(
+                    "the node took too long to answer `{}`",
+                    request.method
+                ))
+            })
+            .and_then(|answer| answer);
+
+        self.pending.remove(&request.id);
+        if result.is_err() {
+            self.answers.remove(&request.id);
+        }
+
+        result
     }
 
     async fn answer(&mut self, id: u64, method: &str) -> Result<Value, Error> {
+        if let Some(message) = self.answers.remove(&id) {
+            return read_answer(method, message);
+        }
+
         loop {
-            let mut message = self.receive().await?;
+            let message = self.receive().await?;
 
             if message.get("method").is_some() {
                 self.note(&message)?;
@@ -402,24 +668,20 @@ impl Client {
             }
 
             // An error answer may carry a null or absent id, as JSON-RPC 2.0
-            // sends for parse and invalid-request errors. Skip only another
-            // numeric id.
+            // sends for parse and invalid-request errors. Skip another numeric
+            // id, unless it belongs to a request still pending.
             if let Some(Value::Number(other)) = message.get("id") {
                 if other.as_u64() != Some(id) {
+                    if let Some(other) = other.as_u64() {
+                        if self.pending.contains(&other) {
+                            self.answers.insert(other, message);
+                        }
+                    }
                     continue;
                 }
             }
 
-            if let Some(error) = message.get("error").filter(|error| !error.is_null()) {
-                return Err(rejected(method, error));
-            }
-
-            return match message.get_mut("result") {
-                Some(result) => Ok(Value::take(result)),
-                None => Err(Error::Shape(
-                    "the answer has neither result nor error".into(),
-                )),
-            };
+            return read_answer(method, message);
         }
     }
 
@@ -465,6 +727,8 @@ mod tests {
     use super::*;
     use crate::midnight::parse_hash;
     use crate::midnight::tests::{result_answer, scripted_server};
+    use std::sync::{Arc, Mutex};
+
     use futures_util::{SinkExt, StreamExt};
     use serde_json::{json, Value};
     use tokio::net::TcpListener;
@@ -911,6 +1175,47 @@ mod tests {
 
             let hash = client.block_hash(HEIGHT).await.unwrap();
             assert_eq!(hash, Some(parse_hash(expected.as_str().unwrap()).unwrap()));
+            drop(client);
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn block_and_events_match_answers_returned_out_of_order() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+
+        runtime.block_on(async move {
+            let fixture = fixture();
+            let hash = parse_hash(fixture["hash"].as_str().unwrap()).unwrap();
+            let block_result = fixture["chain_getBlock"].clone();
+            let events_result = fixture["events"].clone();
+            let first_block_request = Arc::new(Mutex::new(None::<Value>));
+            let stored = Arc::clone(&first_block_request);
+
+            let server = scripted_server(move |request| match request["method"].as_str() {
+                Some("chain_getBlock") => {
+                    *stored.lock().unwrap() = Some(request.clone());
+                    vec![]
+                }
+                Some("state_getStorage") => {
+                    let block_request = stored
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .expect("the block request first");
+                    vec![
+                        result_answer(request, events_result.clone()),
+                        result_answer(&block_request, block_result.clone()),
+                    ]
+                }
+                other => panic!("unexpected method {other:?}"),
+            })
+            .await;
+            let mut client = Client::connect(&server.url).await.unwrap();
+
+            let (block, events) = client.block_and_events(&hash).await.unwrap();
+            assert_eq!(block.hash(), hash);
+            assert_eq!(events, events_bytes(&fixture));
             drop(client);
             server.abort();
         });
