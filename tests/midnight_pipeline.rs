@@ -1116,3 +1116,97 @@ path = "/cwd/cursor.json"
         "a missing config file must be an error, not an empty config"
     );
 }
+
+#[test]
+fn the_midnight_example_config_loads() {
+    let path =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/midnight/daemon.toml");
+
+    let config = load_config(&path).unwrap();
+
+    assert!(matches!(
+        config.source,
+        oura::sources::Config::MidnightRpc(_)
+    ));
+    let filters = config.filters.expect("the example has a filter");
+    assert_eq!(filters.len(), 1);
+    assert!(matches!(
+        filters[0],
+        oura::filters::Config::MidnightParseBlock(_)
+    ));
+}
+
+/// The optional filters documented as commented snippets in
+/// `examples/midnight/daemon.toml` all load together, with the documented
+/// `MidnightSelect` settings and a Terminal sink using its options.
+#[test]
+fn the_midnight_example_optional_filters_load_together() {
+    let path =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/midnight/daemon.toml");
+    let example = std::fs::read_to_string(&path).unwrap();
+
+    // Activate exactly the commented optional filter snippets from the example,
+    // leaving the prose comments and the base ParseBlock filter alone.
+    let active = example
+        .replace(
+            "# [[filters]]\n# type = \"RollbackBuffer\"\n# min_depth = 6",
+            "[[filters]]\ntype = \"RollbackBuffer\"\nmin_depth = 6",
+        )
+        .replace(
+            "# [[filters]]\n# type = \"MidnightSplitBlock\"",
+            "[[filters]]\ntype = \"MidnightSplitBlock\"",
+        )
+        .replace(
+            "# [[filters]]\n# type = \"MidnightParseTransaction\"",
+            "[[filters]]\ntype = \"MidnightParseTransaction\"",
+        )
+        .replace(
+            "# [[filters]]\n# type = \"MidnightSelect\"\n# contracts = [\"798e602d58ca65bae159464f43091bd790b3ef23f10abb49d962bc0efeb00c5e\"]\n# events = [\"SignBidirectionalEvent\"]",
+            "[[filters]]\ntype = \"MidnightSelect\"\ncontracts = [\"0x798E602D58CA65BAE159464F43091BD790B3EF23F10ABB49D962BC0EFEB00C5E\"]\nevents = [\"SignBidirectionalEvent\"]",
+        )
+        .replace(
+            "[sink]\ntype = \"Stdout\"",
+            "[sink]\ntype = \"Terminal\"\nthrottle_min_span_millis = 500\nwrap = true",
+        );
+
+    assert_ne!(
+        active, example,
+        "the example snippets to activate were not found"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("daemon.toml");
+    std::fs::write(&file, active).unwrap();
+
+    let config = load_config(&file).unwrap();
+
+    let filters = config.filters.expect("the activated config has filters");
+    let types: Vec<&str> = filters
+        .iter()
+        .map(|filter| match filter {
+            oura::filters::Config::RollbackBuffer(_) => "RollbackBuffer",
+            oura::filters::Config::MidnightParseBlock(_) => "MidnightParseBlock",
+            oura::filters::Config::MidnightSplitBlock(_) => "MidnightSplitBlock",
+            oura::filters::Config::MidnightParseTransaction(_) => "MidnightParseTransaction",
+            oura::filters::Config::MidnightSelect(_) => "MidnightSelect",
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(
+        types,
+        [
+            "RollbackBuffer",
+            "MidnightParseBlock",
+            "MidnightSplitBlock",
+            "MidnightParseTransaction",
+            "MidnightSelect",
+        ]
+    );
+    match config.sink {
+        oura::sinks::Config::Terminal(sink) => {
+            assert_eq!(sink.throttle_min_span_millis, Some(500));
+            assert_eq!(sink.wrap, Some(true));
+        }
+        _ => panic!("expected the documented Terminal sink"),
+    }
+}

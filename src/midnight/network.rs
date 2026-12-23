@@ -131,8 +131,9 @@ impl WrongNetwork {
 
 impl std::error::Error for WrongNetwork {}
 
-/// Names both networks when the node is on a built-in one, and both genesis
-/// hashes otherwise.
+/// Names the node's network or genesis hash and the expected network or
+/// genesis hash, as each is known: both networks, a network and a hash, or
+/// both hashes.
 impl fmt::Display for WrongNetwork {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let node = hex::encode(self.node_genesis);

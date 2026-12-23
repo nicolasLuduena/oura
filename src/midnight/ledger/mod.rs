@@ -37,8 +37,9 @@
 //! whole state, so [`read`] also bounds the bytes it hashes for them.
 //! Contract calls' transcripts are lists too: [`read`] counts their operations
 //! from their lengths before it walks them for events, and bounds the bytes of
-//! the events it reads. Those two bounds concern the events only: a
-//! transaction past either is read without its events, and says why.
+//! the events it reads and the entry point names they would be written with.
+//! Those bounds concern the events only: a transaction past any of them is read
+//! without its events, and says why.
 //! [`ParseTransaction`](crate::filters::midnight::parse_transaction) emits a
 //! contract-event record for each event after its transaction record. So that
 //! one transaction cannot ask for unbounded records, [`read`] also caps the
@@ -145,10 +146,11 @@ pub const MAX_CONTRACT_EVENTS: usize = 1 << 12;
 /// 12 MiB before the filter collects them.
 pub const MAX_CONTRACT_EVENT_BYTES: usize = 3 * MAX_TRANSACTION_SIZE;
 
-/// An upper estimate of the serialized bytes one contract-event record takes,
-/// from its data and its call's entry point name: 512 bytes of fixed JSON
-/// fields and envelope, twice the data for its hex encoding, and twice the
-/// entry point name for its JSON escaping.
+/// An upper estimate of the serialized bytes one contract-event record JSON
+/// takes, from its data and its call's entry point name: 512 bytes of fixed
+/// JSON fields and record overhead, twice the data for its hex encoding, and
+/// twice the entry point name for its JSON escaping. It does not include the
+/// pipeline event wrapper a sink writes.
 pub const fn contract_event_record_bytes(data_bytes: usize, entry_point_bytes: usize) -> usize {
     512usize
         .saturating_add(data_bytes.saturating_mul(2))

@@ -29,7 +29,7 @@ stream_name = "mystream"
 
 ## Conventions
 
-It is possible to send all Event to a single stream or create multiple streams, one for each event type. By appling the [select](/oura/v2/filters/select) filter it is possible to define the streams which should be created.
+It is possible to send all Event to a single stream or create multiple streams, one for each event type. By appling the [select](/oura/v3/filters/select) filter it is possible to define the streams which should be created.
 
 The sink uses the default Redis convention to define the unique entry ID for each message sent to the stream ( `<millisecondsTime>-<sequenceNumber>`).
 
